@@ -54,6 +54,13 @@
             <span>Publicações</span>
           </button>
 
+          <button type="button" class="nav-item" data-view="marketplace" id="nav-marketplace">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 9l9-6 9 6v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="M9 22V12h6v10"/><path d="M3 9h18"/>
+            </svg>
+            <span>Marketplace</span>
+          </button>
+
           <button type="button" class="nav-item" data-view="meus-grupos" id="nav-meus-grupos">
             <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>
@@ -156,8 +163,6 @@
                   <label class="field-label" for="pub-post-mode">Destino da publicação</label>
                   <select id="pub-post-mode" class="input select">
                     <option value="common">Grupos e Discussão</option>
-                    <option value="sale">Grupo de Vendas · item</option>
-                    <option value="marketplace">Marketplace · item</option>
                   </select>
                 </div>
                 <div class="pub-controls-top">
@@ -178,7 +183,7 @@
                     </div>
                   </div>
                 </div>
-                <p id="modeHint" class="helper-text">A venda nunca será usada como fallback para uma publicação comum.</p>
+                <p id="modeHint" class="helper-text">Postagens comuns usam somente grupos e discussão. Para lotes e validação de grupos de vendas, use a aba Marketplace.</p>
 
                 <!-- Abas Mensagem 1 a 6 -->
                 <div class="msg-tabs" id="msg-tabs" role="tablist">
@@ -219,6 +224,10 @@
                   <span id="dropzone-text">Arraste fotos ou vídeos aqui ou clique para selecionar</span>
                 </div>
                 <div id="draftMediaPreview" class="media-preview hidden"></div>
+                <div class="pub-actions-row attachment-actions">
+                  <button type="button" id="btn-remove-attachment" class="btn btn--danger-subtle btn--sm hidden">Remover anexo</button>
+                  <span id="attachmentRemoveStatus" class="helper-text" role="status">Remova uma foto ou todo o anexo sem apagar os outros rascunhos.</span>
+                </div>
               </div>
 
               <!-- Direita: Prévia -->
@@ -256,11 +265,11 @@
               <div class="form-grid">
                 <label class="field wide">Título<input id="saleTitle" maxlength="100" placeholder="Título do item" /></label>
                 <label class="field">Preço<input id="salePrice" inputmode="decimal" placeholder="Valor do item" /></label>
-                <label class="field">Estado<select id="saleCondition" class="input select"><option value="good">Usado — boas condições</option><option value="new">Novo</option><option value="like_new">Usado — como novo</option><option value="fair">Usado — razonable</option></select></label>
+                <label class="field">Estado<select id="saleCondition" class="input select"><option value="good">Usado — boas condições</option><option value="new">Novo</option><option value="like_new">Usado — como novo</option><option value="fair">Usado — em condições razoáveis</option></select></label>
                 <label class="field wide">Categoria<input id="saleCategory" list="categorySuggestions" placeholder="Categoria do item" /><datalist id="categorySuggestions"></datalist></label>
                 <label class="field wide">Localização<input id="saleLocation" list="citySuggestions" placeholder="Cidade e UF" /><datalist id="citySuggestions"></datalist></label>
               </div>
-              <fieldset class="preferences"><legend>Preferências de encontro</legend><label><input type="checkbox" id="salePublic" /> Encontro público</label><label><input type="checkbox" id="salePickup" /> Retirada</label><label><input type="checkbox" id="saleDelivery" /> Entrega</label></fieldset>
+              <fieldset class="preferences"><legend>Preferências de encontro</legend><label><input type="checkbox" id="salePublic" checked /> Encontro público</label><label><input type="checkbox" id="salePickup" checked /> Retirada</label><label><input type="checkbox" id="saleDelivery" checked /> Entrega</label></fieldset>
             </div>
 
             <!-- Card: Destinos e ritmo -->
@@ -361,7 +370,96 @@
           </section>
 
           <!-- ============================================================
-               TELA 2: MEUS GRUPOS
+               TELA 2: MARKETPLACE / VENDA DE ITENS
+          ============================================================ -->
+          <section id="view-marketplace" class="view" data-view-section="marketplace">
+            <div class="page-header">
+              <h1 class="page-title">Marketplace</h1>
+              <p class="page-subtitle">Publique itens no Marketplace ou somente nos grupos de vendas selecionados.</p>
+            </div>
+
+            <div class="card" id="marketplace-connection-card">
+              <div class="card-header card-header--between">
+                <div>
+                  <h2 class="card-title">Conexão do Facebook</h2>
+                  <p id="marketplace-connection-status" class="helper-text">Conecte o Chromium em Publicações antes de iniciar.</p>
+                </div>
+                <button type="button" class="btn btn--secondary btn--sm" data-go="publicacoes">Abrir conexão</button>
+              </div>
+            </div>
+
+            <div class="card" id="marketplace-mode-card">
+              <div class="card-header"><h2 class="card-title">Modo de venda</h2></div>
+              <div class="field">
+                <label class="field-label" for="marketplace-mode">Destino exclusivo</label>
+                <select id="marketplace-mode" class="input select">
+                  <option value="marketplace">Marketplace (Item)</option>
+                  <option value="sale">Grupo de vendas (Item)</option>
+                </select>
+              </div>
+              <p id="marketplace-mode-hint" class="helper-text">O Marketplace não usa links de grupos. O modo de grupo usa somente os links selecionados em Meus grupos.</p>
+            </div>
+
+            <div class="card" id="marketplace-batch-card">
+              <div class="card-header card-header--between">
+                <div>
+                  <h2 id="marketplace-slots-title" class="card-title">Anúncios e slots</h2>
+                  <p class="helper-text">Cada slot pode repetir ou variar título, preço e fotos. Os nomes da sequência são ordenados automaticamente; demais nomes mantêm a ordem selecionada.</p>
+                </div>
+                <div class="batch-actions">
+                  <button type="button" id="marketplace-add-slot" class="btn btn--secondary btn--sm">+ Adicionar slot</button>
+                  <button type="button" id="marketplace-remove-slot" class="btn btn--secondary btn--sm">Remover último slot</button>
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="field" id="marketplace-quantity-field">
+                  <label class="field-label" for="marketplace-quantity">Anúncios por execução (1 a 6)</label>
+                  <input id="marketplace-quantity" class="input" type="number" min="1" max="6" value="1" />
+                </div>
+                <div class="field" id="marketplace-rotation-field">
+                  <label class="field-label" for="marketplace-rotation">Rotação dos slots</label>
+                  <select id="marketplace-rotation" class="input select">
+                    <option value="sequential">Sequencial</option>
+                    <option value="random">Aleatório</option>
+                    <option value="off">Repetir o primeiro slot</option>
+                  </select>
+                </div>
+              </div>
+              <p id="marketplace-batch-help" class="helper-text">Marketplace: 1.PNG → 2.PNG → 3.PNG → 4.jpg → 5.jpg → 6.PNG. Grupo de vendas: g1.jpg → g2.jpg → g3.PNG → g6.jpg.</p>
+              <div id="marketplace-slots" class="marketplace-slots"></div>
+            </div>
+
+            <div class="card hidden" id="marketplace-group-card">
+              <div class="card-header card-header--between">
+                <div>
+                  <h2 class="card-title">Grupos de vendas selecionados</h2>
+                  <p id="marketplace-selected-groups" class="helper-text">Nenhum grupo selecionado.</p>
+                </div>
+                <button type="button" class="btn btn--primary btn--sm" data-go="meus-grupos">Selecionar em Meus grupos</button>
+              </div>
+              <p id="marketplace-group-help" class="helper-text">Antes de preencher, o app verifica Compra e venda, Vender algo ou Criar novo classificado. Se o grupo não aceitar, o motivo group_sale_unsupported será registrado e o próximo grupo será processado.</p>
+            </div>
+
+            <div class="card" id="marketplace-run-card">
+              <div class="card-header card-header--between">
+                <div>
+                  <h2 class="card-title">Execução</h2>
+                  <p id="marketplace-operation-state" class="helper-text" role="status">Pronto para um novo lote.</p>
+                </div>
+                <span id="marketplace-operation-badge" class="badge badge--neutral">Pronto</span>
+              </div>
+              <div class="batch-actions">
+                <button type="button" id="marketplace-start" class="btn btn--primary">Iniciar fluxo de venda</button>
+                <button type="button" id="marketplace-continue" class="btn btn--secondary">Continuar / postar mais</button>
+                <button type="button" id="marketplace-stop" class="btn btn--danger-subtle" disabled>Parar fluxo</button>
+              </div>
+              <p id="marketplace-status" class="inline-status" role="status"></p>
+              <div id="marketplace-results" class="marketplace-results" aria-live="polite"></div>
+            </div>
+          </section>
+
+          <!-- ============================================================
+               TELA 3: MEUS GRUPOS
           ============================================================ -->
           <section id="view-meus-grupos" class="view" data-view-section="meus-grupos">
             <div class="page-header">
@@ -733,7 +831,7 @@
 
               <div class="pix-box">
                 <div class="qr-wrapper" aria-label="QR Code de apoio ao projeto">
-                  <img src="assets/pix-doacao.png" alt="QR Code de apoio ao projeto" class="pix-qr" />
+                  <img src="assets/mercadopago-sistemsmart.png" alt="QR Code para contribuir pelo Mercado Pago" class="pix-qr" data-mp-url="https://link.mercadopago.com.br/sistemsmart" />
                 </div>
 
                 <div class="pix-details">
@@ -768,12 +866,21 @@
       <div class="support-popup-content">
         <h2 id="support-popup-title" class="support-popup-title">Apoie o MACRODIV</h2>
         <div class="support-popup-qr-wrapper">
-          <img id="support-popup-qr" src="assets/pix-11913028882.png" alt="QR Code da chave PIX" class="support-popup-qr" />
+          <div class="support-popup-qr-item">
+            <img id="support-popup-qr" src="assets/mercadopago-sistemsmart.png" alt="QR Code para contribuir pelo Mercado Pago" class="support-popup-qr" data-mp-url="https://link.mercadopago.com.br/sistemsmart" />
+            <span class="support-popup-qr-label">Mercado Pago</span>
+          </div>
+          <div class="support-popup-qr-item">
+            <img id="support-popup-pix-qr" src="assets/pix-11913028882.png" alt="QR Code da chave PIX" class="support-popup-qr support-popup-qr--pix" />
+            <span class="support-popup-qr-label">PIX</span>
+          </div>
         </div>
-        <p id="support-popup-message" class="support-popup-message">se esse aplicativo te ajuda no dia a dia nas divulgaçoes, copie o pix e contribua. os valores arrecadados ajudam nas melhorias e atualização do app.</p>
+        <p id="support-popup-message" class="support-popup-message">Se este aplicativo te ajuda no dia a dia das divulgações, aponte a câmera para o QR Code do Mercado Pago ou use o botão abaixo para contribuir. Você também pode copiar a chave PIX. Os valores arrecadados ajudam nas melhorias e nas atualizações do aplicativo.</p>
         <span class="support-popup-key">11913028882</span>
         <button type="button" id="btn-copy-pix-popup" class="btn support-popup-copy">Copiar chave PIX</button>
         <span id="pix-copy-feedback" class="support-popup-feedback" role="status" aria-live="polite"></span>
+        <button type="button" id="btn-open-mp-popup" class="btn support-popup-copy" data-mp-url="https://link.mercadopago.com.br/sistemsmart">Abrir Mercado Pago</button>
+        <span id="mp-popup-feedback" class="support-popup-feedback" role="status" aria-live="polite"></span>
         <button type="button" id="btn-support-continue" class="btn support-popup-continue">Continuar</button>
       </div>
     </div>
@@ -801,6 +908,7 @@
   <script src="screens/groups.js"></script>
   <script src="screens/logs.js"></script>
   <script src="screens/settings.js"></script>
+  <script src="screens/marketplace.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

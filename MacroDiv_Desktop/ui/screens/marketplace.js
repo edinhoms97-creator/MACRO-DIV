@@ -1,0 +1,346 @@
+/* Dedicated Marketplace / group-sale item screen. Common posts stay in publish.js. */
+(() => {
+  'use strict';
+  const UI = window.MacroDivUI;
+  const { state, $, invoke, unwrap, escapeHtml, toast, status } = UI;
+  const on = (id, event, fn) => { const element = $(id); if (element) element.addEventListener(event, fn); };
+  let slots = [];
+  let saveTimer = null;
+
+  const CONDITIONS = [
+    ['good', 'Usado — boas condições'], ['new', 'Novo'],
+    ['like_new', 'Usado — como novo'], ['fair', 'Usado — em condições razoáveis'],
+  ];
+  const MIME_BY_EXTENSION = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
+
+  function blankSlot() {
+    return {
+      titulo: '', preco: '', condicao: 'good', categoria: 'Diversos', descricao: '',
+      disponibilidade: 'Anunciar como item único', localizacao: '', fotos: [],
+      encontro_publico: true, retirada: true, entrega: true,
+      rotulo_ia: false, promover_apos_publicar: false, grupos_extra: [],
+    };
+  }
+  function conditionCode(value) {
+    const raw = String(value || 'good').trim();
+    if (CONDITIONS.some(([code]) => code === raw)) return raw;
+    const normalized = raw.toLowerCase();
+    if (normalized === 'novo' || normalized === 'new') return 'new';
+    if (normalized.includes('como novo') || normalized.includes('estado de novo') || normalized.includes('like new')) return 'like_new';
+    if (normalized.includes('razo') || normalized.includes('fair')) return 'fair';
+    return 'good';
+  }
+  function normalizeSlot(raw) {
+    const item = { ...blankSlot(), ...(raw && typeof raw === 'object' ? raw : {}) };
+    item.condicao = conditionCode(item.condicao);
+    item.fotos = Array.isArray(item.fotos) ? item.fotos.slice() : (Array.isArray(item.photos) ? item.photos.slice() : []);
+    item.grupos_extra = Array.isArray(item.grupos_extra) ? item.grupos_extra.slice(0, 20) : [];
+    return item;
+  }
+  function photoName(photo) {
+    if (typeof photo === 'string') return photo.split(/[\\/]/).pop() || photo;
+    return photo?.name || photo?.id || 'Foto';
+  }
+  function photoKind(photo) {
+    return typeof photo === 'object' && photo?.kind === 'video' ? 'video' : 'image';
+  }
+  function markDirty() {
+    state.marketplaceDirty = true;
+  }
+  function scheduleSave() {
+    markDirty();
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { void saveDraft(); }, 450);
+  }
+
+  function legacyMarketplaceDraft() {
+    const legacy = state.draft || {};
+    const listing = legacy.listing && typeof legacy.listing === 'object' ? legacy.listing : {};
+    const variations = Array.isArray(legacy.variations) && legacy.variations.length ? legacy.variations : [{ text: legacy.message || '', photos: legacy.photos || [], video: null }];
+    const meetingPreferences = listing.preferences || {};
+    const items = variations.slice(0, 6).map(variation => ({
+      titulo: listing.title || '', preco: listing.price || '', condicao: listing.condition || 'good',
+      categoria: listing.category || 'Diversos', descricao: variation.text || variation.message || '',
+      disponibilidade: 'Anunciar como item único', localizacao: listing.location || '',
+      fotos: Array.isArray(variation.photos) ? variation.photos : (Array.isArray(variation.media) ? variation.media : []),
+      encontro_publico: meetingPreferences.public === undefined ? true : meetingPreferences.public === true,
+      retirada: meetingPreferences.pickup === undefined ? true : meetingPreferences.pickup === true,
+      entrega: meetingPreferences.delivery === undefined ? true : meetingPreferences.delivery === true,
+      rotulo_ia: false, promover_apos_publicar: false, grupos_extra: [],
+    }));
+    return {
+      mode: legacy.mode === 'sale' ? 'sale' : 'marketplace', quantity: Math.max(1, Math.min(6, items.length)),
+      rotation: 'sequential', items, group_urls: legacy.mode === 'sale' ? (legacy.selected_group_urls || []) : [],
+    };
+  }
+  function selectedGroupUrls() {
+    // The sale flow uses only explicit selections from Meus grupos. It must
+    // not inherit the common composer's manual/all-groups destination mode.
+    return [...new Set([...(state.selected || [])].map(UI.canonicalGroupUrl).filter(Boolean))];
+  }
+  function populateDraft() {
+    let draft = state.marketplaceDraft || {};
+    if ((!Array.isArray(draft.items) || !draft.items.length) && (state.draft?.mode === 'sale' || state.draft?.mode === 'marketplace')) {
+      draft = legacyMarketplaceDraft();
+      state.marketplaceDraft = draft;
+    }
+    if (draft.mode === 'sale' && !(state.selected?.size) && !state.dirty && Array.isArray(draft.group_urls)) {
+      state.selected = new Set(draft.group_urls.map(UI.canonicalGroupUrl).filter(Boolean));
+    }
+    const items = Array.isArray(draft.items) ? draft.items.slice(0, 6).map(normalizeSlot) : [];
+    slots = items.length ? items : [blankSlot()];
+    if ($('marketplace-mode')) $('marketplace-mode').value = draft.mode === 'sale' ? 'sale' : 'marketplace';
+    if ($('marketplace-quantity')) $('marketplace-quantity').value = String(Math.max(1, Math.min(6, Number(draft.quantity) || 1)));
+    if ($('marketplace-rotation')) $('marketplace-rotation').value = ['sequential', 'random', 'off'].includes(draft.rotation) ? draft.rotation : 'sequential';
+    renderSlots(); toggleMode(); renderGroupSummary(); renderOperation();
+    state.marketplaceDirty = false;
+  }
+
+  function optionsFor(condition) {
+    return CONDITIONS.map(([code, label]) => `<option value="${code}"${code === condition ? ' selected' : ''}>${escapeHtml(label)}</option>`).join('');
+  }
+  function photosMarkup(slot, index) {
+    if (!slot.fotos.length) return '<span class="helper-text">Nenhuma foto selecionada.</span>';
+    return slot.fotos.map((photo, photoIndex) => {
+      const name = photoName(photo);
+      return `<span class="media-chip">${photoKind(photo) === 'video' ? 'Vídeo' : 'Foto'}: ${escapeHtml(name)} <button type="button" class="btn btn--danger-subtle btn--sm" data-action="remove-photo" data-slot="${index}" data-photo="${photoIndex}" aria-label="Remover ${escapeHtml(name)}">Remover</button></span>`;
+    }).join('');
+  }
+  function slotMarkup(slot, index) {
+    const number = index + 1;
+    return `<article class="card marketplace-slot" data-slot-card="${index}">
+      <div class="card-header card-header--between"><h3 class="card-title">Anúncio ${number}</h3><span class="badge badge--neutral">Slot ${number}</span></div>
+      <div class="form-grid">
+        <label class="field wide">Título <input class="input" data-slot="${index}" data-field="titulo" maxlength="100" value="${escapeHtml(slot.titulo)}" placeholder="Título do item" /></label>
+        <label class="field">Preço <input class="input" data-slot="${index}" data-field="preco" inputmode="decimal" value="${escapeHtml(slot.preco)}" placeholder="Valor do item" /></label>
+        <label class="field">Condição <select class="input select" data-slot="${index}" data-field="condicao">${optionsFor(slot.condicao)}</select></label>
+        <label class="field wide">Categoria <input class="input" data-slot="${index}" data-field="categoria" value="${escapeHtml(slot.categoria)}" placeholder="Categoria do item" /></label>
+        <label class="field wide">Descrição <textarea class="textarea" data-slot="${index}" data-field="descricao" rows="3" placeholder="Detalhes do item">${escapeHtml(slot.descricao)}</textarea></label>
+        <label class="field">Disponibilidade <input class="input" data-slot="${index}" data-field="disponibilidade" value="${escapeHtml(slot.disponibilidade)}" placeholder="Anunciar como item único" /></label>
+        <label class="field">Localização <input class="input" data-slot="${index}" data-field="localizacao" value="${escapeHtml(slot.localizacao)}" placeholder="Cidade e UF" /></label>
+      </div>
+      <div class="field">
+        <span class="field-label">Fotos — mantenha a ordem desejada</span>
+        <input type="file" data-action="slot-files" data-slot="${index}" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" multiple hidden />
+        <div class="batch-actions"><button type="button" class="btn btn--secondary btn--sm" data-action="choose-photos" data-slot="${index}">Selecionar fotos</button>${slot.fotos.length ? `<button type="button" class="btn btn--danger-subtle btn--sm" data-action="clear-photos" data-slot="${index}">Remover todas as fotos</button>` : ''}</div>
+        <div class="media-preview" data-photos="${index}">${photosMarkup(slot, index)}</div>
+      </div>
+      <fieldset class="preferences"><legend>Preferências de encontro</legend>
+        <label><input type="checkbox" data-slot="${index}" data-field="encontro_publico"${slot.encontro_publico ? ' checked' : ''} /> Encontro público</label>
+        <label><input type="checkbox" data-slot="${index}" data-field="retirada"${slot.retirada ? ' checked' : ''} /> Retirada</label>
+        <label><input type="checkbox" data-slot="${index}" data-field="entrega"${slot.entrega ? ' checked' : ''} /> Entrega</label>
+      </fieldset>
+    </article>`;
+  }
+  function renderSlots() {
+    const container = $('marketplace-slots');
+    if (!container) return;
+    container.innerHTML = slots.map(slotMarkup).join('');
+    if ($('marketplace-remove-slot')) $('marketplace-remove-slot').disabled = slots.length <= 1;
+    if ($('marketplace-add-slot')) $('marketplace-add-slot').disabled = slots.length >= 6;
+  }
+
+  function toggleMode() {
+    const mode = $('marketplace-mode')?.value || 'marketplace';
+    const sale = mode === 'sale';
+    $('marketplace-group-card')?.classList.toggle('hidden', !sale);
+    $('marketplace-quantity-field')?.classList.toggle('hidden', sale);
+    $('marketplace-rotation-field')?.classList.toggle('hidden', sale);
+    if ($('marketplace-slots-title')) $('marketplace-slots-title').textContent = sale ? 'Item para venda nos grupos' : 'Anúncios e slots';
+    if ($('marketplace-mode-hint')) $('marketplace-mode-hint').textContent = sale
+      ? 'Somente os links selecionados em Meus grupos serão abertos. Grupos sem classificados serão registrados como group_sale_unsupported.'
+      : 'O destino é somente facebook.com/marketplace/create/item/. Links de grupos não serão usados.';
+    renderGroupSummary();
+  }
+  function renderGroupSummary() {
+    const element = $('marketplace-selected-groups');
+    if (!element) return;
+    const urls = selectedGroupUrls();
+    element.textContent = urls.length ? `${urls.length} grupo(s) selecionado(s) em Meus grupos.` : 'Nenhum grupo selecionado. Use Meus grupos antes de iniciar.';
+  }
+
+  function slotPayload(slot) {
+    return {
+      titulo: slot.titulo, preco: slot.preco, condicao: slot.condicao,
+      categoria: slot.categoria, descricao: slot.descricao,
+      disponibilidade: slot.disponibilidade, localizacao: slot.localizacao,
+      fotos: slot.fotos, encontro_publico: !!slot.encontro_publico,
+      retirada: !!slot.retirada, entrega: !!slot.entrega,
+      rotulo_ia: !!slot.rotulo_ia, promover_apos_publicar: false,
+      grupos_extra: slot.grupos_extra || [],
+    };
+  }
+  function payload() {
+    const mode = $('marketplace-mode')?.value || 'marketplace';
+    return {
+      mode, quantity: Number($('marketplace-quantity')?.value || 1),
+      rotation: $('marketplace-rotation')?.value || 'sequential',
+      items: slots.map(slotPayload),
+      group_urls: mode === 'sale' ? selectedGroupUrls() : [],
+    };
+  }
+  function validate(data) {
+    if (!data.items.length || data.items.length > 6) throw new Error('Configure de 1 a 6 slots.');
+    if (data.mode === 'marketplace' && (!Number.isInteger(data.quantity) || data.quantity < 1 || data.quantity > 6)) throw new Error('O lote deve ter de 1 a 6 anúncios.');
+    data.items.forEach((item, index) => {
+      if (!String(item.titulo || '').trim()) throw new Error(`Informe o título do slot ${index + 1}.`);
+      if (!String(item.preco || '').trim()) throw new Error(`Informe o preço do slot ${index + 1}.`);
+      if (!String(item.localizacao || '').trim()) throw new Error(`Informe a localização do slot ${index + 1}.`);
+      if (!String(item.descricao || '').trim()) throw new Error(`Informe a descrição do slot ${index + 1}.`);
+      if (!String(item.disponibilidade || '').trim()) throw new Error(`Informe a disponibilidade do slot ${index + 1}.`);
+      if (!item.fotos.length) throw new Error(`Selecione ao menos uma foto no slot ${index + 1}.`);
+      if (data.mode === 'marketplace' && !String(item.categoria || '').trim()) throw new Error(`Informe a categoria do slot ${index + 1}.`);
+    });
+    if (data.mode === 'sale' && !data.group_urls.length) throw new Error('Selecione ao menos um grupo em Meus grupos.');
+  }
+
+  async function saveDraft() {
+    try {
+      const result = unwrap(await invoke('save_marketplace_draft', payload()));
+      state.marketplaceDraft = result.draft;
+      state.marketplaceDirty = false;
+      return result;
+    } catch (error) {
+      status('marketplace-status', error.message, 'error');
+      return null;
+    }
+  }
+
+  function readDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error || new Error('Falha ao ler a imagem.'));
+      reader.onabort = () => reject(new Error('Leitura cancelada.'));
+      reader.readAsDataURL(file);
+    });
+  }
+  function mediaMime(file) {
+    const extension = String(file.name || '').split('.').pop().toLowerCase();
+    const reported = String(file.type || '').toLowerCase();
+    return ['image/png', 'image/jpeg', 'image/webp'].includes(reported) ? reported : (MIME_BY_EXTENSION[extension] || reported);
+  }
+  async function savePhoto(file) {
+    const mime = mediaMime(file);
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(mime)) throw new Error(`Formato não aceito: ${file.name}. Use PNG, JPG ou WEBP.`);
+    if (file.size > 10 * 1024 * 1024) throw new Error(`A imagem ${file.name} deve ter até 10 MB.`);
+    const data = await readDataUrl(file), encoded = String(data).split(',', 2)[1] || '';
+    const result = unwrap(await invoke('save_media', `data:${mime};base64,${encoded}`, file.name));
+    return result.media;
+  }
+  async function handleSlotFiles(index, files) {
+    if (!files.length || !slots[index]) return;
+    try {
+      if (files.length > 10) throw new Error('Use até 10 fotos por anúncio.');
+      if (files.reduce((sum, file) => sum + file.size, 0) > 30 * 1024 * 1024) throw new Error('As fotos devem totalizar no máximo 30 MB.');
+      const saved = [];
+      for (const file of files) saved.push(await savePhoto(file));
+      // set_input_files receives this array in the same order in Python.
+      slots[index].fotos = saved;
+      renderSlots(); scheduleSave();
+      toast('Fotos salvas na ordem selecionada.', 'success');
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  function removePhoto(slotIndex, photoIndex) {
+    const slot = slots[slotIndex], index = Number(photoIndex);
+    if (!slot || !Number.isInteger(index) || index < 0 || index >= slot.fotos.length) return;
+    slot.fotos.splice(index, 1);
+    renderSlots(); scheduleSave();
+    toast('Foto removida do anexo. O arquivo da biblioteca foi preservado.', 'success');
+  }
+  function clearSlotPhotos(slotIndex) {
+    if (!slots[slotIndex]) return;
+    slots[slotIndex].fotos = [];
+    renderSlots(); scheduleSave();
+    toast('Todas as fotos foram removidas deste anexo.', 'success');
+  }
+  function addSlot() {
+    if (slots.length >= 6) return toast('Use no máximo 6 slots.', 'error');
+    slots.push(blankSlot()); renderSlots(); scheduleSave();
+  }
+  function removeLastSlot() {
+    if (slots.length <= 1) return toast('Mantenha ao menos um slot.', 'error');
+    slots.pop(); renderSlots(); scheduleSave();
+  }
+
+  async function start(continueBatch = false) {
+    const operation = state.marketplaceOperation;
+    if (operation?.running) return toast('Aguarde o fluxo atual terminar.', 'error');
+    try {
+      const data = payload(); validate(data);
+      const method = continueBatch ? 'continue_marketplace_flow' : 'start_marketplace_flow';
+      const result = unwrap(await invoke(method, data));
+      state.marketplaceOperation = result.operation;
+      status('marketplace-status', continueBatch ? 'Novo lote iniciado sem reiniciar o app.' : 'Fluxo de venda iniciado.', 'success');
+      renderOperation(); await UI.refresh(false);
+    } catch (error) { status('marketplace-status', error.message, 'error'); toast(error.message, 'error'); }
+  }
+  async function stop() {
+    try {
+      const result = unwrap(await invoke('stop_marketplace_flow'));
+      state.marketplaceOperation = result.operation; renderOperation();
+      toast('Parada solicitada; o resultado atual será preservado.');
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  function renderOperation(operation) {
+    const current = operation || state.marketplaceOperation || { running: false, results: [] };
+    state.marketplaceOperation = current;
+    const running = !!current.running;
+    if ($('marketplace-operation-state')) $('marketplace-operation-state').textContent = current.message || (running ? 'Fluxo em execução.' : 'Pronto para um novo lote.');
+    if ($('marketplace-operation-badge')) {
+      $('marketplace-operation-badge').textContent = running ? 'Em execução' : 'Pronto';
+      $('marketplace-operation-badge').className = `badge badge--${running ? 'warning' : 'neutral'}`;
+    }
+    if ($('marketplace-start')) $('marketplace-start').disabled = running;
+    if ($('marketplace-continue')) $('marketplace-continue').disabled = running;
+    if ($('marketplace-stop')) $('marketplace-stop').disabled = !running;
+    const container = $('marketplace-results');
+    if (container) {
+      const results = Array.isArray(current.results) ? current.results : [];
+      container.innerHTML = results.length ? results.map(result => `<div class="media-chip"><strong>${escapeHtml(result.status || '—')}</strong> · ${escapeHtml(result.reason || '—')} · ${escapeHtml(result.error || 'Sem erro informado')}</div>`).join('') : '<p class="helper-text">Os resultados aparecerão aqui e também em envios.jsonl / envios.txt.</p>';
+    }
+    if ($('marketplace-connection-status')) $('marketplace-connection-status').textContent = state.browser?.connected ? 'Chromium conectado. Revise os itens antes de iniciar.' : 'Conecte o Chromium em Publicações antes de iniciar.';
+  }
+  function refresh() { renderGroupSummary(); renderOperation(); }
+
+  function handleField(event) {
+    const target = event.target, index = Number(target.dataset?.slot), field = target.dataset?.field;
+    if (!Number.isInteger(index) || !slots[index] || !field || field === 'fotos') return;
+    slots[index][field] = target.type === 'checkbox' ? target.checked : target.value;
+    scheduleSave();
+  }
+  function handleAction(event) {
+    const target = event.target, action = target.dataset?.action, index = Number(target.dataset?.slot);
+    if (!action) return;
+    if (action === 'choose-photos') {
+      const card = target.closest?.('[data-slot-card]');
+      card?.querySelector?.('input[type="file"]')?.click();
+    } else if (action === 'remove-photo') removePhoto(index, Number(target.dataset.photo));
+    else if (action === 'clear-photos') clearSlotPhotos(index);
+  }
+  function handleFiles(event) {
+    const target = event.target;
+    if (target.dataset?.action !== 'slot-files') return;
+    const files = [...(target.files || [])];
+    target.value = '';
+    void handleSlotFiles(Number(target.dataset.slot), files);
+  }
+
+  function bind() {
+    on('marketplace-mode', 'change', () => { toggleMode(); scheduleSave(); });
+    on('marketplace-quantity', 'input', scheduleSave); on('marketplace-rotation', 'change', scheduleSave);
+    on('marketplace-add-slot', 'click', addSlot); on('marketplace-remove-slot', 'click', removeLastSlot);
+    on('marketplace-start', 'click', () => start(false)); on('marketplace-continue', 'click', () => start(true)); on('marketplace-stop', 'click', stop);
+    const container = $('marketplace-slots');
+    if (container) {
+      container.addEventListener('input', handleField); container.addEventListener('change', handleField);
+      container.addEventListener('change', handleFiles); container.addEventListener('click', handleAction);
+    }
+  }
+
+  UI.screens.marketplace = {
+    bind, populateDraft, renderSlots, toggleMode, refresh, renderOperation, renderGroupSummary,
+    payload, validate, saveDraft, start, stop, addSlot, removeLastSlot, removePhoto, clearSlotPhotos,
+    selectedGroupUrls, handleSlotFiles,
+  };
+})();

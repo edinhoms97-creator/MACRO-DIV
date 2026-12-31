@@ -1,0 +1,1234 @@
+"""Marketplace and group-sale item flows.
+
+The public methods in this module intentionally use the small Playwright API
+surface so they can also be used by the desktop facade and by local tests.  A
+batch never retries a final Postar/Publicar click: preparation and navigation
+may be retried, but an uncertain final click is logged as ``incerto`` and the
+batch stops instead of risking a duplicate advertisement.
+
+Photos are passed to Playwright in the order supplied by the caller.  The UI
+uses the requested slot order (1.PNG, 2.PNG, 3.PNG, 4.jpg, 5.jpg, 6.PNG for
+Marketplace and g1.jpg, g2.jpg, g3.PNG, g6.jpg for group sale) without sorting
+or renaming the files.
+"""
+from __future__ import annotations
+
+import random
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence
+from urllib.parse import urlsplit
+
+from .logs import LogManager
+from .urls import (
+    FACEBOOK_HOSTS,
+    MARKETPLACE_URL,
+    POST_PATH,
+    group_base_url,
+    group_url,
+    normalize_text,
+    same_marketplace_create,
+    validate_listing,
+)
+
+
+MARKETPLACE_PHOTO_SEQUENCE = ("1.PNG", "2.PNG", "3.PNG", "4.jpg", "5.jpg", "6.PNG")
+GROUP_SALE_PHOTO_SEQUENCE = ("g1.jpg", "g2.jpg", "g3.PNG", "g6.jpg")
+
+_CONDITION_LABELS = {
+    "new": "Novo",
+    "like_new": "Usado - estado de novo",
+    "good": "Usado - em boas condições",
+    "fair": "Usado - em condições razoáveis",
+}
+def _condition_key(value: Any) -> str:
+    text = normalize_text(value)
+    for dash in ("-", "–", "—"):
+        text = text.replace(dash, " ")
+    return " ".join(text.split())
+
+
+_CONDITION_BY_LABEL = {
+    _condition_key(label): code for code, label in _CONDITION_LABELS.items()
+}
+_CONDITION_BY_LABEL.update({
+    _condition_key("novo"): "new",
+    _condition_key("usado estado de novo"): "like_new",
+    _condition_key("usado como novo"): "like_new",
+    _condition_key("usado em boas condicoes"): "good",
+    _condition_key("usado em bom estado"): "good",
+    _condition_key("usado em condicoes razoaveis"): "fair",
+    _condition_key("new"): "new",
+    _condition_key("used like new"): "like_new",
+    _condition_key("used good"): "good",
+    _condition_key("used fair"): "fair",
+})
+
+
+def _now_iso() -> str:
+    """Kept for callers that used the standalone module's helper."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+
+
+def _new_id() -> str:
+    return uuid.uuid4().hex
+
+
+def _value(raw: dict[str, Any], *names: str, default: Any = None) -> Any:
+    for name in names:
+        if name in raw and raw[name] is not None:
+            return raw[name]
+    return default
+
+
+def _condition_code(value: Any) -> str:
+    text = str(value or "good").strip()
+    if text in _CONDITION_LABELS:
+        return text
+    return _CONDITION_BY_LABEL.get(_condition_key(text), "good")
+
+
+def _photo_filename(photo: Any) -> str:
+    if isinstance(photo, dict):
+        photo = _value(photo, "name", "path", "file", "source", "id", default="")
+    return str(photo or "").replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _order_photo_sequence(photos: list[Any], mode: str) -> list[Any]:
+    """Apply the requested order when the conventional filenames are present.
+
+    Custom slots remain supported: unrelated/custom filenames retain their
+    caller-supplied order instead of being rejected or renamed.
+    """
+    sequence = GROUP_SALE_PHOTO_SEQUENCE if mode == "sale" else MARKETPLACE_PHOTO_SEQUENCE
+    positions = {name.lower(): index for index, name in enumerate(sequence)}
+    names = [_photo_filename(photo).lower() for photo in photos]
+    if not names or any(name not in positions for name in names):
+        return photos
+    return [photo for _, photo in sorted(zip(names, photos), key=lambda pair: positions[pair[0]])]
+
+
+def _photo_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (str, Path, dict)):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("A lista de fotos é inválida.")
+    return list(value)
+
+
+def item_from_payload(
+    raw: ItemAnuncio | dict[str, Any],
+    mode: str = "marketplace",
+    media_resolver: Callable[[Any], Any] | None = None,
+) -> ItemAnuncio:
+    """Normalize UI/API dictionaries without losing photo order.
+
+    ``DesktopAPI`` supplies ``media_resolver`` so media references remain
+    private to the desktop process.  Standalone callers can use paths directly.
+    """
+    if isinstance(raw, ItemAnuncio):
+        raw = {
+            "titulo": raw.titulo, "preco": raw.preco, "condicao": raw.condicao,
+            "categoria": raw.categoria, "descricao": raw.descricao,
+            "disponibilidade": raw.disponibilidade, "localizacao": raw.localizacao,
+            "fotos": raw.fotos, "encontro_publico": raw.encontro_publico,
+            "retirada": raw.retirada, "entrega": raw.entrega,
+            "rotulo_ia": raw.rotulo_ia,
+            "promover_apos_publicar": raw.promover_apos_publicar,
+            "grupos_extra": raw.grupos_extra,
+        }
+    if not isinstance(raw, dict):
+        raise ValueError("Cada anúncio deve ser um objeto.")
+
+    photos = _order_photo_sequence(_photo_list(_value(raw, "fotos", "photos", "media", default=[])), mode)
+    if media_resolver is not None:
+        resolved = []
+        for photo in photos:
+            if isinstance(photo, dict) and photo.get("kind") == "video":
+                raise ValueError("Os fluxos de venda aceitam somente fotos.")
+            resolved.append(str(media_resolver(photo)))
+        photos = resolved
+    else:
+        normalized_photos = []
+        for photo in photos:
+            if isinstance(photo, dict):
+                if photo.get("kind") == "video":
+                    raise ValueError("Os fluxos de venda aceitam somente fotos.")
+                photo = _value(photo, "path", "file", "source", default=photo.get("id"))
+            if photo is None:
+                raise ValueError("Uma foto não informa um arquivo local.")
+            normalized_photos.append(str(photo))
+        photos = normalized_photos
+
+    condition = _condition_code(_value(raw, "condicao", "condition", default="good"))
+    preferences = raw.get("preferences") if isinstance(raw.get("preferences"), dict) else {}
+
+    def preference(field: str, key: str) -> bool:
+        if field in raw and raw[field] is not None:
+            return bool(raw[field])
+        if key in preferences:
+            return preferences[key] is True
+        # The requested item flow checks these options by default. An explicit
+        # false in an existing draft is still respected.
+        return True
+
+    listing = validate_listing({
+        "kind": "item",
+        "title": _value(raw, "titulo", "title", default=""),
+        "price": _value(raw, "preco", "price", default=""),
+        "category": _value(raw, "categoria", "category", default="Diversos"),
+        "condition": condition,
+        "location": _value(raw, "localizacao", "location", default=""),
+    }, mode)
+    return ItemAnuncio(
+        titulo=listing["title"],
+        preco=listing["price"],
+        condicao=_CONDITION_LABELS[condition],
+        categoria=listing["category"],
+        descricao=str(_value(raw, "descricao", "description", "message", default="") or ""),
+        disponibilidade=str(_value(raw, "disponibilidade", "availability", default="Anunciar como item único") or ""),
+        localizacao=listing["location"],
+        fotos=photos,
+        encontro_publico=preference("encontro_publico", "public"),
+        retirada=preference("retirada", "pickup"),
+        entrega=preference("entrega", "delivery"),
+        rotulo_ia=bool(raw.get("rotulo_ia") is True),
+        promover_apos_publicar=bool(raw.get("promover_apos_publicar") is True),
+        grupos_extra=[] if mode == "marketplace" else [str(group) for group in (_value(raw, "grupos_extra", default=[]) or [])][:20],
+    )
+
+
+@dataclass
+class ItemAnuncio:
+    titulo: str
+    preco: str
+    condicao: str = "Novo"
+    categoria: str = "Diversos"
+    descricao: str = ""
+    disponibilidade: str = "Anunciar como item único"
+    localizacao: str = "São Vicente, SP"
+    fotos: List[str] = field(default_factory=list)
+    encontro_publico: bool = True
+    retirada: bool = True
+    entrega: bool = True
+    rotulo_ia: bool = False
+    promover_apos_publicar: bool = False
+    grupos_extra: List[str] = field(default_factory=list)
+
+    @property
+    def photos(self) -> List[str]:
+        """English alias useful to API consumers; the stored order is unchanged."""
+        return self.fotos
+
+
+class MarketplaceFlowRunner:
+    def __init__(
+        self,
+        log_dir: str | Path | None = None,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        *,
+        log_manager: LogManager | None = None,
+        cancel_event: Any = None,
+        media_resolver: Callable[[Any], Any] | None = None,
+        sleep: Callable[[float], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if log_manager is None:
+            if log_dir is None:
+                raise ValueError("Informe o diretório de logs ou um LogManager.")
+            log_manager = LogManager(log_dir)
+        self.log = log_manager
+        self.log_dir = Path(log_manager.directory)
+        self.on_event = on_event
+        self.cancel_event = cancel_event
+        self.media_resolver = media_resolver
+        self._sleep = sleep or time.sleep
+        self._clock = clock
+        self._seq_cursor = 0
+        self._abort_requested = False
+
+    def reset_for_new_batch(self) -> None:
+        """Make the runner reusable without restarting the desktop app."""
+        self._abort_requested = bool(self.cancel_event and self.cancel_event.is_set())
+
+    def request_abort(self) -> None:
+        self._abort_requested = True
+
+    def _aborted(self) -> bool:
+        return bool(
+            self._abort_requested
+            or (self.cancel_event and self.cancel_event.is_set())
+        )
+
+    def _sleep_for(self, seconds: float) -> None:
+        if seconds <= 0 or self._aborted():
+            return
+        if self.cancel_event is not None:
+            # Event.wait makes Stop responsive during the 12/8/7 second waits.
+            if self.cancel_event.wait(seconds):
+                self._abort_requested = True
+            return
+        self._sleep(seconds)
+
+    def _log(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        """Write through the existing locked/fsync LogManager, never a second logger."""
+        payload = dict(record)
+        submission_id = str(payload.pop("submission_id", None) or _new_id())
+        event = str(payload.pop("event", "resultado"))
+        # LogManager owns timestamps and IDs.  Accepting old standalone records
+        # here keeps the public helper compatible without duplicating fields.
+        payload.pop("ts", None)
+        payload.pop("log_id", None)
+        entry = self.log.record(submission_id, event, **payload)
+        if self.on_event:
+            try:
+                self.on_event(entry)
+            except Exception:
+                pass
+        return entry
+
+    def _select_items(
+        self,
+        itens: Sequence[ItemAnuncio],
+        quantidade: int,
+        modo_rotacao: str = "sequential",
+    ) -> List[ItemAnuncio]:
+        if not itens:
+            return []
+        try:
+            qtd = int(quantidade)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("O lote deve ter de 1 a 6 anúncios.") from exc
+        if not 1 <= qtd <= 6:
+            raise ValueError("O lote deve ter de 1 a 6 anúncios.")
+        pool = list(itens[:6])
+        modo = (modo_rotacao or "sequential").lower()
+        if modo not in {"sequential", "random", "off"}:
+            raise ValueError("O modo de rotação é inválido.")
+        escolhidos: List[ItemAnuncio] = []
+        for _ in range(qtd):
+            if modo == "random":
+                escolhidos.append(random.choice(pool))
+            elif modo == "off":
+                escolhidos.append(pool[0])
+            else:
+                item = pool[self._seq_cursor % len(pool)]
+                self._seq_cursor += 1
+                escolher = item
+                escolhidos.append(escolher)
+        return escolhidos
+
+    def _coerce_items(self, itens: Sequence[ItemAnuncio | dict[str, Any]], mode: str) -> List[ItemAnuncio]:
+        if isinstance(itens, dict):
+            itens = [itens]
+        if not isinstance(itens, Sequence) or isinstance(itens, (str, bytes)):
+            raise ValueError("A lista de anúncios é inválida.")
+        return [item_from_payload(item, mode, self.media_resolver) for item in itens]
+
+    @staticmethod
+    def _count(locator: Any) -> int:
+        try:
+            return int(locator.count())
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _visible(locator: Any) -> bool:
+        try:
+            return MarketplaceFlowRunner._count(locator) > 0 and bool(locator.is_visible())
+        except Exception:
+            return False
+
+    def _first_visible(self, scope: Any, selectors: Sequence[str]) -> Any | None:
+        for selector in selectors:
+            try:
+                locator = scope.locator(selector)
+                count = min(self._count(locator), 30)
+                for index in range(count):
+                    try:
+                        candidate = locator.nth(index)
+                    except Exception:
+                        candidate = locator.first
+                    if self._visible(candidate):
+                        return candidate
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _text_of(locator: Any) -> str:
+        try:
+            return str(locator.inner_text() or "")
+        except Exception:
+            try:
+                return str(locator.text_content() or "")
+            except Exception:
+                return ""
+
+    def _page_text(self, page: Any) -> str:
+        try:
+            return str(page.inner_text("body") or "")
+        except Exception:
+            try:
+                return self._text_of(page.locator("body"))
+            except Exception:
+                return ""
+
+    def _visible_dialog(self, page: Any, contains: str | None = None) -> Any | None:
+        dialogs = []
+        try:
+            locator = page.locator('div[role="dialog"]')
+            dialogs = [locator.nth(index) for index in range(min(self._count(locator), 20))]
+        except Exception:
+            return None
+        wanted = normalize_text(contains) if contains else None
+        for dialog in reversed(dialogs):
+            try:
+                if not dialog.is_visible():
+                    continue
+                if wanted and wanted not in normalize_text(self._text_of(dialog)):
+                    continue
+                return dialog
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _is_final_button_enabled(locator: Any) -> bool:
+        try:
+            if hasattr(locator, "is_enabled") and not locator.is_enabled():
+                return False
+        except Exception:
+            return False
+        try:
+            return str(locator.get_attribute("aria-disabled") or "").lower() != "true"
+        except Exception:
+            # Lightweight test doubles and older wrappers may not expose
+            # get_attribute; the native enabled check above is still valid.
+            return True
+
+    def _click(self, locator: Any, timeout: int = 8000) -> bool:
+        try:
+            locator.wait_for(state="visible", timeout=timeout)
+            if not locator.is_visible() or not locator.is_enabled():
+                return False
+            locator.click(timeout=timeout)
+            return True
+        except Exception:
+            return False
+
+    def _remaining_timeout_ms(self, deadline: float, maximum: int) -> int:
+        remaining = max(1, int((deadline - self._clock()) * 1000))
+        return max(1, min(int(maximum), remaining))
+
+    def _wait_and_reload_if_needed(
+        self,
+        page: Any,
+        ready_check: Callable[[], bool],
+        deadline: float,
+        initial_wait: float = 12.0,
+        reload_wait: float = 8.0,
+        max_reloads: int = 2,
+    ) -> bool:
+        """Wait 12 s, then perform at most two reload/8 s attempts."""
+        started = self._clock()
+        # The iteration bound also makes a fake clock/sleep safe in unit tests.
+        for _ in range(max(1, int(initial_wait / 0.5))):
+            if self._aborted() or self._clock() >= deadline:
+                return False
+            try:
+                if ready_check():
+                    return True
+            except Exception:
+                pass
+            self._sleep_for(0.5)
+            if self._clock() - started >= initial_wait:
+                break
+        for _ in range(max(0, int(max_reloads))):
+            if self._aborted() or self._clock() >= deadline:
+                return False
+            try:
+                page.reload(wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 25000))
+            except TypeError:
+                try:
+                    page.reload(timeout=self._remaining_timeout_ms(deadline, 25000))
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            reloaded = self._clock()
+            for _ in range(max(1, int(reload_wait / 0.5))):
+                if self._aborted() or self._clock() >= deadline:
+                    return False
+                try:
+                    if ready_check():
+                        return True
+                except Exception:
+                    pass
+                self._sleep_for(0.5)
+                if self._clock() - reloaded >= reload_wait:
+                    break
+        return False
+
+    def _dismiss_boost_popup_if_present(self, page: Any) -> bool:
+        """Close only a visible boost/promote dialog, never an unrelated modal."""
+        dialogs = []
+        try:
+            locator = page.locator('div[role="dialog"]')
+            dialogs = [locator.nth(index) for index in range(min(self._count(locator), 10))]
+        except Exception:
+            return False
+        for dialog in reversed(dialogs):
+            try:
+                if not dialog.is_visible():
+                    continue
+                text = normalize_text(self._text_of(dialog))
+                if not any(word in text for word in ("impulsionar", "promover", "boost", "promote", "agora nao", "nao, obrigado", "pular")):
+                    continue
+                button = self._first_visible(dialog, (
+                    'button[aria-label*="Fechar" i]',
+                    '[role="button"]:has-text("Agora não")',
+                    '[role="button"]:has-text("Agora não, obrigado")',
+                    '[role="button"]:has-text("Não, obrigado")',
+                    '[role="button"]:has-text("Ignorar")',
+                    '[role="button"]:has-text("Pular")',
+                    'button:has-text("Fechar")',
+                ))
+                if button is not None and self._click(button, 3000):
+                    self._sleep_for(0.5)
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _fill_value(self, locator: Any, value: str) -> bool:
+        try:
+            locator.click(timeout=4000)
+            locator.fill("")
+            locator.fill(value)
+            return True
+        except Exception:
+            try:
+                locator.fill(value)
+                return True
+            except Exception:
+                try:
+                    locator.type(value, delay=30)
+                    return True
+                except Exception:
+                    return False
+
+    def _fill_scope_text(self, scope: Any, labels: Sequence[str], value: str) -> bool:
+        if not value:
+            return True
+        for label in labels:
+            candidates = []
+            try:
+                candidates.append(scope.get_by_label(label, exact=False))
+            except Exception:
+                pass
+            try:
+                candidates.append(scope.locator(
+                    f'input[placeholder*="{label}" i], textarea[placeholder*="{label}" i], '
+                    f'input[aria-label*="{label}" i], textarea[aria-label*="{label}" i], '
+                    f'[contenteditable="true"][aria-label*="{label}" i]'
+                ))
+            except Exception:
+                pass
+            for candidate in candidates:
+                try:
+                    count = min(self._count(candidate), 10)
+                    for index in range(count):
+                        try:
+                            element = candidate.nth(index)
+                        except Exception:
+                            element = candidate.first
+                        if self._visible(element) and self._fill_value(element, value):
+                            return True
+                except Exception:
+                    continue
+        return False
+
+    def _select_combobox_option(self, page: Any, scope: Any, labels: Sequence[str], option_text: str) -> bool:
+        if not str(option_text or "").strip():
+            return True
+        target = normalize_text(option_text)
+        # Some Facebook variants still render a native select. Prefer an exact
+        # visible label, then fall back to the option text/value.
+        for label in labels:
+            try:
+                selects = scope.locator(f'select[aria-label*="{label}" i], label:has-text("{label}") select')
+                for select_index in range(min(self._count(selects), 10)):
+                    select = selects.nth(select_index)
+                    if not select.is_visible():
+                        continue
+                    try:
+                        select.select_option(label=option_text, timeout=5000)
+                        return True
+                    except Exception:
+                        try:
+                            options = select.locator('option')
+                            for option_index in range(self._count(options)):
+                                option = options.nth(option_index)
+                                if target in normalize_text(self._text_of(option)):
+                                    select.select_option(value=option.get_attribute("value") or "", timeout=5000)
+                                    return True
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        for label in labels:
+            try:
+                trigger = self._first_visible(scope, (
+                    f'[role="combobox"][aria-label*="{label}" i]',
+                    f'label:has-text("{label}") [role="combobox"]',
+                    f'div[role="button"]:has-text("{label}")',
+                    f'button:has-text("{label}")',
+                ))
+                if trigger is None or not self._click(trigger, 4000):
+                    continue
+                self._sleep_for(0.5)
+                options = page.locator('[role="option"], [role="listbox"] [role="menuitem"], [role="menu"] [role="menuitem"]')
+                for index in range(min(self._count(options), 50)):
+                    try:
+                        option = options.nth(index)
+                        if not option.is_visible():
+                            continue
+                        text = normalize_text(self._text_of(option))
+                        if text == target or target in text:
+                            if self._click(option, 4000):
+                                self._sleep_for(0.4)
+                                return True
+                    except Exception:
+                        continue
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+            except Exception:
+                continue
+        return False
+
+    def _fill_location_autocomplete(self, page: Any, scope: Any, location: str) -> bool:
+        if not location:
+            return True
+        candidates = []
+        try:
+            candidates.append(scope.get_by_label("Localização", exact=False))
+        except Exception:
+            pass
+        try:
+            candidates.append(scope.locator('input[aria-label*="Localização" i], input[placeholder*="Cidade" i], input[placeholder*="Localização" i]'))
+        except Exception:
+            pass
+        for candidate in candidates:
+            try:
+                count = min(self._count(candidate), 10)
+                for index in range(count):
+                    try:
+                        element = candidate.nth(index)
+                    except Exception:
+                        element = candidate.first
+                    if not self._visible(element):
+                        continue
+                    if not self._fill_value(element, ""):
+                        continue
+                    try:
+                        element.type(location, delay=60)
+                    except Exception:
+                        if not self._fill_value(element, location):
+                            continue
+                    self._sleep_for(1.2)
+                    options = page.locator('[role="option"], ul[role="listbox"] li')
+                    visible_options = []
+                    for option_index in range(min(self._count(options), 30)):
+                        try:
+                            option = options.nth(option_index)
+                            if option.is_visible():
+                                visible_options.append(option)
+                        except Exception:
+                            continue
+                    if not visible_options:
+                        return True
+                    wanted = normalize_text(location).split(",")[0].strip()
+                    for option in visible_options:
+                        text = normalize_text(self._text_of(option))
+                        if text == wanted or text.startswith(wanted + " cidade") or text.startswith(wanted + ","):
+                            if self._click(option, 4000):
+                                self._sleep_for(0.4)
+                                return True
+                    try:
+                        page.keyboard.press("Escape")
+                    except Exception:
+                        pass
+                    return False
+            except Exception:
+                continue
+        return False
+
+    def _set_checkbox_by_text(self, scope: Any, texts: Sequence[str], desired: bool) -> bool:
+        for text in texts:
+            try:
+                row = self._first_visible(scope, (
+                    f'label:has-text("{text}")',
+                    f'div[role="checkbox"]:has-text("{text}")',
+                ))
+                if row is None:
+                    continue
+                try:
+                    checkbox = row.locator('input[type="checkbox"]').first
+                    if self._count(checkbox):
+                        checked = bool(checkbox.is_checked())
+                        if checked != desired and hasattr(checkbox, "set_checked"):
+                            checkbox.set_checked(desired)
+                            return True
+                        if checked != desired:
+                            return self._click(row, 3000)
+                        return True
+                except Exception:
+                    pass
+                checked = normalize_text(row.get_attribute("aria-checked") or "") == "true"
+                if checked != desired:
+                    return self._click(row, 3000)
+                return True
+            except Exception:
+                continue
+        # A missing control is not proof of the requested state, even when the
+        # desired value is False. Fail closed instead of silently ignoring it.
+        return False
+
+    def _fill_item_fields(self, page: Any, scope: Any, item: ItemAnuncio) -> Dict[str, bool]:
+        if not item.fotos:
+            return {"fotos_ok": False}
+        fotos_ok = False
+        try:
+            file_inputs = scope.locator('input[type="file"]')
+            if self._count(file_inputs) > 0:
+                file_inputs.first.set_input_files(item.fotos)
+                self._sleep_for(2.0)
+                fotos_ok = True
+        except Exception:
+            fotos_ok = False
+
+        # Expand details before looking for fields hidden by Facebook's React UI.
+        try:
+            more = self._first_visible(scope, (
+                '[role="button"]:has-text("Mais detalhes")',
+                'button:has-text("Mais detalhes")',
+                'summary:has-text("Mais detalhes")',
+                '[role="button"]:has-text("More details")',
+            ))
+            if more is not None:
+                self._click(more, 2500)
+                self._sleep_for(0.4)
+        except Exception:
+            pass
+
+        title_ok = self._fill_scope_text(scope, ("Título", "Title"), item.titulo)
+        price_ok = self._fill_scope_text(scope, ("Preço", "Price"), item.preco)
+        category_ok = self._select_combobox_option(page, scope, ("Categoria", "Category"), item.categoria)
+        condition_ok = self._select_combobox_option(page, scope, ("Condição", "Estado", "Condition"), item.condicao)
+        description_ok = bool(str(item.descricao or "").strip()) and self._fill_scope_text(scope, ("Descrição", "Description"), item.descricao)
+        availability_ok = bool(str(item.disponibilidade or "").strip()) and self._select_combobox_option(
+            page, scope, ("Disponibilidade", "Availability"), item.disponibilidade,
+        )
+        location_ok = self._fill_location_autocomplete(page, scope, item.localizacao)
+        public_ok = self._set_checkbox_by_text(scope, ("Encontro público", "Public meeting"), item.encontro_publico)
+        pickup_ok = self._set_checkbox_by_text(scope, ("Retirada", "Pickup"), item.retirada)
+        delivery_ok = self._set_checkbox_by_text(scope, ("Entrega", "Delivery"), item.entrega)
+        return {
+            "fotos_ok": fotos_ok,
+            "titulo_ok": title_ok,
+            "preco_ok": price_ok,
+            "cat_ok": category_ok,
+            "cond_ok": condition_ok,
+            "desc_ok": description_ok,
+            "disp_ok": availability_ok,
+            "loc_ok": location_ok,
+            "public_ok": public_ok,
+            "pickup_ok": pickup_ok,
+            "delivery_ok": delivery_ok,
+        }
+
+    @staticmethod
+    def _missing_fields(checks: Dict[str, bool], item: ItemAnuncio, mode: str) -> list[str]:
+        required = [
+            "fotos_ok", "titulo_ok", "preco_ok", "cond_ok", "loc_ok",
+            "desc_ok", "disp_ok", "public_ok", "pickup_ok", "delivery_ok",
+        ]
+        if mode == "marketplace":
+            required.append("cat_ok")
+        return [name for name in required if not checks.get(name, False)]
+
+    @staticmethod
+    def _base_record(submission_id: str, event: str, attempt: int, strategy: str, url: str, group: str) -> Dict[str, Any]:
+        return {
+            "submission_id": submission_id, "event": event, "attempt": attempt,
+            "strategy": strategy, "url": url, "grupo_url": group,
+        }
+
+    def _result(
+        self,
+        results: List[Dict[str, Any]],
+        submission_id: str,
+        attempt: int,
+        strategy: str,
+        url: str,
+        group: str,
+        *,
+        status: str,
+        reason: str,
+        error: str | None = None,
+        click_attempted: bool = False,
+        click_known: bool = True,
+        baseline: Dict[str, Any] | None = None,
+        modal: Dict[str, Any] | None = None,
+    ) -> Dict[str, Any]:
+        record = self._base_record(submission_id, "resultado", attempt, strategy, url, group)
+        record.update({
+            "status": status, "reason": reason, "error": error,
+            "click_attempted": bool(click_attempted), "click_known": bool(click_known),
+            "attempted": bool(click_attempted), "baseline": baseline or {},
+            "modal": modal if modal is not None else {"open": False, "closed": True, "count": 0, "reason": "not_observed"},
+        })
+        entry = self._log(record)
+        results.append(entry)
+        return entry
+
+    def _marketplace_confirmed(self, page: Any, item: ItemAnuncio | None = None) -> bool:
+        try:
+            parsed = urlsplit(str(getattr(page, "url", "") or ""))
+            if parsed.scheme != "https" or parsed.hostname not in FACEBOOK_HOSTS:
+                return False
+            path = parsed.path
+            if path.rstrip("/") == "/marketplace/you/selling" or path.startswith("/marketplace/item/"):
+                return True
+        except (TypeError, ValueError):
+            return False
+        text = normalize_text(self._page_text(page))
+        phrases = (
+            "anuncio publicado", "item publicado", "seu item foi publicado",
+            "listing published", "your listing is live",
+        )
+        if item is not None:
+            title = normalize_text(item.titulo)
+            return bool(title and title in text and any(phrase in text for phrase in phrases))
+        # Backward-compatible helper for callers that only need a generic
+        # observation; the publication flow always supplies the item.
+        return any(phrase in text for phrase in phrases)
+
+    def _wait_marketplace_confirmation(self, page: Any, seconds: float = 8.0, item: ItemAnuncio | None = None) -> bool:
+        for _ in range(max(1, int(seconds / 0.5))):
+            if self._aborted():
+                return False
+            if self._marketplace_confirmed(page, item):
+                return True
+            self._sleep_for(0.5)
+        return self._marketplace_confirmed(page, item)
+
+    def publicar_marketplace_item_lote(
+        self,
+        page: Any,
+        itens: Sequence[ItemAnuncio | dict[str, Any]],
+        quantidade: int = 1,
+        modo_rotacao: str = "sequential",
+        budget_seconds_per_item: float = 120.0,
+    ) -> List[Dict[str, Any]]:
+        """Execute 1–6 Marketplace item advertisements in a reusable batch."""
+        self.reset_for_new_batch()
+        items = self._coerce_items(itens, "marketplace")
+        lote = self._select_items(items, quantidade, modo_rotacao)
+        results: List[Dict[str, Any]] = []
+        for index, item in enumerate(lote, start=1):
+            if self._aborted():
+                break
+            submission_id = _new_id()
+            deadline = self._clock() + max(1.0, float(budget_seconds_per_item))
+            self._log(self._base_record(submission_id, "inicio", index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL) | {
+                "error": None, "reason": "preparando",
+                "modal": {"open": False, "closed": True, "count": 0, "reason": "marketplace_page"},
+            })
+            if not item.fotos:
+                self._result(results, submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL,
+                             status="falha", reason="upload_missing", error="Marketplace exige ao menos 1 foto.")
+                continue
+            try:
+                page.goto(MARKETPLACE_URL, wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 35000))
+            except Exception:
+                # The readiness/reload barrier below decides whether the page is usable.
+                pass
+
+            def ready() -> bool:
+                if not same_marketplace_create(getattr(page, "url", "")):
+                    return False
+                inputs = page.locator('input[type="file"]')
+                return self._count(inputs) > 0
+
+            if not self._wait_and_reload_if_needed(page, ready, deadline, 12.0, 8.0, 2):
+                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                             status="falha", reason="page_load_timeout", error="Formulário do Marketplace não carregou dentro do orçamento.")
+                continue
+            self._sleep_for(1.0)
+            checks = self._fill_item_fields(page, page, item)
+            missing = self._missing_fields(checks, item, "marketplace")
+            if missing:
+                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                             status="falha", reason="sale_field_missing", error="Campos obrigatórios não foram preenchidos: " + ", ".join(missing),
+                             baseline=checks)
+                continue
+            # Marketplace audience is not a group-sale destination. Do not
+            # inherit legacy extra-group selections in this dedicated flow.
+            next_button = self._first_visible(page, (
+                '[role="button"]:has-text("Avançar")', 'button:has-text("Avançar")',
+                '[role="button"]:has-text("Next")', 'button:has-text("Next")',
+            ))
+            if next_button is None:
+                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                             status="falha", reason="advance_button_missing", error="O botão Avançar não foi encontrado.", baseline=checks)
+                continue
+            try:
+                # This is a preparation step, not the final publication click.
+                # It is deliberately clicked only once; no uncertain retry loop.
+                advanced_click = self._click(next_button, 8000)
+            except Exception:
+                advanced_click = False
+            if not advanced_click:
+                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                             status="falha", reason="advance_timeout", error="Não foi possível acionar Avançar com segurança.", baseline=checks)
+                continue
+            self._sleep_for(2.5)
+            audience_text = normalize_text(self._page_text(page))
+            advanced = "step=audience" in str(getattr(page, "url", "") or "") or "anunciar nos seus grupos" in audience_text
+            if not advanced:
+                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                             status="falha", reason="advance_timeout", error="Não avançou para a etapa Anunciar nos seus grupos.", baseline=checks)
+                continue
+
+            post_button = self._first_visible(page, (
+                '[role="button"]:has-text("Postar")', 'button:has-text("Postar")',
+                '[role="button"]:has-text("Publicar")', 'button:has-text("Publicar")',
+            ))
+            if post_button is None:
+                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                             status="falha", reason="button_missing", error="O botão Postar não está disponível na etapa de audiência.", baseline=checks)
+                continue
+            if not self._is_final_button_enabled(post_button):
+                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                             status="falha", reason="button_disabled", error="O botão Postar está desabilitado; nenhum clique final foi tentado.", baseline=checks)
+                continue
+            # Mark the attempt before calling Playwright: an exception can still
+            # mean that the browser received the click.
+            try:
+                post_button.click(timeout=10000)
+            except Exception as exc:
+                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                             status="incerto", reason="automation_error", error=str(exc), click_attempted=True, click_known=False, baseline=checks)
+                break
+            self._sleep_for(7.0)
+            boost_closed = self._dismiss_boost_popup_if_present(page)
+            confirmed = self._wait_marketplace_confirmation(page, 8.0, item)
+            if not confirmed:
+                boost_closed = self._dismiss_boost_popup_if_present(page) or boost_closed
+            self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                         status="sucesso" if confirmed else "incerto",
+                         reason="posted_marketplace_item" if confirmed else "uncertain_confirmation",
+                         error=None if confirmed else "A página de venda/classificados não confirmou a publicação.",
+                         click_attempted=True, click_known=confirmed,
+                         baseline={**checks, "boost_dismissed": boost_closed})
+            if not confirmed:
+                # Never start another advertisement after an unknown final click.
+                break
+        return results
+
+    @staticmethod
+    def _is_direct_group_page(url: Any, destination: str) -> bool:
+        try:
+            actual = urlsplit(str(url or "")).path.rstrip("/")
+            expected = urlsplit(group_base_url(destination)).path.rstrip("/")
+            return bool(expected and actual == expected)
+        except (TypeError, ValueError):
+            return False
+
+    def _group_ready(self, page: Any) -> bool:
+        text = self._page_text(page)
+        normalized = normalize_text(text)
+        if any(phrase in normalized for phrase in ("login ou verificacao", "verify your identity", "confirme sua identidade")):
+            return False
+        if len(text.strip()) > 200:
+            return True
+        return self._first_visible(page, (
+            '[role="button"]:has-text("Vender algo")', 'a:has-text("Compra e venda")',
+        )) is not None
+
+    def _group_sale_unsupported(self, results: List[Dict[str, Any]], submission_id: str, index: int, url: str, page: Any, error: str) -> None:
+        self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", url) or url), url,
+                     status="falha", reason="group_sale_unsupported", error=error,
+                     click_attempted=False, click_known=True)
+
+    @staticmethod
+    def _valid_group_post_url(url: str, destination: str) -> bool:
+        """Validate a post permalink against the exact selected group path.
+
+        This is deliberately local to the sale flow; the legacy common-post
+        helper is not changed as part of this integration.
+        """
+        try:
+            parsed = urlsplit(str(url or ""))
+            expected = urlsplit(group_base_url(destination))
+            if parsed.scheme != "https" or parsed.hostname not in FACEBOOK_HOSTS:
+                return False
+            if parsed.username or parsed.password or parsed.port:
+                return False
+            if not expected.path:
+                return False
+            prefix = expected.path.rstrip("/") + "/"
+            return bool(
+                parsed.path.startswith(prefix)
+                and POST_PATH.fullmatch(parsed.path)
+            )
+        except (TypeError, ValueError):
+            return False
+
+    def _group_confirmation(self, page: Any, destination: str, item: ItemAnuncio) -> bool:
+        url = str(getattr(page, "url", "") or "")
+        if self._valid_group_post_url(url, destination):
+            return True
+        # A permalink link is evidence only when it belongs to this exact group.
+        try:
+            links = page.locator('a[href*="/posts/"], a[href*="/permalink/"]')
+            for index in range(min(self._count(links), 30)):
+                link = links.nth(index)
+                if link.is_visible() and self._valid_group_post_url(str(link.get_attribute("href") or ""), destination):
+                    return True
+        except Exception:
+            pass
+        # Do not accept a generic "posted" message from another group or from
+        # an unrelated post. Text evidence must stay on the selected group and
+        # include the item title as well as an explicit success phrase.
+        if group_base_url(url) != group_base_url(destination):
+            return False
+        text = normalize_text(self._page_text(page))
+        title = normalize_text(item.titulo)
+        phrases = (
+            "anuncio publicado", "post publicado", "publicacao concluida",
+            "classificado publicado", "seu item foi publicado",
+            "listing published", "post published",
+        )
+        return bool(title and title in text and any(phrase in text for phrase in phrases))
+
+    def _wait_group_confirmation(self, page: Any, destination: str, item: ItemAnuncio, seconds: float = 8.0) -> bool:
+        for _ in range(max(1, int(seconds / 0.5))):
+            if self._aborted():
+                return False
+            if self._group_confirmation(page, destination, item):
+                return True
+            self._sleep_for(0.5)
+        return self._group_confirmation(page, destination, item)
+
+    def publicar_grupo_venda_item(
+        self,
+        page: Any,
+        grupo_urls: Sequence[str],
+        itens: Sequence[ItemAnuncio | dict[str, Any]],
+        modo_rotacao: str = "sequential",
+        budget_seconds_per_group: float = 120.0,
+    ) -> List[Dict[str, Any]]:
+        """Publish Item para venda only in selected groups that accept classifieds."""
+        self.reset_for_new_batch()
+        if isinstance(grupo_urls, (str, bytes)) or not isinstance(grupo_urls, Sequence):
+            raise ValueError("Os links dos grupos devem ser uma lista.")
+        destinations = []
+        for raw_url in grupo_urls:
+            destination = group_url(raw_url)
+            if not destination:
+                raise ValueError(f"O link do grupo é inválido: {raw_url}")
+            if destination not in destinations:
+                destinations.append(destination)
+        if not destinations:
+            raise ValueError("Selecione ao menos um grupo de vendas.")
+        items = self._coerce_items(itens, "sale")
+        results: List[Dict[str, Any]] = []
+        for index, destination in enumerate(destinations, start=1):
+            if self._aborted():
+                break
+            if not items:
+                raise ValueError("Adicione ao menos um item para venda.")
+            item = self._select_items(items, 1, modo_rotacao)[0]
+            submission_id = _new_id()
+            deadline = self._clock() + max(1.0, float(budget_seconds_per_group))
+            self._log(self._base_record(submission_id, "inicio", index, "group_sale_item", destination, destination) | {
+                "error": None, "reason": "preparando",
+                "modal": {"open": False, "closed": True, "count": 0, "reason": "not_observed"},
+            })
+            if not item.fotos:
+                self._result(results, submission_id, index, "group_sale_item", destination, destination,
+                             status="falha", reason="upload_missing", error="Item de venda exige ao menos 1 foto.")
+                continue
+            try:
+                page.goto(destination, wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 35000))
+            except Exception:
+                pass
+            def group_ready() -> bool:
+                return self._is_direct_group_page(getattr(page, "url", ""), destination) and self._group_ready(page)
+
+            if not self._wait_and_reload_if_needed(page, group_ready, deadline, 12.0, 8.0, 2):
+                self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                             status="falha", reason="page_load_timeout", error="Grupo não carregou dentro do orçamento.")
+                continue
+
+            # Acceptance is checked before any field or photo is filled.
+            dialog = self._visible_dialog(page, "Criar novo classificado")
+            sale_type = self._first_visible(page, (
+                '[role="dialog"] [role="button"]:has-text("Item para venda")',
+                '[role="dialog"] button:has-text("Item para venda")',
+                '[role="button"]:has-text("Item para venda")',
+            ))
+            if sale_type is None:
+                opener = self._first_visible(page, (
+                    '[role="button"]:has-text("Vender algo")',
+                    'button:has-text("Vender algo")',
+                    'a:has-text("Compra e venda")',
+                    '[role="link"]:has-text("Compra e venda")',
+                    '[role="button"]:has-text("Compra e venda")',
+                    'button:has-text("Compra e venda")',
+                    '[role="button"]:has-text("Criar novo classificado")',
+                    'button:has-text("Criar novo classificado")',
+                    'a:has-text("Criar novo classificado")',
+                ))
+                if opener is None:
+                    self._group_sale_unsupported(results, submission_id, index, destination, page,
+                                                 "Este grupo não expôs Vender algo, Compra e venda ou Criar novo classificado.")
+                    continue
+                if not self._click(opener, 8000):
+                    self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                                 status="falha", reason="composer_open_timeout_error", error="Não foi possível abrir o formulário de venda.")
+                    continue
+                self._sleep_for(1.2)
+                dialog = self._visible_dialog(page, "Criar novo classificados") or self._visible_dialog(page, "Criar novo classificado")
+                sale_type = self._first_visible(page, (
+                    '[role="dialog"] [role="button"]:has-text("Item para venda")',
+                    '[role="dialog"] button:has-text("Item para venda")',
+                    '[role="button"]:has-text("Item para venda")',
+                ))
+                if sale_type is None:
+                    create = self._first_visible(page, (
+                        '[role="dialog"] [role="button"]:has-text("Criar novo classificado")',
+                        '[role="dialog"] button:has-text("Criar novo classificado")',
+                        '[role="button"]:has-text("Criar novo classificado")',
+                        'button:has-text("Criar novo classificado")',
+                    ))
+                    if create is not None and self._click(create, 6000):
+                        self._sleep_for(1.2)
+                        sale_type = self._first_visible(page, (
+                            '[role="dialog"] [role="button"]:has-text("Item para venda")',
+                            '[role="button"]:has-text("Item para venda")',
+                        ))
+                if sale_type is None:
+                    self._group_sale_unsupported(results, submission_id, index, destination, page,
+                                                 "O grupo não apresentou Item para venda/Criar novo classificado.")
+                    continue
+            if sale_type is not None:
+                if not self._click(sale_type, 6000):
+                    self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                                 status="falha", reason="composer_open_timeout_error", error="Não foi possível selecionar Item para venda.")
+                    continue
+                self._sleep_for(1.2)
+            actual_group = group_base_url(str(getattr(page, "url", "") or ""))
+            if actual_group != group_base_url(destination):
+                self._group_sale_unsupported(results, submission_id, index, destination, page,
+                                             "O formulário aberto não pertence ao grupo selecionado; nenhum campo foi preenchido.")
+                continue
+            dialog = self._visible_dialog(page) or dialog
+            # The item type can be inline on the group page or inside the
+            # classifieds dialog. Never fill an unrelated page after navigation.
+            form_scope = dialog or page
+            checks = self._fill_item_fields(page, form_scope, item)
+            missing = self._missing_fields(checks, item, "sale")
+            if missing:
+                self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                             status="falha", reason="sale_field_missing", error="Campos obrigatórios não foram preenchidos: " + ", ".join(missing),
+                             baseline=checks)
+                continue
+
+            # Avançar may lead to a review step.  Postar/Publicar is the only
+            # final publication click and is attempted at most once.
+            advance = self._first_visible(dialog, (
+                '[role="button"]:has-text("Avançar")', 'button:has-text("Avançar")',
+            ))
+            if advance is not None:
+                if not self._click(advance, 8000):
+                    self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                                 status="falha", reason="advance_timeout", error="Não foi possível acionar Avançar no grupo.", baseline=checks)
+                    continue
+                self._sleep_for(1.5)
+                dialog = self._visible_dialog(page) or dialog
+            final_button = self._first_visible(dialog, (
+                '[role="button"]:has-text("Postar")', 'button:has-text("Postar")',
+                '[role="button"]:has-text("Publicar")', 'button:has-text("Publicar")',
+            ))
+            if final_button is None and advance is not None:
+                final_button = self._first_visible(page, (
+                    '[role="dialog"] [role="button"]:has-text("Postar")',
+                    '[role="dialog"] button:has-text("Publicar")',
+                ))
+            if final_button is None:
+                self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                             status="falha", reason="button_missing", error="O botão Postar/Publicar final não foi encontrado.", baseline=checks)
+                continue
+            if not self._is_final_button_enabled(final_button):
+                self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                             status="falha", reason="button_disabled", error="O botão Postar/Publicar está desabilitado; nenhum clique final foi tentado.", baseline=checks)
+                continue
+            try:
+                final_button.click(timeout=8000)
+            except Exception as exc:
+                self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                             status="incerto", reason="automation_error", error=str(exc), click_attempted=True, click_known=False, baseline=checks)
+                break
+            self._sleep_for(4.0)
+            confirmed = self._wait_group_confirmation(page, destination, item, 8.0)
+            dialog_open = self._visible_dialog(page) is not None
+            self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                         status="sucesso" if confirmed else "incerto",
+                         reason="posted_group_sale_item" if confirmed else "uncertain_confirmation",
+                         error=None if confirmed else "A confirmação/exibição final do post não foi observada.",
+                         click_attempted=True, click_known=confirmed, baseline=checks,
+                         modal={"open": dialog_open, "closed": not dialog_open, "count": 1 if dialog_open else 0,
+                                "reason": "dialog_open" if dialog_open else "dialog_closed"})
+            if not confirmed:
+                break
+        return results
+
+
+def publicar_marketplace_item_lote(
+    page: Any,
+    itens: Sequence[ItemAnuncio | dict[str, Any]],
+    quantidade: int = 1,
+    modo_rotacao: str = "sequential",
+    budget_seconds_per_item: float = 120.0,
+    *,
+    log_dir: str | Path | None = None,
+    log_manager: LogManager | None = None,
+) -> List[Dict[str, Any]]:
+    """Functional entry point for callers that do not need a long-lived runner."""
+    runner = MarketplaceFlowRunner(log_dir=log_dir, log_manager=log_manager)
+    return runner.publicar_marketplace_item_lote(page, itens, quantidade, modo_rotacao, budget_seconds_per_item)
+
+
+def publicar_grupo_venda_item(
+    page: Any,
+    grupo_urls: Sequence[str],
+    itens: Sequence[ItemAnuncio | dict[str, Any]],
+    modo_rotacao: str = "sequential",
+    budget_seconds_per_group: float = 120.0,
+    *,
+    log_dir: str | Path | None = None,
+    log_manager: LogManager | None = None,
+) -> List[Dict[str, Any]]:
+    """Functional entry point for the group-sale item flow."""
+    runner = MarketplaceFlowRunner(log_dir=log_dir, log_manager=log_manager)
+    return runner.publicar_grupo_venda_item(page, grupo_urls, itens, modo_rotacao, budget_seconds_per_group)

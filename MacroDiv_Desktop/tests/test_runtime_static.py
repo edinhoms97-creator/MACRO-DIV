@@ -21,7 +21,7 @@ class RuntimeContractTests(unittest.TestCase):
 
     def test_screen_scripts_are_classic_file_uri_compatible_scripts(self):
         html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')
-        for name in ('core.js', 'screens/publish.js', 'screens/groups.js', 'screens/logs.js', 'screens/settings.js', 'app.js'):
+        for name in ('core.js', 'screens/publish.js', 'screens/groups.js', 'screens/logs.js', 'screens/settings.js', 'screens/marketplace.js', 'app.js'):
             self.assertIn(f'<script src="{name}"></script>', html)
         self.assertNotIn('type="module"', html)
 
@@ -42,7 +42,7 @@ class RuntimeContractTests(unittest.TestCase):
         self.assertIn('<link rel="stylesheet" href="compat.css" />', html)
         self.assertEqual(
             {path.name for path in (ROOT / 'ui' / 'assets').iterdir() if path.is_file()},
-            {'Macro.jpg', 'app-icon.ico', 'icon-16.png', 'icon-32.png', 'icon-48.png', 'icon-128.png', 'pix-doacao.png', 'pix-11913028882.png'},
+            {'Macro.jpg', 'app-icon.ico', 'icon-16.png', 'icon-32.png', 'icon-48.png', 'icon-128.png', 'pix-doacao.png', 'pix-11913028882.png', 'mercadopago-sistemsmart.png'},
         )
         self.assertEqual(
             hashlib.sha256((ROOT / 'ui' / 'assets' / 'Macro.jpg').read_bytes()).hexdigest(),
@@ -99,12 +99,24 @@ class RuntimeContractTests(unittest.TestCase):
 
     def test_support_popup_and_preview_action_layout_are_present(self):
         html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')
-        message = 'se esse aplicativo te ajuda no dia a dia nas divulgaçoes, copie o pix e contribua. os valores arrecadados ajudam nas melhorias e atualização do app.'
+        message = 'Se este aplicativo te ajuda no dia a dia das divulgações, aponte a câmera para o QR Code do Mercado Pago ou use o botão abaixo para contribuir. Você também pode copiar a chave PIX. Os valores arrecadados ajudam nas melhorias e nas atualizações do aplicativo.'
         self.assertIn(message, html)
-        for element_id in ('support-popup', 'support-popup-qr', 'btn-copy-pix-popup', 'pix-copy-feedback', 'btn-support-continue'):
+        self.assertTrue(message.startswith('Se '))
+        self.assertIn('. Você também', message)
+        self.assertIn('. Os valores', message)
+        for element_id in (
+            'support-popup', 'support-popup-qr', 'support-popup-pix-qr',
+            'btn-copy-pix-popup', 'pix-copy-feedback', 'btn-open-mp-popup',
+            'mp-popup-feedback', 'btn-support-continue',
+        ):
             self.assertIn(f'id="{element_id}"', html)
+        self.assertIn('src="assets/mercadopago-sistemsmart.png"', html)
         self.assertIn('src="assets/pix-11913028882.png"', html)
         self.assertIn('11913028882', html)
+        self.assertIn('data-mp-url="https://link.mercadopago.com.br/sistemsmart"', html)
+        settings = (ROOT / 'ui' / 'screens' / 'settings.js').read_text(encoding='utf-8')
+        self.assertIn('copyPixKey', settings)
+        self.assertIn("on('btn-copy-pix-popup', 'click', copyPixKey)", settings)
         footer = re.search(r'<div class="fb-preview-footer".*?</div>', html, re.S)
         self.assertIsNotNone(footer)
         for label in ('Curtir', 'Comentar', 'Compartilhar'):
@@ -113,6 +125,23 @@ class RuntimeContractTests(unittest.TestCase):
         css = (ROOT / 'ui' / 'compat.css').read_text(encoding='utf-8')
         self.assertIn('grid-template-columns: repeat(3, minmax(0, 1fr))', css)
         self.assertIn('align-items: center', css)
+
+    def test_marketplace_screen_and_attachment_removal_are_wired(self):
+        html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')
+        self.assertIn('data-view="marketplace"', html)
+        self.assertIn('id="view-marketplace"', html)
+        self.assertIn('Marketplace (Item)', html)
+        self.assertIn('Grupo de vendas (Item)', html)
+        self.assertIn('id="marketplace-quantity"', html)
+        self.assertIn('min="1" max="6"', html)
+        self.assertIn('id="btn-remove-attachment"', html)
+        publish = (ROOT / 'ui' / 'screens' / 'publish.js').read_text(encoding='utf-8')
+        marketplace = (ROOT / 'ui' / 'screens' / 'marketplace.js').read_text(encoding='utf-8')
+        self.assertIn('removeCurrentMedia', publish)
+        self.assertIn('data-remove-media', publish)
+        self.assertIn('removePhoto', marketplace)
+        self.assertIn('clearSlotPhotos', marketplace)
+        self.assertIn('continue_marketplace_flow', marketplace)
 
     def test_packaging_and_runtime_resolve_the_new_brand_asset(self):
         import main

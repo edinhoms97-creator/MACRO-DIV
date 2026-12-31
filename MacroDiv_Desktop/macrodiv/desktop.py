@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -14,12 +15,13 @@ from .browser import BrowserService
 from .cookies import cookie_metadata, cookie_summary, normalize_cookies, playwright_cookies
 from .groups import GroupManager, filter_groups, normalize_group_criteria
 from .logs import LogManager
+from .marketplace_flows import MarketplaceFlowRunner, item_from_payload
 from .media import MediaManager
 from .presets import build_message_bundle, parse_message_bundle, unique_id
 from .preview import attachment_preview, link_thumbnail
 from .queue import QueueManager, build_queue_entries
 from .storage import AppPaths, DEFAULT_CHROME_PATH, DEFAULT_PROFILE_DIR, LocalRepository
-from .urls import group_url, normalize_mode, text_key
+from .urls import MARKETPLACE_URL, group_url, normalize_mode, text_key
 from .variations import MAX_VARIATIONS, validate_variations
 
 
@@ -40,6 +42,14 @@ class DesktopAPI:
         self._browser_lock = threading.RLock()
         self.queue = QueueManager(self.repository, self.publisher, browser=None, log_manager=self.logs, recover=not self._startup_deferred)
         self.groups = GroupManager(self.repository, browser=None)
+        self._marketplace_lock = threading.RLock()
+        self._marketplace_operation: dict[str, Any] = {
+            "running": False, "message": "Nenhum fluxo de venda em execução.",
+            "error": None, "results": [],
+        }
+        self._marketplace_thread: threading.Thread | None = None
+        self._marketplace_stop_event: threading.Event | None = None
+        self._marketplace_runner: MarketplaceFlowRunner | None = None
         # pywebview recursively introspects public js_api attributes. Keep only
         # the explicit DesktopAPI methods exposed; never traverse Path or the
         # internal browser/queue/repository object graphs.
@@ -117,6 +127,7 @@ class DesktopAPI:
             return {
                 "ok": True, "settings": self._get_settings(),
                 "draft": copy_draft(self.repository.get("draft.json")),
+                "marketplace_draft": copy_draft(self.repository.get("marketplace.json")),
             }
         except Exception as exc:
             return self._error(exc)
@@ -221,6 +232,8 @@ class DesktopAPI:
             "cookies": cookie_summary(cookies), "log_paths": {
                 "jsonl": str(self.logs.jsonl_path), "txt": str(self.logs.txt_path), "folder": str(self.logs.directory),
             },
+            "marketplace_draft": copy_draft(self.repository.get("marketplace.json")),
+            "marketplace_operation": copy_operation(self._marketplace_operation),
         }
 
     def save_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
@@ -246,8 +259,15 @@ class DesktopAPI:
             return self._error(exc)
 
     def save_draft(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Save a draft without deleting media from the local library.
+
+        A photo/video removal removes only its draft reference. Permanent
+        deletion remains a separate, explicit DesktopAPI.delete_media action.
+        """
         try:
             mode = normalize_mode(payload.get("mode", "common"))
+            if mode != "common":
+                raise ValueError("Use a aba Marketplace para Marketplace (Item) ou Grupo de vendas (Item).")
             message = str(payload.get("message") or "")
             raw_variations = payload.get("variations")
             variations = None
@@ -280,9 +300,330 @@ class DesktopAPI:
                 "updated_at": utc_now(),
             }
             self.repository.set("draft.json", draft)
+            return {"ok": True, "draft": copy_draft(draft), "media_action": "draft_removed_library_preserved"}
+        except Exception as exc:
+            return self._error(exc)
+
+    def remove_draft_media(self, media_id: str, remove_library_file: bool = False) -> dict[str, Any]:
+        """Remove one draft attachment, optionally deleting its library record.
+
+        The default is deliberately non-destructive. The normal UI removal
+        path saves the edited draft and preserves the local library as well.
+        """
+        try:
+            if not str(media_id or "").strip():
+                raise ValueError("Informe o anexo a remover.")
+            draft = self.repository.get("draft.json") or {}
+            changed = False
+            if isinstance(draft.get("variations"), list):
+                for variation in draft["variations"]:
+                    if not isinstance(variation, dict):
+                        continue
+                    for key in ("photos", "media"):
+                        photos = variation.get(key)
+                        if isinstance(photos, list):
+                            kept = [p for p in photos if not isinstance(p, dict) or str(p.get("id") or p.get("path") or "") != str(media_id)]
+                            changed = changed or len(kept) != len(photos)
+                            variation[key] = kept
+                    video = variation.get("video")
+                    if isinstance(video, dict) and str(video.get("id") or video.get("path") or "") == str(media_id):
+                        variation["video"] = None
+                        changed = True
+            if not changed:
+                raise ValueError("O anexo não foi encontrado neste rascunho.")
+            draft["updated_at"] = utc_now()
+            self.repository.set("draft.json", draft)
+            response: dict[str, Any] = {"ok": True, "draft": copy_draft(draft), "media_action": "draft_removed_library_preserved"}
+            if remove_library_file:
+                # MediaManager.remove is intentionally idempotent and returns
+                # None; do not interpret that return value as a failure.
+                try:
+                    self.media.resolve(media_id)
+                    existed = True
+                except FileNotFoundError:
+                    existed = False
+                self.media.remove(media_id)
+                response["media_deleted"] = existed
+                response["media_action"] = "library_removed" if existed else "library_already_absent"
+            return response
+        except Exception as exc:
+            return self._error(exc)
+
+    def _resolve_sale_photo(self, reference: Any) -> Path:
+        """Resolve saved media references, while allowing standalone local paths."""
+        if isinstance(reference, dict):
+            return self.media.resolve(reference)
+        path = Path(str(reference)).expanduser()
+        if path.is_file():
+            return path.resolve()
+        return self.media.resolve(reference)
+
+    def _clean_marketplace_item(self, raw: dict[str, Any]) -> dict[str, Any]:
+        """Keep a sale draft editable without exposing absolute media paths."""
+        if not isinstance(raw, dict):
+            raise ValueError("Cada anúncio do rascunho deve ser um objeto.")
+        photos = raw.get("fotos", raw.get("photos", raw.get("media", []))) or []
+        if not isinstance(photos, list):
+            raise ValueError("A lista de fotos do anúncio é inválida.")
+        clean_photos = []
+        for photo in photos:
+            if not isinstance(photo, dict):
+                raise ValueError("Salve as fotos pela interface antes de salvar o rascunho.")
+            if photo.get("kind") == "video":
+                raise ValueError("Os fluxos de venda aceitam somente fotos.")
+            self.media.resolve(photo)
+            clean_photos.append(self.media.public_metadata(photo))
+        preferences = raw.get("preferences") if isinstance(raw.get("preferences"), dict) else {}
+
+        def preference(field: str, key: str) -> bool:
+            if field in raw and raw[field] is not None:
+                return bool(raw[field])
+            if key in preferences:
+                return preferences[key] is True
+            return True
+
+        return {
+            "titulo": str(raw.get("titulo", raw.get("title", "")) or ""),
+            "preco": str(raw.get("preco", raw.get("price", "")) or ""),
+            "condicao": str(raw.get("condicao", raw.get("condition", "good")) or "good"),
+            "categoria": str(raw.get("categoria", raw.get("category", "Diversos")) or "Diversos"),
+            "descricao": str(raw.get("descricao", raw.get("description", raw.get("message", ""))) or ""),
+            "disponibilidade": str(raw.get("disponibilidade", raw.get("availability", "Anunciar como item único")) or ""),
+            "localizacao": str(raw.get("localizacao", raw.get("location", "")) or ""),
+            "fotos": clean_photos,
+            "encontro_publico": preference("encontro_publico", "public"),
+            "retirada": preference("retirada", "pickup"),
+            "entrega": preference("entrega", "delivery"),
+            "rotulo_ia": bool(raw.get("rotulo_ia") is True),
+            "promover_apos_publicar": bool(raw.get("promover_apos_publicar") is True),
+            "grupos_extra": [str(group) for group in (raw.get("grupos_extra") or [])][:20],
+        }
+
+    def save_marketplace_draft(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Persist only the dedicated sale draft, never the common composer."""
+        try:
+            if not isinstance(payload, dict):
+                raise ValueError("O rascunho de venda deve ser um objeto.")
+            mode = normalize_mode(payload.get("mode", "marketplace"))
+            if mode not in {"marketplace", "sale"}:
+                raise ValueError("Escolha Marketplace (Item) ou Grupo de vendas (Item).")
+            quantity = int(payload.get("quantity", payload.get("quantidade", 1)))
+            if not 1 <= quantity <= 6:
+                raise ValueError("O lote deve ter de 1 a 6 anúncios.")
+            rotation = str(payload.get("rotation", payload.get("modo_rotacao", "sequential")) or "sequential").lower()
+            if rotation not in {"sequential", "random", "off"}:
+                raise ValueError("O modo de rotação é inválido.")
+            raw_items = payload.get("items", [])
+            if not isinstance(raw_items, list) or len(raw_items) > 6:
+                raise ValueError("Use no máximo 6 anúncios no rascunho.")
+            items = [self._clean_marketplace_item(item) for item in raw_items]
+            if mode == "marketplace":
+                for item in items:
+                    item["grupos_extra"] = []
+            # Marketplace has no group destination. Discard legacy group data
+            # instead of persisting or validating it as a sale destination.
+            raw_urls = payload.get("group_urls", []) if mode == "sale" else []
+            if not isinstance(raw_urls, list):
+                raise ValueError("A seleção de grupos é inválida.")
+            urls = []
+            for value in raw_urls:
+                destination = group_url(value)
+                if not destination:
+                    raise ValueError("Há um link de grupo inválido na seleção de vendas.")
+                if destination not in urls:
+                    urls.append(destination)
+            draft = {
+                "mode": mode, "quantity": quantity, "rotation": rotation,
+                "items": items, "group_urls": urls, "updated_at": utc_now(),
+            }
+            self.repository.set("marketplace.json", draft)
             return {"ok": True, "draft": copy_draft(draft)}
         except Exception as exc:
             return self._error(exc)
+
+    def _prepare_marketplace_operation(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("Os dados do fluxo de venda são inválidos.")
+        saved = self.repository.get("marketplace.json")
+        merged = {**saved, **payload}
+        mode = normalize_mode(merged.get("mode", "marketplace"))
+        if mode not in {"marketplace", "sale"}:
+            raise ValueError("Escolha Marketplace (Item) ou Grupo de vendas (Item).")
+        raw_items = merged.get("items") or []
+        if not isinstance(raw_items, list) or not raw_items or len(raw_items) > 6:
+            raise ValueError("Configure de 1 a 6 anúncios antes de iniciar.")
+        items = [item_from_payload(item, mode, self._resolve_sale_photo) for item in raw_items]
+        quantity = int(merged.get("quantity", merged.get("quantidade", 1)))
+        if not 1 <= quantity <= 6:
+            raise ValueError("O lote deve ter de 1 a 6 anúncios.")
+        rotation = str(merged.get("rotation", merged.get("modo_rotacao", "sequential")) or "sequential").lower()
+        if rotation not in {"sequential", "random", "off"}:
+            raise ValueError("O modo de rotação é inválido.")
+        raw_urls = merged.get("group_urls", []) if mode == "sale" else []
+        if not isinstance(raw_urls, list):
+            raise ValueError("A seleção de grupos deve ser uma lista.")
+        urls: list[str] = []
+        for value in raw_urls:
+            destination = group_url(value)
+            if not destination:
+                raise ValueError(f"O link do grupo é inválido: {value}")
+            if destination not in urls:
+                urls.append(destination)
+        if mode == "sale" and not urls:
+            raise ValueError("Selecione ao menos um grupo em Meus grupos para Grupo de vendas (Item).")
+        # Marketplace never inherits a group destination, even if an old payload
+        # contains one. Group sale never navigates to the Marketplace URL.
+        if mode == "marketplace":
+            urls = []
+        return {
+            "operation_id": uuid.uuid4().hex, "mode": mode, "items": items,
+            "quantity": quantity, "rotation": rotation, "group_urls": urls,
+        }
+
+    def start_marketplace_flow(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Start a dedicated sale operation on the Playwright worker thread."""
+        try:
+            prepared = self._prepare_marketplace_operation(payload)
+            with self._marketplace_lock:
+                if self._marketplace_thread and self._marketplace_thread.is_alive():
+                    raise RuntimeError("Aguarde o fluxo de venda atual terminar.")
+                try:
+                    queue_state = self.queue.get_state(recover=False)
+                except TypeError:
+                    queue_state = self.queue.get_state()
+                if queue_state.get("running"):
+                    raise RuntimeError("Aguarde a fila de postagens comuns terminar antes de iniciar uma venda.")
+                browser = self._ensure_browser()
+                if not browser.status().get("connected"):
+                    raise RuntimeError("Conecte ou inicie o Chromium antes de publicar no Marketplace.")
+                self._apply_saved_cookies(browser)
+                stop_event = threading.Event()
+                self._marketplace_stop_event = stop_event
+                self._marketplace_operation = {
+                    "running": True, "message": "Fluxo de venda iniciado.",
+                    "error": None, "results": [], "mode": prepared["mode"],
+                    "operation_id": prepared["operation_id"], "started_at": utc_now(),
+                }
+                self._marketplace_thread = threading.Thread(
+                    target=self._marketplace_worker, args=(prepared, stop_event),
+                    name="macrodiv-marketplace-sale", daemon=True,
+                )
+                self._marketplace_thread.start()
+                return {"ok": True, "operation": copy_operation(self._marketplace_operation)}
+        except Exception as exc:
+            return self._error(exc)
+
+    def continue_marketplace_flow(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Start another batch with the same reusable runner/API lifecycle."""
+        return self.start_marketplace_flow(payload)
+
+    def start_marketplace_item_lote(self, payload: dict[str, Any]) -> dict[str, Any]:
+        data = dict(payload or {})
+        data["mode"] = "marketplace"
+        return self.start_marketplace_flow(data)
+
+    def start_group_sale_item(self, payload: dict[str, Any]) -> dict[str, Any]:
+        data = dict(payload or {})
+        data["mode"] = "sale"
+        return self.start_marketplace_flow(data)
+
+    # Explicit Portuguese entry points are kept for integrations that used the
+    # standalone module names. They start the same serialized desktop operation.
+    def publicar_marketplace_item_lote(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.start_marketplace_item_lote(payload)
+
+    def publicar_grupo_venda_item(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.start_group_sale_item(payload)
+
+    def _marketplace_event(self, record: dict[str, Any]) -> None:
+        with self._marketplace_lock:
+            if record.get("event") != "resultado":
+                return
+            results = list(self._marketplace_operation.get("results") or [])
+            results.append({
+                "submission_id": record.get("submission_id"),
+                "status": record.get("status"), "reason": record.get("reason"),
+                "error": record.get("error"), "url": record.get("url"),
+                "click_attempted": record.get("click_attempted"),
+            })
+            self._marketplace_operation["results"] = results[-100:]
+            self._marketplace_operation["last_event"] = record.get("reason")
+
+    def _execute_marketplace_flow(self, service: BrowserService, prepared: dict[str, Any], stop_event: threading.Event):
+        context = service._require_context()
+        page = None
+        runner = None
+        try:
+            page = context.new_page()
+            runner = MarketplaceFlowRunner(
+                log_manager=self.logs, cancel_event=stop_event,
+                media_resolver=self._resolve_sale_photo, on_event=self._marketplace_event,
+            )
+            with self._marketplace_lock:
+                self._marketplace_runner = runner
+            if prepared["mode"] == "marketplace":
+                return runner.publicar_marketplace_item_lote(
+                    page, prepared["items"], prepared["quantity"], prepared["rotation"],
+                )
+            return runner.publicar_grupo_venda_item(
+                page, prepared["group_urls"], prepared["items"], prepared["rotation"],
+            )
+        finally:
+            if page is not None:
+                try:
+                    page.close()
+                except Exception:
+                    # The operation result is already known; a cleanup failure
+                    # must not turn a confirmed publication into a new attempt.
+                    pass
+            with self._marketplace_lock:
+                if runner is not None and self._marketplace_runner is runner:
+                    self._marketplace_runner = None
+
+    def _marketplace_worker(self, prepared: dict[str, Any], stop_event: threading.Event) -> None:
+        try:
+            browser = self._ensure_browser()
+            results = browser.call(lambda service: self._execute_marketplace_flow(service, prepared, stop_event))
+            with self._marketplace_lock:
+                self._marketplace_operation.update({
+                    "running": False, "message": "Fluxo de venda finalizado; você pode continuar/postar mais.",
+                    "results": results or [], "finished_at": utc_now(), "error": None,
+                })
+        except Exception as exc:
+            # Conservatively preserve an unknown outcome if the worker failed
+            # after a browser action.  The normal per-item paths log their own
+            # precise result before reaching this fallback.
+            try:
+                self.logs.record(
+                    prepared["operation_id"], "resultado", attempt=0,
+                    strategy="marketplace_item_batch" if prepared["mode"] == "marketplace" else "group_sale_item",
+                    url=MARKETPLACE_URL if prepared["mode"] == "marketplace" else (prepared["group_urls"][0] if prepared["group_urls"] else None),
+                    reason="runner_exception", error=str(exc), status="incerto",
+                    click_attempted=None, click_known=False,
+                )
+            except Exception:
+                pass
+            with self._marketplace_lock:
+                self._marketplace_operation.update({
+                    "running": False, "message": "O fluxo de venda foi interrompido sem confirmação.",
+                    "error": str(exc), "finished_at": utc_now(),
+                })
+        finally:
+            with self._marketplace_lock:
+                self._marketplace_stop_event = None
+
+    def marketplace_operation(self) -> dict[str, Any]:
+        with self._marketplace_lock:
+            return {"ok": True, "operation": copy_operation(self._marketplace_operation)}
+
+    def stop_marketplace_flow(self) -> dict[str, Any]:
+        with self._marketplace_lock:
+            if self._marketplace_stop_event is not None:
+                self._marketplace_stop_event.set()
+            if self._marketplace_runner is not None:
+                self._marketplace_runner.request_abort()
+            self._marketplace_operation["message"] = "Parada solicitada; o resultado atual será preservado."
+            return {"ok": True, "operation": copy_operation(self._marketplace_operation)}
 
     def save_media(self, data_url: str, name: str = "anexo") -> dict[str, Any]:
         try:
@@ -401,7 +742,18 @@ class DesktopAPI:
     # ----- queue ------------------------------------------------------
     def enqueue(self, payload: dict[str, Any]) -> dict[str, Any]:
         try:
+            mode = normalize_mode(payload.get("mode", "common"))
+            if mode != "common":
+                raise ValueError("Use start_marketplace_flow para Marketplace (Item) ou Grupo de vendas (Item).")
             entries = payload.get("entries")
+            if entries is not None:
+                if not isinstance(entries, list):
+                    raise ValueError("As entradas da fila devem ser uma lista.")
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        raise ValueError("Uma entrada da fila é inválida.")
+                    if normalize_mode(entry.get("mode", "common")) != "common":
+                        raise ValueError("Use start_marketplace_flow para Marketplace (Item) ou Grupo de vendas (Item).")
             if entries is None:
                 draft = self.repository.get("draft.json")
                 entries = build_queue_entries(
@@ -419,6 +771,14 @@ class DesktopAPI:
 
     def start_queue(self) -> dict[str, Any]:
         try:
+            current = self.queue.get_state(recover=False)
+            legacy_sale = [
+                item for item in current.get("items", [])
+                if item.get("status") in {"queued", "running"}
+                and normalize_mode(item.get("mode", "common")) != "common"
+            ]
+            if legacy_sale:
+                raise RuntimeError("A fila contém vendas legadas. Use a aba Marketplace para revisar esses itens; a fila comum não será iniciada.")
             browser = self._ensure_browser()
             if not browser.status().get("connected"):
                 raise RuntimeError("Conecte ou inicie o Chromium antes de iniciar a fila.")
@@ -490,6 +850,8 @@ class DesktopAPI:
                 raise RuntimeError("Aguarde a publicação atual terminar antes de disconnectar.")
             if self.groups.get_state().get("running") or self.groups.get_state().get("working"):
                 raise RuntimeError("Aguarde a leitura dos grupos terminar antes de disconnectar.")
+            if self._marketplace_operation.get("running"):
+                raise RuntimeError("Aguarde o fluxo de venda terminar antes de disconnectar.")
             if self.browser is not None:
                 # BrowserService.close() closes only an app-owned persistent
                 # context.  An attached user's Chrome is left open.
@@ -583,6 +945,8 @@ class DesktopAPI:
         created_media: list[str] = []
         try:
             parsed = parse_message_bundle(payload, include_attachments=bool(include_attachments))
+            if parsed.get("mode") not in {None, "common"}:
+                raise ValueError("Presets de venda legados devem ser revisados na aba Marketplace; nenhum rascunho comum foi alterado.")
             draft = copy_draft(self.repository.get("draft.json"))
             previous_count = len(draft.get("variations") or [])
             existing = list(draft.get("variations") or [])
@@ -744,6 +1108,7 @@ class DesktopAPI:
 
     def close(self) -> None:
         try:
+            self.stop_marketplace_flow()
             self.queue.stop()
             self.groups.stop()
             # Do not leave a worker writing into a data directory while the
@@ -751,6 +1116,10 @@ class DesktopAPI:
             # their own timeouts; these joins are only a graceful shutdown aid.
             self.queue.join(timeout=5)
             self.groups.join(timeout=5)
+            with self._marketplace_lock:
+                marketplace_thread = self._marketplace_thread
+            if marketplace_thread and marketplace_thread.is_alive() and marketplace_thread is not threading.current_thread():
+                marketplace_thread.join(timeout=5)
         finally:
             if self.browser is not None:
                 self.browser.close()
@@ -764,7 +1133,7 @@ def copy_operation(value: dict[str, Any]) -> dict[str, Any]:
 def copy_draft(value: dict[str, Any]) -> dict[str, Any]:
     # Media paths are deliberately not sent to the JavaScript webview.
     result = json.loads(json.dumps(value, ensure_ascii=False, default=str))
-    for variation in result.get("variations", []):
+    for variation in result.get("variations") or []:
         for key in ("photos", "media"):
             references = variation.get(key) or []
             if isinstance(references, list):
@@ -773,4 +1142,15 @@ def copy_draft(value: dict[str, Any]) -> dict[str, Any]:
                         photo.pop("path", None)
         if isinstance(variation.get("video"), dict):
             variation["video"].pop("path", None)
+    # Marketplace drafts use a separate item schema. Keep the same no-absolute-
+    # path boundary when they are returned to the webview.
+    for item in result.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        for key in ("fotos", "photos", "media"):
+            references = item.get(key) or []
+            if isinstance(references, list):
+                for photo in references:
+                    if isinstance(photo, dict):
+                        photo.pop("path", None)
     return result

@@ -1,0 +1,347 @@
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from macrodiv.desktop import DesktopAPI
+from macrodiv.marketplace_flows import (
+    GROUP_SALE_PHOTO_SEQUENCE,
+    MARKETPLACE_PHOTO_SEQUENCE,
+    ItemAnuncio,
+    MarketplaceFlowRunner,
+    item_from_payload,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class EmptyLocator:
+    @property
+    def first(self):
+        return self
+
+    def count(self):
+        return 0
+
+    def nth(self, _index):
+        return self
+
+    def is_visible(self):
+        return False
+
+
+class UnsupportedGroupPage:
+    def __init__(self):
+        self.url = ""
+        self.calls = []
+
+    def goto(self, url, **_kwargs):
+        self.url = url
+        self.calls.append(url)
+
+    def locator(self, _selector):
+        return EmptyLocator()
+
+    def inner_text(self, _selector):
+        return "Página do grupo carregada com conteúdo suficiente para inspection."
+
+
+class MarketplaceFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+
+    @staticmethod
+    def item(title="Item", photos=None):
+        return ItemAnuncio(
+            titulo=title, preco="10,00", condicao="Novo", categoria="Diversos",
+            descricao="Descrição", localizacao="São Paulo, SP",
+            fotos=list(MARKETPLACE_PHOTO_SEQUENCE if photos is None else photos),
+        )
+
+    def test_photo_sequences_and_condition_labels_are_preserved(self):
+        self.assertEqual(MARKETPLACE_PHOTO_SEQUENCE, ("1.PNG", "2.PNG", "3.PNG", "4.jpg", "5.jpg", "6.PNG"))
+        self.assertEqual(GROUP_SALE_PHOTO_SEQUENCE, ("g1.jpg", "g2.jpg", "g3.PNG", "g6.jpg"))
+        item = item_from_payload({
+            "titulo": "Bicicleta", "preco": "850,00", "condicao": "Usado - estado de novo",
+            "categoria": "Esportes", "localizacao": "São Paulo, SP",
+            "fotos": list(GROUP_SALE_PHOTO_SEQUENCE),
+        }, "sale")
+        self.assertEqual(item.condicao, "Usado - estado de novo")
+        self.assertEqual(item.fotos, list(GROUP_SALE_PHOTO_SEQUENCE))
+
+    def test_navigation_retry_budget_is_bounded(self):
+        class Clock:
+            def __init__(self):
+                self.value = 0.0
+
+            def monotonic(self):
+                return self.value
+
+            def sleep(self, seconds):
+                self.value += seconds
+
+        class ReloadPage:
+            def __init__(self):
+                self.reloads = 0
+
+            def reload(self, **_kwargs):
+                self.reloads += 1
+
+        clock = Clock()
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=clock.sleep, clock=clock.monotonic)
+        page = ReloadPage()
+        ready = runner._wait_and_reload_if_needed(
+            page, lambda: False, clock.monotonic() + 120, 12.0, 8.0, 2,
+        )
+        self.assertFalse(ready)
+        self.assertEqual(page.reloads, 2)
+        self.assertAlmostEqual(clock.value, 28.0)
+
+    def test_field_fill_uses_ordered_files_and_requested_preferences(self):
+        class FileInput:
+            def __init__(self):
+                self.paths = None
+
+            @property
+            def first(self):
+                return self
+
+            def count(self):
+                return 1
+
+            def set_input_files(self, paths):
+                self.paths = list(paths)
+
+        class Scope:
+            def __init__(self):
+                self.files = FileInput()
+
+            def locator(self, selector):
+                return self.files if selector == 'input[type="file"]' else EmptyLocator()
+
+        scope = Scope()
+        calls = []
+        self.runner._fill_scope_text = lambda _scope, labels, value: calls.append(("text", labels, value)) or True
+        self.runner._select_combobox_option = lambda _page, _scope, labels, value: calls.append(("select", labels, value)) or True
+        self.runner._fill_location_autocomplete = lambda _page, _scope, value: calls.append(("location", value)) or True
+        self.runner._set_checkbox_by_text = lambda _scope, labels, desired: calls.append(("checkbox", labels, desired)) or True
+        item = item_from_payload({
+            "titulo": "Item", "preco": "10,00", "condicao": "new", "categoria": "Diversos",
+            "descricao": "Detalhes", "disponibilidade": "Anunciar como item único",
+            "localizacao": "São Paulo, SP", "fotos": list(reversed(MARKETPLACE_PHOTO_SEQUENCE)),
+        }, "marketplace")
+        checks = self.runner._fill_item_fields(object(), scope, item)
+        self.assertTrue(all(checks.values()), checks)
+        self.assertEqual(scope.files.paths, list(MARKETPLACE_PHOTO_SEQUENCE))
+        checkboxes = [call for call in calls if call[0] == "checkbox"]
+        self.assertEqual(len(checkboxes), 3)
+        self.assertTrue(all(call[2] is True for call in checkboxes))
+
+    def test_conventional_photo_names_are_uploaded_in_requested_order(self):
+        base = {
+            "titulo": "Item", "preco": "10,00", "condicao": "new",
+            "categoria": "Diversos", "localizacao": "São Paulo, SP",
+        }
+        marketplace = item_from_payload({
+            **base, "fotos": list(reversed(MARKETPLACE_PHOTO_SEQUENCE)),
+        }, "marketplace")
+        self.assertEqual(marketplace.fotos, list(MARKETPLACE_PHOTO_SEQUENCE))
+        group = item_from_payload({
+            **base, "fotos": list(reversed(GROUP_SALE_PHOTO_SEQUENCE)),
+        }, "sale")
+        self.assertEqual(group.fotos, list(GROUP_SALE_PHOTO_SEQUENCE))
+        custom = item_from_payload({**base, "fotos": ["custom.png", "1.PNG"]}, "marketplace")
+        self.assertEqual(custom.fotos, ["custom.png", "1.PNG"])
+
+    def test_batch_can_repeat_or_rotate_slots(self):
+        first, second = self.item("Primeiro"), self.item("Segundo")
+        selected = self.runner._select_items([first, second], 5, "sequential")
+        self.assertEqual([item.titulo for item in selected], ["Primeiro", "Segundo", "Primeiro", "Segundo", "Primeiro"])
+        repeated = self.runner._select_items([first, second], 3, "off")
+        self.assertEqual([item.titulo for item in repeated], ["Primeiro"] * 3)
+        with self.assertRaises(ValueError):
+            self.runner._select_items([first, second], 7, "sequential")
+
+    def test_missing_photos_are_logged_for_each_requested_slot(self):
+        results = self.runner.publicar_marketplace_item_lote(object(), [self.item(photos=[])], quantidade=2)
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(result["reason"] == "upload_missing" for result in results))
+        jsonl = (Path(self.temporary.name) / "envios.jsonl").read_text(encoding="utf-8")
+        txt = (Path(self.temporary.name) / "envios.txt").read_text(encoding="utf-8")
+        self.assertEqual(len([line for line in jsonl.splitlines() if '"event": "resultado"' in line]), 2)
+        self.assertIn("upload_missing", txt)
+
+    def test_unsupported_group_is_explicit_and_next_group_still_runs(self):
+        self.runner._wait_and_reload_if_needed = lambda *args, **kwargs: True
+        page = UnsupportedGroupPage()
+        urls = ["https://www.facebook.com/groups/111/", "https://www.facebook.com/groups/222/"]
+        results = self.runner.publicar_grupo_venda_item(page, urls, [self.item(photos=list(GROUP_SALE_PHOTO_SEQUENCE))])
+        self.assertEqual(page.calls, urls)
+        self.assertEqual([result["reason"] for result in results], ["group_sale_unsupported"] * 2)
+        self.assertTrue(all(result["click_attempted"] is False for result in results))
+        txt = (Path(self.temporary.name) / "envios.txt").read_text(encoding="utf-8")
+        self.assertEqual(txt.count("group_sale_unsupported"), 2)
+
+    def test_desktop_execution_uses_runner_signature_and_closes_controlled_page(self):
+        class FakePage:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class FakeContext:
+            def __init__(self):
+                self.page = FakePage()
+
+            def new_page(self):
+                return self.page
+
+        class FakeService:
+            def __init__(self):
+                self.context = FakeContext()
+
+            def _require_context(self):
+                return self.context
+
+        class FakeRunner:
+            def __init__(self, **_kwargs):
+                pass
+
+            def publicar_marketplace_item_lote(self, page, items, quantity, rotation):
+                self.page = page
+                return [{"status": "sucesso", "quantity": quantity, "rotation": rotation}]
+
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=ROOT, defer_startup=True)
+            try:
+                service = FakeService()
+                with patch("macrodiv.desktop.MarketplaceFlowRunner", FakeRunner):
+                    result = api._execute_marketplace_flow(service, {
+                        "mode": "marketplace", "items": [], "quantity": 2, "rotation": "sequential",
+                    }, threading.Event())
+                self.assertEqual(result[0]["quantity"], 2)
+                self.assertTrue(service.context.page.closed)
+                self.assertIsNone(api._marketplace_runner)
+            finally:
+                api.close()
+
+    def test_common_queue_and_draft_reject_sale_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=ROOT, defer_startup=True)
+            try:
+                before = api.repository.get("draft.json")
+                draft = api.save_draft({"mode": "marketplace", "message": "Não misto"})
+                self.assertFalse(draft["ok"])
+                self.assertEqual(api.repository.get("draft.json"), before)
+                queued = api.enqueue({"mode": "sale", "group_urls": ["https://www.facebook.com/groups/123/"]})
+                self.assertFalse(queued["ok"])
+                self.assertIn("Marketplace", queued["error"])
+                explicit = api.enqueue({"entries": [{"mode": "marketplace"}]})
+                self.assertFalse(explicit["ok"])
+                api.queue.enqueue([{
+                    "mode": "sale", "group_url": "https://www.facebook.com/groups/123/", "message": "Legado",
+                }], 5, 5)
+                blocked = api.start_queue()
+                self.assertFalse(blocked["ok"])
+                self.assertIn("vendas legadas", blocked["error"])
+            finally:
+                api.close()
+
+    def test_attachment_removal_preserves_library_unless_explicitly_requested(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=ROOT, defer_startup=True)
+            try:
+                saved = api.save_media("data:image/png;base64,ZmFrZQ==", "foto.png")
+                reference = saved["media"]
+                draft = api.save_draft({
+                    "mode": "common", "message": "Texto",
+                    "variations": [{"id": "draft", "text": "Texto", "photos": [reference]}],
+                })
+                self.assertTrue(draft["ok"], draft)
+                removed = api.remove_draft_media(reference["id"])
+                self.assertTrue(removed["ok"], removed)
+                self.assertEqual(removed["draft"]["variations"][0]["photos"], [])
+                self.assertTrue(api.media.resolve(reference["id"]).is_file())
+
+                # The explicit permanent-deletion path remains available and
+                # does not confuse MediaManager.remove's None return with error.
+                draft = api.save_draft({
+                    "mode": "common", "message": "Texto",
+                    "variations": [{"id": "draft", "text": "Texto", "photos": [reference]}],
+                })
+                self.assertTrue(draft["ok"], draft)
+                media_path = api.media.resolve(reference["id"])
+                deleted = api.remove_draft_media(reference["id"], remove_library_file=True)
+                self.assertTrue(deleted["ok"], deleted)
+                self.assertTrue(deleted["media_deleted"])
+                self.assertFalse(media_path.exists())
+            finally:
+                api.close()
+
+    def test_group_post_confirmation_must_belong_to_selected_group(self):
+        valid = "https://www.facebook.com/groups/123/posts/456/"
+        other = "https://www.facebook.com/groups/999/posts/456/"
+        self.assertTrue(MarketplaceFlowRunner._valid_group_post_url(valid, "https://www.facebook.com/groups/123/"))
+        self.assertFalse(MarketplaceFlowRunner._valid_group_post_url(other, "https://www.facebook.com/groups/123/"))
+        self.assertFalse(MarketplaceFlowRunner._valid_group_post_url("https://www.facebook.com/groups/1230/posts/456/", "https://www.facebook.com/groups/123/"))
+
+        class ConfirmationPage:
+            def __init__(self, url):
+                self.url = url
+
+            def inner_text(self, _selector):
+                return "Post publicado: Item"
+
+            def locator(self, _selector):
+                return EmptyLocator()
+
+        page = ConfirmationPage(other)
+        self.assertFalse(self.runner._group_confirmation(page, "https://www.facebook.com/groups/123/", self.item()))
+        page.url = "https://www.facebook.com/groups/123/"
+        self.assertTrue(self.runner._group_confirmation(page, "https://www.facebook.com/groups/123/", self.item()))
+
+    def test_desktop_separates_marketplace_and_selected_group_destinations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=ROOT, defer_startup=True)
+            try:
+                saved = api.save_media("data:image/png;base64,ZmFrZQ==", "1.PNG")
+                self.assertTrue(saved["ok"], saved)
+                raw_item = {
+                    "titulo": "Item", "preco": "10,00", "condicao": "new",
+                    "categoria": "Diversos", "descricao": "Detalhes",
+                    "localizacao": "São Paulo, SP", "fotos": [saved["media"]],
+                    "grupos_extra": ["https://www.facebook.com/groups/ignored/"],
+                }
+                prepared = api._prepare_marketplace_operation({
+                    "mode": "marketplace", "items": [raw_item], "quantity": 2,
+                    # A Marketplace payload must not inherit even a malformed group.
+                    "group_urls": ["not-a-group"],
+                })
+                self.assertEqual(prepared["group_urls"], [])
+                self.assertEqual(prepared["items"][0].grupos_extra, [])
+                self.assertEqual(prepared["quantity"], 2)
+                self.assertTrue(Path(prepared["items"][0].fotos[0]).is_file())
+                with self.assertRaises(ValueError):
+                    api._prepare_marketplace_operation({"mode": "sale", "items": [raw_item], "group_urls": []})
+                sale = api._prepare_marketplace_operation({
+                    "mode": "sale", "items": [raw_item],
+                    "group_urls": ["https://www.facebook.com/groups/123/"],
+                })
+                self.assertEqual(sale["group_urls"], ["https://www.facebook.com/groups/123/"])
+                common_before = api.repository.get("draft.json")
+                draft = api.save_marketplace_draft({"mode": "marketplace", "items": [raw_item], "quantity": 1})
+                self.assertTrue(draft["ok"], draft)
+                self.assertNotIn("path", draft["draft"]["items"][0]["fotos"][0])
+                self.assertEqual(api.repository.get("draft.json"), common_before)
+            finally:
+                api.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

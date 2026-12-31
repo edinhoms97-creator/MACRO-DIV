@@ -10,21 +10,23 @@
     draftMedia: { photos: [], video: null }, extraVariations: [], dirty: false,
     currentView: 'publish', logs: [], logFilters: { status: 'all', query: '' },
     groupScan: null, filtersApplied: false, activeMessage: 0,
+    marketplaceDraft: null, marketplaceOperation: null, marketplaceDirty: false, legacySaleDraft: false,
     rotationMode: 'sequential', contentType: 'texto', firstMessageText: '',
   };
   const timers = { save: null, settingsSave: null, toast: null, city: null };
   const titles = {
     publish: ['Publicações', 'Prepare o conteúdo, escolha os destinos e acompanhe cada envio.'],
+    marketplace: ['Marketplace', 'Publique itens no Marketplace ou somente nos grupos de vendas selecionados.'],
     groups: ['Meus grupos', 'Encontre, filtre e selecione os destinos da fila.'],
     cookies: ['Cookies', 'Importe e aplique cookies no Chromium controlado.'],
     logs: ['Logs e relatórios', 'Baixe os registros incrementais e o relatório da fila.'],
     settings: ['Configurações', 'Ajuste o ritmo, a mídia e a conexão do Desktop.'],
   };
   const VIEW_ALIASES = {
-    publicacoes: 'publish', 'meus-grupos': 'groups', configuracoes: 'settings',
+    publicacoes: 'publish', marketplace: 'marketplace', 'meus-grupos': 'groups', configuracoes: 'settings',
     publish: 'publish', groups: 'groups', cookies: 'cookies', logs: 'logs', settings: 'settings',
   };
-  const SECTIONS = { publish: 'publicacoes', groups: 'meus-grupos', cookies: 'cookies', logs: 'logs', settings: 'configuracoes' };
+  const SECTIONS = { publish: 'publicacoes', marketplace: 'marketplace', groups: 'meus-grupos', cookies: 'cookies', logs: 'logs', settings: 'configuracoes' };
 
   function api() { return window.pywebview && window.pywebview.api; }
   async function invoke(name, ...args) {
@@ -100,6 +102,7 @@
       if (subtitle) subtitle.textContent = titles[canonical][1];
     }
     const screens = window.MacroDivUI.screens;
+    if (canonical === 'marketplace') screens.marketplace?.refresh?.();
     if (canonical === 'groups') screens.groups?.render?.();
     if (canonical === 'logs') screens.logs?.refresh?.();
     if (canonical === 'cookies') screens.settings?.refreshCookies?.();

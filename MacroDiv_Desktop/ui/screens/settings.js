@@ -5,6 +5,7 @@
   const { state, $, invoke, unwrap, escapeHtml, formatDate, status, toast } = UI;
   const refresh = (...args) => UI.refresh(...args);
   const on = (id, event, fn) => { const element = $(id); if (element) element.addEventListener(event, fn); };
+  const MP_URL = 'https://link.mercadopago.com.br/sistemsmart';
   const PIX_KEY = '11913028882';
 
   async function saveSettings() {
@@ -97,8 +98,10 @@
 
   async function copyCdp() { await UI.copyText($('cdp-command-block').textContent); }
   async function openSupport() {
-    const link = document.createElement('a'); link.href = 'https://link.mercadopago.com.br/sistemsmart'; link.target = '_blank'; link.rel = 'noopener';
+    const link = document.createElement('a'); link.href = MP_URL; link.target = '_blank'; link.rel = 'noopener';
     document.body.append(link); link.click(); link.remove();
+    const feedback = $('mp-popup-feedback');
+    if (feedback) feedback.textContent = 'Abrindo o link do Mercado Pago.';
   }
 
   function showSupportPopup() {
@@ -136,7 +139,8 @@
     on('btn-save-cookies', 'click', () => saveCookiePayload(false)); on('btn-apply-cookies', 'click', () => saveCookiePayload(true));
     on('btn-refresh-cookies', 'click', refreshCookies); on('btn-save-prefs', 'click', saveSettings); on('btn-clear-temp', 'click', resetData);
     on('btn-copy-cdp', 'click', copyCdp); on('btn-open-mp', 'click', openSupport);
-    on('btn-copy-pix-popup', 'click', copyPixKey); on('btn-support-continue', 'click', closeSupportPopup);
+    on('btn-copy-pix-popup', 'click', copyPixKey);
+    on('btn-open-mp-popup', 'click', openSupport); on('btn-support-continue', 'click', closeSupportPopup);
     document.querySelectorAll('[data-pref-step]').forEach(button => button.addEventListener('click', () => {
       const input = document.getElementById(button.dataset.prefStep === 'min' ? 'range-min-interval' : 'range-max-interval'); if (!input) return;
       input.value = String(Math.max(Number(input.min || 5), Math.min(Number(input.max || 86400), Number(input.value) + Number(button.dataset.delta || 0))));
@@ -147,6 +151,6 @@
   UI.screens.settings = {
     bind, saveSettings, resetData, readCookieFile, saveCookiePayload,
     refreshCookies, renderCookieSummary, cookieExpiration, copyCdp, openSupport,
-    showSupportPopup, closeSupportPopup, copyPixKey,
+    showSupportPopup, closeSupportPopup, copyPixKey, openSupportFromPopup: openSupport,
   };
 })();

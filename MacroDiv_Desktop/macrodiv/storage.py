@@ -99,6 +99,12 @@ class LocalRepository:
             "mode": "common", "message": "", "variations": [],
             "listing": {}, "selected_group_urls": [],
         },
+        # Sale flows have their own draft so they never inherit or overwrite
+        # the common group-post composer.
+        "marketplace.json": {
+            "mode": "marketplace", "quantity": 1, "rotation": "sequential",
+            "items": [], "group_urls": [],
+        },
         "groups.json": {"items": [], "updated_at": None},
         "discovery.json": {"items": [], "updated_at": None},
         "cookies.json": {"schema": 1, "cookies": [], "updated_at": None},

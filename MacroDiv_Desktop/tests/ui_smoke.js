@@ -50,6 +50,8 @@ const document = {
 const fixture = {
   settings: { include_media: true, delay_min: 45, delay_max: 105, cdp_url: '', cdp_port: 9222, profile_dir: '', chrome_path: '' },
   draft: { mode: 'common', message: 'Olá\n\nhttps://example.com', variations: [], selected_group_urls: [], listing: {} },
+  marketplace_draft: { mode: 'marketplace', quantity: 1, rotation: 'sequential', items: [], group_urls: [] },
+  marketplace_operation: { running: false, results: [], message: 'Pronto' },
   groups: [], discovery: [],
   queue: { items: [], counts: { total: 0 } }, browser: { connected: false, operation: { message: 'ok' } },
   cookies: { count: 0 }, group_scan: { running: false, message: 'ok' },
@@ -68,11 +70,11 @@ const api = {
 };
 const context = {
   console, document, URL, Set, Map, Date, Math, JSON, String, Number, Boolean, Array, Object, Promise, Error, TypeError,
-  FileReader: function () {}, navigator: {}, setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, confirm: () => true,
+  FileReader: function () {}, navigator: { clipboard: { writeText: async value => { context.copiedText = value; } } }, setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, confirm: () => true,
 };
 context.window = context; context.globalThis = context; context.pywebview = { api };
 vm.createContext(context);
-for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'screens/logs.js', 'screens/settings.js', 'app.js']) {
+for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'screens/logs.js', 'screens/settings.js', 'screens/marketplace.js', 'app.js']) {
   vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context, { filename: file });
 }
 
@@ -89,10 +91,24 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   context.MacroDivUI.screens.publish.updatePreview();
   await new Promise(resolve => setImmediate(resolve));
   if (!elements['fb-preview-media'].innerHTML.includes('<img')) throw Error('attachment was not rendered in preview');
-  let copied = '';
-  context.navigator.clipboard = { writeText: async value => { copied = value; } };
+  context.MacroDivUI.screens.publish.renderMediaPreview();
+  context.MacroDivUI.screens.publish.removeMedia('photo', 0);
+  if (context.MacroDivUI.state.draftMedia.photos.length !== 0) throw Error('attachment removal did not clear the draft photo');
+  await context.MacroDivUI.screens.settings.openSupportFromPopup();
+  if (!elements['mp-popup-feedback'].textContent.includes('Mercado Pago')) throw Error('Mercado Pago popup action missing');
   await context.MacroDivUI.screens.settings.copyPixKey();
-  if (copied !== '11913028882' || !elements['btn-copy-pix-popup'].textContent.includes('copiado')) throw Error('PIX copy feedback missing');
+  if (context.copiedText !== '11913028882') throw Error('PIX copy action was not preserved');
+  if (!elements['pix-copy-feedback'].textContent.includes('11913028882')) throw Error('PIX feedback missing');
+  if (!context.MacroDivUI.screens.marketplace || typeof context.MacroDivUI.screens.marketplace.start !== 'function') throw Error('Marketplace screen missing');
+  context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/123/']);
+  elements['textarea-manual-links'].value = 'https://www.facebook.com/groups/999/';
+  elements['dest-group-list'].value = 'all';
+  elements['marketplace-mode'].value = 'sale';
+  const salePayload = context.MacroDivUI.screens.marketplace.payload();
+  if (JSON.stringify(salePayload.group_urls) !== JSON.stringify(['https://www.facebook.com/groups/123/'])) throw Error('Sale inherited a non-selected group destination');
+  if (salePayload.items[0].encontro_publico !== true || salePayload.items[0].retirada !== true || salePayload.items[0].entrega !== true) throw Error('Meeting preferences did not default to checked');
+  elements['marketplace-mode'].value = 'marketplace';
+  if (context.MacroDivUI.screens.marketplace.payload().group_urls.length !== 0) throw Error('Marketplace payload inherited group destinations');
   elements['btn-support-continue'].listeners.click[0]();
   if (elements['support-popup'].hidden !== true) throw Error('Continue did not close popup');
   console.log('UI_BOOT_PASS');

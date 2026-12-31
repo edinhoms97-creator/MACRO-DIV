@@ -26,6 +26,14 @@ Os dados do Desktop ficam em `%LOCALAPPDATA%\MacroDiv` no Windows para preservar
 - Um clique incerto ou uma observação incompleta vira `incerto`; não há novo clique, fallback de publicação ou reenvio automático. Itens em execução ao reiniciar também viram `incerto`.
 - A fila salva `submission_id`, baseline, evidência, estado do modal e resultado. Resultados incertos não podem ser descartados por uma nova execução substituindo a fila.
 
+## Fluxos de venda e Marketplace
+
+- A aba **Marketplace** separa **Marketplace (Item)** de **Grupo de vendas (Item)**. O primeiro usa somente `https://www.facebook.com/marketplace/create/item/`; o segundo usa somente os links selecionados em **Meus grupos**.
+- `macrodiv/marketplace_flows.py` implementa `publicar_marketplace_item_lote` (lotes de 1 a 6, com rotação/repetição de slots) e `publicar_grupo_venda_item` (validação de classificados e `group_sale_unsupported`). Os nomes `1.PNG`…`6.PNG` e `g1.jpg`…`g6.jpg` são ordenados na sequência solicitada; nomes personalizados mantêm a ordem escolhida.
+- Os fluxos usam o `BrowserService`/Playwright e o `LogManager` existente, gravando automaticamente em `envios.jsonl` e `envios.txt`. Um clique final incerto não é repetido.
+- A aba permite remover uma foto individualmente ou todos os anexos de um rascunho sem apagar a biblioteca local.
+- O QR Code do pop-up de apoio apunta para `https://link.mercadopago.com.br/sistemsmart`.
+
 ## Testes
 
 ```bat
@@ -44,6 +52,7 @@ Os testes Python não precisam abrir o Facebook. Não há E2E real contra Facebo
 - `main.py`: entrada pywebview e URL `file://`.
 - `macrodiv/browser.py`: worker dedicado e conexão CDP/launch.
 - `macrodiv/automation.py`: barreiras de publicação e observação.
+- `macrodiv/marketplace_flows.py`: lotes do Marketplace e itens em grupos de vendas.
 - `macrodiv/queue.py`: fila serial persistente e recuperação conservadora.
 - `macrodiv/desktop.py`: API local exposta ao JavaScript.
 - `macrodiv/page/`: scripts de DOM, leitura e confirmação, injetados no Chromium controlado.

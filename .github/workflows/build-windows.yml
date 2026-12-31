@@ -63,7 +63,7 @@ jobs:
           expected_assets = {
               "Macro.jpg", "app-icon.ico", "icon-16.png", "icon-32.png",
               "icon-48.png", "icon-128.png", "pix-doacao.png",
-              "pix-11913028882.png",
+              "pix-11913028882.png", "mercadopago-sistemsmart.png",
           }
           actual_assets = {
               name.rsplit("/", 1)[-1]
@@ -76,6 +76,7 @@ jobs:
               "ui/assets/app-icon.ico", "ui/assets/icon-16.png",
               "ui/assets/icon-32.png", "ui/assets/icon-48.png",
               "ui/assets/icon-128.png", "ui/assets/pix-11913028882.png",
+              "ui/assets/mercadopago-sistemsmart.png",
           ):
               assert relative in entries, relative
               assert archive.extract(entries[relative]) == (root / relative).read_bytes(), relative

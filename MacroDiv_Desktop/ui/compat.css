@@ -208,10 +208,30 @@
   font-size: 20px;
 }
 .support-popup-qr-wrapper {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 14px;
   padding: 10px;
   border-radius: 12px;
   background: #fff;
   line-height: 0;
+}
+.support-popup-qr-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.2;
+}
+.support-popup-qr-label {
+  color: #26272b;
+  font-size: 12px;
+  font-weight: 600;
+}
+.support-popup-qr--pix {
+  width: 140px;
+  height: 140px;
 }
 .support-popup-qr {
   display: block;
@@ -261,3 +281,10 @@
   color: #fff;
 }
 .support-popup-continue:hover { background: #4a4b51; }
+
+/* Layout only for the dedicated sale screen and removable attachment chips. */
+.marketplace-slots,
+.marketplace-results { display: flex; flex-direction: column; gap: 12px; }
+.marketplace-results { flex-direction: row; flex-wrap: wrap; }
+.marketplace-slot .media-chip { align-items: center; gap: 6px; }
+.attachment-actions { justify-content: flex-start; flex-wrap: wrap; }

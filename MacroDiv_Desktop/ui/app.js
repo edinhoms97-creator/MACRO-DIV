@@ -17,11 +17,15 @@
       await UI.screens.publish.refreshQueueView();
       state.browser = result.browser || state.browser; state.cookies = result.cookies || state.cookies;
       state.groupScan = result.group_scan || state.groupScan;
+      if (result.marketplace_draft) state.marketplaceDraft = result.marketplace_draft;
+      if (result.marketplace_operation) state.marketplaceOperation = result.marketplace_operation;
       if (!state.draft || (initial && !state.dirty)) {
         state.draft = result.draft || state.draft;
         UI.screens.publish.populateDraft();
       }
+      if (initial && !state.marketplaceDirty) UI.screens.marketplace?.populateDraft?.();
       UI.screens.publish.renderConnection(); UI.screens.publish.renderQueue(); UI.screens.groups.renderScan();
+      UI.screens.marketplace?.renderOperation?.();
       UI.screens.logs.renderReport();
       if (state.currentView === 'groups') UI.screens.groups.render();
       if (state.currentView === 'cookies') await UI.screens.settings.refreshCookies();
@@ -38,7 +42,7 @@
       const button = document.getElementById(id); if (button) button.addEventListener('click', () => UI.windowControl(action));
     });
     document.addEventListener('keydown', event => { if (event.key === 'Escape') UI.closeLogDetail(); });
-    UI.screens.publish.bind(); UI.screens.groups.bind(); UI.screens.logs.bind(); UI.screens.settings.bind();
+    UI.screens.publish.bind(); UI.screens.marketplace?.bind(); UI.screens.groups.bind(); UI.screens.logs.bind(); UI.screens.settings.bind();
   }
 
   async function init() {
@@ -50,7 +54,8 @@
     try {
       const boot = unwrap(await invoke('get_boot_state'));
       state.settings = boot.settings || state.settings; state.draft = boot.draft || state.draft;
-      UI.screens.publish.populateDraft(); UI.screens.publish.renderConnection(); UI.screens.publish.renderQueue(); UI.screens.groups.renderScan();
+      state.marketplaceDraft = boot.marketplace_draft || state.marketplaceDraft;
+      UI.screens.publish.populateDraft(); UI.screens.marketplace?.populateDraft?.(); UI.screens.publish.renderConnection(); UI.screens.publish.renderQueue(); UI.screens.groups.renderScan();
       loaded = true;
     } catch (_) {
       // Older/local test shells may not expose the lightweight boot method.

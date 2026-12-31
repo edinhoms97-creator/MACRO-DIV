@@ -72,7 +72,13 @@
     state.activeMessage = 0;
     state.selected = new Set((draft.selected_group_urls || []).map(canonicalGroupUrl).filter(Boolean));
     $('pub-message-text').value = state.firstMessageText;
-    $('pub-post-mode').value = draft.mode || 'common';
+    const legacySale = draft.mode === 'sale' || draft.mode === 'marketplace';
+    state.legacySaleDraft = legacySale;
+    // Hidden legacy options preserve an old draft for review, but new users see
+    // only common group posts here. Sale editing lives in the Marketplace tab.
+    // Sale drafts are migrated by the dedicated Marketplace screen. The common
+    // composer can only save common group posts.
+    $('pub-post-mode').value = 'common';
     $('toggle-include-attachments').checked = state.settings ? state.settings.include_media !== false : true;
     $('pref-include-media').checked = $('toggle-include-attachments').checked;
     $('pref-run-background').checked = state.settings?.background === true;
@@ -89,8 +95,12 @@
     $('saleCategory').value = listing.category || '';
     $('saleCondition').value = listing.condition || 'good';
     $('saleLocation').value = listing.location || '';
-    ['public', 'pickup', 'delivery'].forEach((key, index) => { $(['salePublic', 'salePickup', 'saleDelivery'][index]).checked = listing.preferences?.[key] === true; });
+    const meetingPreferences = listing.preferences || {};
+    ['public', 'pickup', 'delivery'].forEach((key, index) => {
+      $(['salePublic', 'salePickup', 'saleDelivery'][index]).checked = meetingPreferences[key] === undefined ? true : meetingPreferences[key] === true;
+    });
     toggleConnectionFields(); toggleMode(); updateCdpCommand(); showMessage(0, false); syncMessageTabs();
+    if (legacySale) setTimeout(() => UI.switchView('marketplace'), 0);
   }
 
   function toggleConnectionFields() {
@@ -107,11 +117,11 @@
     updateCdpCommand();
   }
   function toggleMode() {
-    const mode = $('pub-post-mode').value;
-    $('listingCard').classList.toggle('hidden', mode === 'common');
-    $('modeHint').textContent = mode === 'common'
-      ? 'A venda nunca será usada como fallback para uma publicação comum.'
-      : mode === 'marketplace' ? 'Marketplace usa um destino próprio e exige ao menos uma foto.' : 'Os campos do item são usados somente nos grupos de vendas selecionados.';
+    const mode = $('pub-post-mode').value, legacySale = state.legacySaleDraft || mode === 'sale' || mode === 'marketplace';
+    $('listingCard').classList.toggle('hidden', mode === 'common' || legacySale);
+    $('modeHint').textContent = legacySale
+      ? 'Este é um rascunho de venda legado. Revise ou edite os itens na aba Marketplace; não use esta tela como publicação comum.'
+      : 'Postagens comuns usam somente grupos e discussão. Para lotes e validação de grupos de vendas, use a aba Marketplace.';
     updateSelectedSummary();
   }
   function updateCdpCommand() {
@@ -141,6 +151,10 @@
   }
   async function persistDraft() {
     if (!state.draft && !state.settings) return null;
+    if (state.legacySaleDraft) {
+      status('modeHint', 'Rascunho de venda legado: use a aba Marketplace. Nenhuma alteração foi salva como publicação comum.', 'error');
+      return null;
+    }
     try {
       syncActiveMessage(); validateManualUrls(); validateVariations();
       const payload = {
@@ -179,9 +193,14 @@
     return [...new Set(urls.map(canonicalGroupUrl).filter(Boolean))];
   }
   function updateSelectedSummary() {
-    const count = selectedUrls().length, marketplace = $('pub-post-mode').value === 'marketplace';
-    $('selectedSummary').textContent = marketplace ? 'O destino é o Marketplace; os grupos não serão usados.' : count ? `${count} destino(s) selecionado(s)` : 'Nenhum grupo selecionado';
-    $('previewDestination').textContent = marketplace ? 'Marketplace · criar item' : count ? `${count} destino(s) na fila` : 'Selecione um grupo';
+    const count = selectedUrls().length, mode = $('pub-post-mode').value, legacySale = state.legacySaleDraft || mode === 'sale' || mode === 'marketplace';
+    if (legacySale) {
+      $('selectedSummary').textContent = 'Rascunho de venda legado: use a aba Marketplace para revisar os destinos.';
+      $('previewDestination').textContent = 'Marketplace / grupo de vendas · aba dedicada';
+      return;
+    }
+    $('selectedSummary').textContent = count ? `${count} destino(s) selecionado(s)` : 'Nenhum grupo selecionado';
+    $('previewDestination').textContent = count ? `${count} destino(s) na fila` : 'Selecione um grupo';
   }
 
   function addVariation() {
@@ -194,14 +213,44 @@
     showMessage(index); $('pub-message-text').focus?.();
   }
   function renderVariations() { syncMessageTabs(); }
+  function mediaLabel(media) {
+    if (typeof media === 'string') return media.split(/[\\/]/).pop() || media;
+    return media?.name || media?.id || 'Anexo';
+  }
   function mediaNames(variation) {
-    return [...(variation?.photos || []).map(photo => photo.name), variation?.video?.name].filter(Boolean).join(' · ');
+    return [...(variation?.photos || []).map(mediaLabel), variation?.video ? mediaLabel(variation.video) : null].filter(Boolean).join(' · ');
   }
   function renderMediaPreview() {
-    const media = currentMedia(), names = mediaNames(media), preview = $('draftMediaPreview');
-    preview.classList.toggle('hidden', !names);
-    preview.innerHTML = names ? `<span class="media-chip">${escapeHtml(names)}</span>` : '';
+    const media = currentMedia(), preview = $('draftMediaPreview');
+    const photos = media?.photos || [], video = media?.video || null;
+    const hasMedia = photos.length > 0 || !!video, names = mediaNames(media);
+    preview.classList.toggle('hidden', !hasMedia);
+    const chips = [
+      ...photos.map((photo, index) => `<span class="media-chip">${escapeHtml(mediaLabel(photo))}<button type="button" class="btn btn--danger-subtle btn--sm" data-remove-media="photo" data-index="${index}" aria-label="Remover ${escapeHtml(mediaLabel(photo))}">Remover</button></span>`),
+      ...(video ? [`<span class="media-chip">${escapeHtml(mediaLabel(video))}<button type="button" class="btn btn--danger-subtle btn--sm" data-remove-media="video" data-index="0" aria-label="Remover ${escapeHtml(mediaLabel(video))}">Remover</button></span>`] : []),
+    ];
+    preview.innerHTML = chips.join('');
+    $('btn-remove-attachment')?.classList.toggle('hidden', !hasMedia);
+    if ($('attachmentRemoveStatus')) $('attachmentRemoveStatus').textContent = hasMedia
+      ? 'Remova uma mídia individual ou todo o anexo; os outros rascunhos serão preservados.'
+      : 'Nenhum anexo selecionado. Você pode adicionar fotos ou vídeos quando quiser.';
     $('dropzone-text').textContent = names ? 'Clique ou arraste para substituir os anexos' : 'Arraste fotos ou vídeos aqui ou clique para selecionar';
+  }
+  function removeMedia(type, index) {
+    const media = currentMedia(), photos = [...(media?.photos || [])];
+    if (type === 'video') setCurrentMedia({ photos, video: null });
+    else {
+      const photoIndex = Number(index);
+      if (!Number.isInteger(photoIndex) || photoIndex < 0 || photoIndex >= photos.length) return;
+      photos.splice(photoIndex, 1); setCurrentMedia({ photos, video: media?.video || null });
+    }
+    state.dirty = true; renderMediaPreview(); updatePreview(); scheduleSave();
+    toast('Anexo removido do rascunho. O arquivo da biblioteca foi preservado.', 'success');
+  }
+  function removeCurrentMedia() {
+    setCurrentMedia({ photos: [], video: null });
+    state.dirty = true; renderMediaPreview(); updatePreview(); scheduleSave();
+    toast('Todos os anexos foram removidos deste rascunho.', 'success');
   }
   function readDataUrl(file) {
     return new Promise((resolve, reject) => {
@@ -367,6 +416,7 @@
   }
   async function runQueue(replace) {
     try {
+      if (state.legacySaleDraft) throw new Error('Este rascunho é de venda. Abra a aba Marketplace para revisá-lo; nenhuma publicação comum foi iniciada.');
       syncActiveMessage(); validateManualUrls(); validateVariations();
       const hasMedia = variationsForSave().some(item => (item.photos || []).length || item.video);
       if (state.contentType === 'midia' && (!hasMedia || !$('toggle-include-attachments').checked)) throw new Error('Selecione e inclua ao menos uma foto ou um vídeo para o tipo Foto/Vídeo.');
@@ -485,6 +535,12 @@
     on('pref-include-media', 'change', () => { $('toggle-include-attachments').checked = $('pref-include-media').checked; state.dirty = true; scheduleSave(); scheduleSettingsSave(); });
     on('pref-run-background', 'change', scheduleSettingsSave);
     on('pub-file-input', 'change', event => handleDraftMedia([...event.target.files]));
+    on('btn-remove-attachment', 'click', removeCurrentMedia);
+    const mediaPreview = $('draftMediaPreview');
+    mediaPreview?.addEventListener('click', event => {
+      const button = event.target.closest?.('[data-remove-media]');
+      if (button) removeMedia(button.dataset.removeMedia, button.dataset.index);
+    });
     const dropzone = $('pub-dropzone'), fileInput = $('pub-file-input');
     if (dropzone) {
       dropzone.addEventListener('click', event => { if (event.target !== fileInput) fileInput.click(); });
@@ -527,7 +583,7 @@
   UI.screens.publish = {
     bind, populateDraft, toggleConnectionFields, toggleMode, updateCdpCommand, scheduleSave, persistDraft,
     scheduleSettingsSave, variationsForSave, listingForSave, selectedUrls, updateSelectedSummary,
-    renderVariations, renderMediaPreview, updatePreview, queuePayload, runQueue,
+    renderVariations, renderMediaPreview, removeMedia, removeCurrentMedia, updatePreview, queuePayload, runQueue,
     startSavedQueue, stopQueue, pauseQueue, resumeQueue, abortQueue, requeueFailed,
     clearFailed, clearCompleted, clearQueue, renderQueue, refreshQueueView, connectBrowser, disconnectBrowser, renderConnection, suggestCities,
     showMessage, syncMessageTabs, syncIntervalLabels,
