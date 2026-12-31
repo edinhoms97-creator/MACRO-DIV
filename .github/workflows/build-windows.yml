@@ -68,9 +68,14 @@ jobs:
         run: |
           cd MacroDiv_Desktop
           TAG="desktop-${GITHUB_SHA::7}"
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/MacroDiv_Desktop.exe dist/MacroDiv_Desktop.exe.sha256 --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$TAG" dist/MacroDiv_Desktop.exe dist/MacroDiv_Desktop.exe.sha256 --repo "$GITHUB_REPOSITORY" --title "Macro Div Desktop $TAG" --notes "Build Windows gerado pelo GitHub Actions para o commit $GITHUB_SHA."
+          ls -lh dist/MacroDiv_Desktop.exe dist/MacroDiv_Desktop.exe.sha256
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY"; then
+            gh api "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$TAG" \
+              -f target_commitish="$GITHUB_SHA" \
+              -f name="Macro Div Desktop $TAG" \
+              -f body="Build Windows gerado pelo GitHub Actions para o commit $GITHUB_SHA."
           fi
+          gh release upload "$TAG" dist/MacroDiv_Desktop.exe --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" dist/MacroDiv_Desktop.exe.sha256 --repo "$GITHUB_REPOSITORY" --clobber
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets
