@@ -1208,6 +1208,278 @@ class MarketplaceFlowTests(unittest.TestCase):
         self.assertIn('label:has-text("Condição")', selectors)
         self.assertIn('label[aria-label*="Condição" i]', selectors)
 
+    def test_condition_positional_map_matches_the_facebook_order(self):
+        from macrodiv.marketplace_flows import _condition_position
+        self.assertEqual(_condition_position("Novo"), 1)
+        self.assertEqual(_condition_position("Usado - estado de novo"), 2)
+        self.assertEqual(_condition_position("Usado - em boas condições"), 3)
+        self.assertEqual(_condition_position("Usado - em condições razoáveis"), 4)
+        # Codes and Unicode dashes resolve to the same positions.
+        self.assertEqual(_condition_position("new"), 1)
+        self.assertEqual(_condition_position("good"), 3)
+        self.assertEqual(_condition_position("Usado — em condições razoáveis"), 4)
+
+    def test_category_scrolls_the_listbox_until_the_name_is_found(self):
+        class Clock:
+            def __init__(self):
+                self.value = 0.0
+
+            def monotonic(self):
+                return self.value
+
+            def sleep(self, seconds):
+                self.value += seconds
+
+        class Trigger:
+            def __init__(self):
+                self.text = "Categoria"
+
+            def scroll_into_view_if_needed(self, **_kwargs):
+                return None
+
+            def click(self, **_kwargs):
+                return None
+
+            def inner_text(self):
+                return self.text
+
+        class Window:
+            """Virtualised listbox: scroll reveals Diversos after two steps."""
+
+            def __init__(self, trigger):
+                self.trigger = trigger
+                self.steps = 0
+                self.clicks = []
+
+            def options(self):
+                if self.steps >= 2:
+                    return ["Roupas", "Diversos"]
+                return ["Ferramentas", "Imóveis"]
+
+            def click_option(self, text):
+                self.clicks.append(text)
+                self.trigger.text = text
+
+        trigger = Trigger()
+        window = Window(trigger)
+
+        class Option:
+            def __init__(self, text, window):
+                self.text = text
+                self.window = window
+
+            def is_visible(self):
+                return True
+
+            def inner_text(self):
+                return self.text
+
+            def click(self, **_kwargs):
+                self.window.click_option(self.text)
+
+        class Options:
+            def __init__(self, window):
+                self.window = window
+
+            def count(self):
+                return len(self.window.options())
+
+            def nth(self, index):
+                return Option(self.window.options()[index], self.window)
+
+        class Page:
+            def __init__(self, window):
+                self.window = window
+                self.mouse = type("Mouse", (), {"click": lambda self, *_a: None})()
+
+            def locator(self, _selector):
+                return Options(self.window)
+
+            def evaluate(self, script, arg=None):
+                # Only the listbox scroll script reaches this fake.
+                if "scrollTop" in str(script):
+                    self.window.steps += 1
+                    return True
+                return None
+
+            def bring_to_front(self):
+                return None
+
+        class Scope:
+            def locator(self, _selector):
+                return EmptyLocator()
+
+        page = Page(window)
+        clock = Clock()
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=clock.sleep, clock=clock.monotonic)
+        runner._first_visible = lambda _scope, _selectors: trigger
+        self.assertTrue(runner._marketplace_select_choice(page, Scope(), ("Categoria",), "Diversos"))
+        self.assertGreaterEqual(window.steps, 2)
+        self.assertEqual(trigger.text, "Diversos")
+        self.assertEqual(window.clicks[-1], "Diversos")
+        log = (Path(self.temporary.name) / "envios.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"reason": "categoria_role_option"', log)
+
+    def test_condition_uses_the_positional_fallback_when_the_list_is_virtualised(self):
+        class Trigger:
+            def __init__(self):
+                self.text = "Condição"
+
+            def scroll_into_view_if_needed(self, **_kwargs):
+                return None
+
+            def click(self, **_kwargs):
+                return None
+
+            def inner_text(self):
+                return self.text
+
+        class Option:
+            def __init__(self, text, trigger):
+                self.text = text
+                self.trigger = trigger
+                self.clicks = 0
+
+            def is_visible(self):
+                return True
+
+            def inner_text(self):
+                return self.text
+
+            def click(self, **_kwargs):
+                self.clicks += 1
+                self.trigger.text = self.text
+
+        class Options:
+            def __init__(self, items):
+                self.items = items
+
+            def count(self):
+                return len(self.items)
+
+            def nth(self, index):
+                return self.items[index]
+
+        trigger = Trigger()
+        # Virtualised window: only options 3 and 4 are mounted, without their
+        # labels matching the wanted text, so the positional map decides.
+        options = [Option("opcao-3", trigger), Option("opcao-4", trigger)]
+        page = type("Page", (), {})()
+        page.locator = lambda _selector: Options(options)
+        page.evaluate = lambda *_args, **_kwargs: None
+        page.bring_to_front = lambda: None
+        page.mouse = type("Mouse", (), {"click": lambda self, *_a: None})()
+
+        class Scope:
+            def locator(self, _selector):
+                return EmptyLocator()
+
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        runner._first_visible = lambda _scope, _selectors: trigger
+        # "Usado - em boas condições" is position 3: with two mounted options
+        # the positional map picks the proportional slot instead of guessing.
+        self.assertTrue(runner._marketplace_select_choice(
+            page, Scope(), ("Condição",), "Usado - em boas condições",
+        ))
+        self.assertEqual(options[1].clicks, 1)
+        self.assertEqual(trigger.text, "opcao-4")
+
+    def test_description_is_optional_and_never_blocks_the_form(self):
+        class Scope:
+            def locator(self, _selector):
+                return EmptyLocator()
+
+            def inner_text(self, _selector):
+                return ""
+
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        runner._photo_upload_target = lambda _scope, _page=None: type("File", (), {
+            "count": lambda self: 1,
+            "set_input_files": lambda self, paths: None,
+        })()
+        runner._wait_until = lambda *_args, **_kwargs: True
+        runner._fill_scope_text = lambda _scope, labels, value: str(value or "").strip() != "" and ("Descrição" not in labels)
+        runner._fill_price = lambda _scope, value: True
+        runner._select_combobox_option = lambda _page, _scope, _labels, _value: True
+        runner._fill_location_autocomplete = lambda *_args: True
+        item = ItemAnuncio(
+            titulo="Item", preco="32", condicao="Novo", categoria="Diversos",
+            descricao="", disponibilidade="Anunciar como item único",
+            localizacao="São Paulo, SP", fotos=["1.PNG"],
+        )
+        checks = runner._fill_item_fields(object(), Scope(), item)
+        self.assertTrue(checks["desc_ok"])
+        self.assertEqual(runner._missing_fields(checks, item, "marketplace"), [])
+        self.assertEqual(runner._missing_fields(checks, item, "sale"), [])
+        # And the description is not even attempted when empty.
+        self.assertNotIn("descricao", runner._completed())
+
+    def test_photos_are_validated_in_the_dom_before_typing(self):
+        class FileInput:
+            def __init__(self):
+                self.paths = None
+                self.calls = 0
+
+            def count(self):
+                return 1
+
+            @property
+            def first(self):
+                return self
+
+            def set_input_files(self, paths):
+                self.paths = list(paths)
+                self.calls += 1
+
+        class Scope:
+            def __init__(self, counter):
+                self.counter = counter
+
+            def locator(self, _selector):
+                return EmptyLocator()
+
+            def inner_text(self, _selector):
+                return f"Fotos · {self.counter}/42"
+
+        class Page:
+            url = "https://www.facebook.com/marketplace/create/item/"
+
+            def locator(self, _selector):
+                return EmptyLocator()
+
+        file_input = FileInput()
+
+        class Runner(MarketplaceFlowRunner):
+            def _photo_upload_target(self, scope, page=None):
+                return file_input
+
+            def _photo_counter_value(self, scope):
+                return 0 if file_input.calls == 0 else 1
+
+            def _first_visible(self, scope, selectors):
+                return None
+
+        runner = Runner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        item = ItemAnuncio(titulo="Item", preco="32", condicao="Novo", categoria="Diversos",
+                           localizacao="SP", fotos=["1.PNG"])
+        uploaded, counter_ok, reason = runner._upload_photos(Page(), Scope(0), item)
+        self.assertTrue(uploaded)
+        self.assertTrue(counter_ok)
+        self.assertIsNone(reason)
+        self.assertEqual(file_input.calls, 1)
+
+        # A stalled counter is reported with the exact reason instead of
+        # advancing with 0/N.
+        class Stalled(Runner):
+            def _photo_counter_value(self, scope):
+                return 0
+
+        stalled = Stalled(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        uploaded, counter_ok, reason = stalled._upload_photos(Page(), Scope(0), item)
+        self.assertTrue(uploaded)
+        self.assertFalse(counter_ok)
+        self.assertEqual(reason, "photo_counter_stalled")
+
 
 if __name__ == "__main__":
     unittest.main()

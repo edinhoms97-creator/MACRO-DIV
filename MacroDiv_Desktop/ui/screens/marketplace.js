@@ -7,9 +7,11 @@
   let slots = [];
   let saveTimer = null;
 
+  // Facebook renders the condition list top-to-bottom in this exact order;
+  // the backend uses the same positional map when the listbox is virtualised.
   const CONDITIONS = [
-    ['good', 'Usado — boas condições'], ['new', 'Novo'],
-    ['like_new', 'Usado — como novo'], ['fair', 'Usado — em condições razoáveis'],
+    ['new', 'Novo'], ['like_new', 'Usado — estado de novo'],
+    ['good', 'Usado — em boas condições'], ['fair', 'Usado — em condições razoáveis'],
   ];
   const MIME_BY_EXTENSION = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
 
@@ -123,7 +125,7 @@
         <label class="field">Preço <input class="input" data-slot="${index}" data-field="preco" inputmode="decimal" value="${escapeHtml(slot.preco)}" placeholder="Valor do item" /></label>
         <label class="field">Condição <select class="input select" data-slot="${index}" data-field="condicao">${optionsFor(slot.condicao)}</select></label>
         <label class="field wide">Categoria <input class="input" data-slot="${index}" data-field="categoria" value="${escapeHtml(slot.categoria)}" placeholder="Categoria do item" /></label>
-        <label class="field wide">Descrição <textarea class="textarea" data-slot="${index}" data-field="descricao" rows="3" placeholder="Detalhes do item">${escapeHtml(slot.descricao)}</textarea></label>
+        <label class="field wide">Descrição (opcional) <textarea class="textarea" data-slot="${index}" data-field="descricao" rows="3" placeholder="Detalhes do item (opcional)">${escapeHtml(slot.descricao)}</textarea></label>
         <label class="field">Disponibilidade <input class="input" data-slot="${index}" data-field="disponibilidade" value="${escapeHtml(slot.disponibilidade)}" placeholder="Anunciar como item único" /></label>
         <label class="field">Localização <input class="input" data-slot="${index}" data-field="localizacao" value="${escapeHtml(slot.localizacao)}" placeholder="Cidade e UF" /></label>
       </div>
@@ -205,7 +207,6 @@
       if (!String(item.preco || '').trim()) throw new Error(`Informe o preço do slot ${index + 1}.`);
       if (UI.sanitizePrice && !String(UI.sanitizePrice(item.preco) || '').trim()) throw new Error(`Preço inválido no slot ${index + 1}. Use, por exemplo, 32 ou 1.234,56.`);
       if (!String(item.localizacao || '').trim()) throw new Error(`Informe a localização do slot ${index + 1}.`);
-      if (!String(item.descricao || '').trim()) throw new Error(`Informe a descrição do slot ${index + 1}.`);
       if (!String(item.disponibilidade || '').trim()) throw new Error(`Informe a disponibilidade do slot ${index + 1}.`);
       if (!item.fotos.length) throw new Error(`Selecione ao menos uma foto no slot ${index + 1}.`);
       if (data.mode === 'marketplace' && !String(item.categoria || '').trim()) throw new Error(`Informe a categoria do slot ${index + 1}.`);
@@ -285,9 +286,19 @@
     slots.pop(); renderSlots(); scheduleSave();
   }
 
+  function clearResidualStatus() {
+    // Residual banners/errors from the previous execution must not be shown
+    // when a new run starts.
+    status('marketplace-status', '', '');
+    if ($('marketplaceBundleStatus')) $('marketplaceBundleStatus').textContent = '';
+    const results = $('marketplace-results');
+    if (results) results.innerHTML = '';
+    if ($('toast')) $('toast').className = 'toast desktop-toast';
+  }
   async function start(continueBatch = false) {
     const operation = state.marketplaceOperation;
     if (operation?.running) return toast('Aguarde o fluxo atual terminar.', 'error');
+    clearResidualStatus();
     try {
       const data = payload(); validate(data);
       const method = continueBatch ? 'continue_marketplace_flow' : 'start_marketplace_flow';
@@ -318,8 +329,12 @@
     if ($('marketplace-stop')) $('marketplace-stop').disabled = !running;
     const container = $('marketplace-results');
     if (container) {
-      const results = Array.isArray(current.results) ? current.results : [];
-      container.innerHTML = results.length ? results.map(result => `<div class="media-chip"><strong>${escapeHtml(result.status || '—')}</strong> · ${escapeHtml(result.reason || '—')} · ${escapeHtml(result.error || 'Sem erro informado')}</div>`).join('') : '<p class="helper-text">Os resultados aparecerão aqui e também em envios.jsonl / envios.txt.</p>';
+        const results = Array.isArray(current.results) ? current.results : [];
+      const failed = results.filter(result => String(result.status || '') === 'falha');
+      container.innerHTML = results.length
+        ? results.map(result => `<div class="media-chip"><strong>${escapeHtml(result.status || '—')}</strong> · ${escapeHtml(result.reason || '—')} · ${escapeHtml(result.error || 'Sem erro informado')}</div>`).join('')
+        : '<p class="helper-text">Os resultados aparecerão aqui e também em envios.jsonl / envios.txt.</p>';
+      if (!current.running && !failed.length) status('marketplace-status', '', '');
     }
     if ($('marketplace-connection-status')) $('marketplace-connection-status').textContent = state.browser?.connected ? 'Chromium conectado. Revise os itens antes de iniciar.' : 'Conecte o Chromium em Publicações antes de iniciar.';
   }
@@ -416,5 +431,6 @@
     bind, populateDraft, renderSlots, toggleMode, refresh, renderOperation, renderGroupSummary,
     payload, validate, saveDraft, start, stop, addSlot, removeLastSlot, removePhoto, clearSlotPhotos,
     selectedGroupUrls, handleSlotFiles, exportJson, importJson,
+    CONDITIONS, clearResidualStatus,
   };
 })();

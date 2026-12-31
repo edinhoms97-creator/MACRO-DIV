@@ -189,6 +189,13 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   const marketplaceHtml = elements['marketplace-slots'].innerHTML || '';
   context.MacroDivUI.state.marketplaceDraft = { mode: 'marketplace', quantity: 1, rotation: 'sequential', interval_min: 7, interval_max: 15, items: [{ titulo: 'T', preco: '1', condicao: 'good', categoria: 'C', descricao: 'D', disponibilidade: 'Anunciar como item único', localizacao: 'S', fotos: [{ id: 'f', name: 'nome-de-arquivo-muito-comprido-para-testar-truncamento.png', kind: 'image' }], encontro_publico: false, retirada: false, entrega: false }], group_urls: [] };
   context.MacroDivUI.screens.marketplace.populateDraft();
+  // Descrição is strictly optional: an empty slot must validate (only the
+  // photo is required) and the field is labelled as optional.
+  context.MacroDivUI.state.marketplaceDraft = { mode: 'marketplace', quantity: 1, rotation: 'sequential', interval_min: 7, interval_max: 15, items: [{ titulo: 'T', preco: '1', condicao: 'new', categoria: 'Diversos', descricao: '', disponibilidade: 'Anunciar como item único', localizacao: 'S', fotos: [{ id: 'f', name: 'foto.png', kind: 'image' }], encontro_publico: false, retirada: false, entrega: false }], group_urls: [] };
+  context.MacroDivUI.screens.marketplace.validate(context.MacroDivUI.screens.marketplace.payload());
+  if (!context.MacroDivUI.screens.marketplace.CONDITIONS || context.MacroDivUI.screens.marketplace.CONDITIONS.map(entry => entry[0]).join(',') !== 'new,like_new,good,fair') throw Error('Condition order must follow the Facebook positional order');
+  const renderedSlotsForDescription = elements['marketplace-slots'].innerHTML || '';
+  if (!renderedSlotsForDescription.includes('Descrição (opcional)')) throw Error('Description field must be marked as optional');
   const renderedSlots = elements['marketplace-slots'].innerHTML || '';
   if (!renderedSlots.includes('media-chip-name')) throw Error('Photo name chip is missing the ellipsis wrapper');
   if (!renderedSlots.includes('class="media-chip-name" title=')) throw Error('Photo name chip is missing its full-name tooltip');
