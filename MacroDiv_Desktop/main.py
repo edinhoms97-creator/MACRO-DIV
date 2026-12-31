@@ -20,7 +20,17 @@ def window_url(relative: str) -> str:
     return resource_path(relative).resolve().as_uri()
 
 
+def brand_asset_path() -> Path:
+    """Resolve the new brand inside the source tree or bundled executable."""
+    path = resource_path("ui/assets/Macro.jpg")
+    if not path.is_file():
+        raise FileNotFoundError(f"Required Macro Div visual asset is missing: {path}")
+    return path
+
+
 def main() -> None:
+    # Fail early if a future package omits the brand instead of showing the old UI.
+    brand_asset_path()
     try:
         import webview
     except ImportError as exc:

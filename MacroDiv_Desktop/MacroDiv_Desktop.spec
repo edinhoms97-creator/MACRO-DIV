@@ -4,6 +4,19 @@ from pathlib import Path
 import sys
 
 ROOT = Path(SPECPATH) if "SPECPATH" in globals() else Path.cwd()
+BRAND_ASSET = ROOT / "ui" / "assets" / "Macro.jpg"
+APP_ICON = ROOT / "ui" / "assets" / "app-icon.ico"  # Regenerated from BRAND_ASSET.
+
+for required_asset in (BRAND_ASSET, APP_ICON):
+    if not required_asset.is_file():
+        raise FileNotFoundError(f"Required Macro Div visual asset is missing: {required_asset}")
+
+# Package every UI file explicitly, with the new brand named in the spec.
+ui_datas = [
+    (str(path), str(path.parent.relative_to(ROOT)))
+    for path in (ROOT / "ui").rglob("*")
+    if path.is_file() and path != BRAND_ASSET
+]
 
 
 a = Analysis(
@@ -11,7 +24,8 @@ a = Analysis(
     pathex=[str(ROOT)],
     binaries=[],
     datas=[
-        (str(ROOT / "ui"), "ui"),
+        *ui_datas,
+        (str(BRAND_ASSET), "ui/assets"),
         (str(ROOT / "data"), "data"),
         (str(ROOT / "macrodiv" / "page"), "macrodiv/page"),
     ],
@@ -47,5 +61,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(ROOT / "ui" / "assets" / "app-icon.ico"),
+    icon=str(APP_ICON),
 )
