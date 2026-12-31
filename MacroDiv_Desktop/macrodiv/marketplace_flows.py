@@ -274,6 +274,52 @@ class MarketplaceFlowRunner:
         # the historical three-argument helper signatures.
         self._flow_context: Any = None
         self._flow_destination: str | None = None
+        # Distinct UI strategies tried for dropdowns/details; the one that
+        # completes a publication is promoted and saved as the default.
+        self._current_strategy: str = "combobox_direct"
+
+    STRATEGY_FILE = "marketplace_strategy.json"
+    STRATEGIES = ("combobox_direct", "scroll_retry", "details_fallback")
+
+    def _strategy_path(self):
+        return Path(self.log.directory) / self.STRATEGY_FILE
+
+    def load_default_strategy(self) -> str:
+        """Return the promoted strategy (or the built-in default)."""
+        try:
+            import json as _json
+            payload = _json.loads(self._strategy_path().read_text(encoding="utf-8"))
+            value = str(payload.get("default") or "")
+            if value in self.STRATEGIES:
+                return value
+        except Exception:
+            pass
+        return "combobox_direct"
+
+    def save_default_strategy(self, strategy: str) -> None:
+        if strategy not in self.STRATEGIES:
+            return
+        try:
+            import json as _json
+            path = self._strategy_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(_json.dumps({
+                "default": strategy, "updated_at": _new_id(),
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def reset_default_strategy(self) -> None:
+        try:
+            self._strategy_path().unlink()
+        except Exception:
+            pass
+        self._current_strategy = "combobox_direct"
+
+    def _promote_strategy(self, strategy: str) -> None:
+        if strategy in self.STRATEGIES:
+            self._current_strategy = strategy
+            self.save_default_strategy(strategy)
 
     def reset_for_new_batch(self) -> None:
         """Make the runner reusable without restarting the desktop app."""
@@ -388,6 +434,84 @@ class MarketplaceFlowRunner:
 
         self._wait_until(condition, seconds)
         return found[-1] if found else None
+
+    def _now(self) -> float:
+        try:
+            return float(self._clock())
+        except Exception:
+            return time.monotonic()
+
+    def _poll_until(
+        self,
+        condition: Callable[[], Any],
+        seconds: float = 3.0,
+        interval: float = 0.3,
+    ) -> Any:
+        """Poll a condition every ~300 ms until it is truthy or the cap elapses.
+
+        Returns the truthy value as soon as it appears (early exit), or None
+        when the budget is exhausted.  ``page.reload`` is never called here.
+        """
+        try:
+            result = condition()
+            if result:
+                return result
+        except Exception:
+            pass
+        deadline = self._now() + max(0.0, float(seconds))
+        steps = max(1, int(float(seconds) / max(0.05, float(interval))) + 1)
+        for _ in range(steps):
+            if self._aborted():
+                return None
+            if self._now() >= deadline:
+                return None
+            self._sleep_for(interval)
+            try:
+                result = condition()
+                if result:
+                    return result
+            except Exception:
+                continue
+        return None
+
+    def _visible_options(self, page: Any, scope: Any = None) -> list[Any]:
+        """Re-map visible autocomplete options, including floating portals.
+
+        Options can render inside the dialog, in a floating listbox or in a
+        portal outside the active scope, so every container is scanned again
+        on each poll cycle.
+        """
+        selectors = (
+            '[role="listbox"] [role="option"]',
+            '[role="option"]',
+            '[role="listbox"] li',
+            '[role="menu"] [role="menuitem"]',
+            '[role="listbox"] [role="menuitem"]',
+        )
+        found: list[Any] = []
+        seen_keys: set[str] = set()
+        scopes = [item for item in (scope, page) if item is not None]
+        for container in scopes:
+            for selector in selectors:
+                try:
+                    locator = container.locator(selector)
+                    count = min(self._count(locator), 30)
+                except Exception:
+                    continue
+                for index in range(count):
+                    try:
+                        option = locator.nth(index)
+                        if not option.is_visible():
+                            continue
+                        text = self._choice_key(self._text_of(option))
+                        key = f"{text}|{id(option)}"
+                        if key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+                        found.append(option)
+                    except Exception:
+                        continue
+        return found
 
     def _page_is_closed(self, page: Any) -> bool:
         try:
@@ -676,6 +800,55 @@ class MarketplaceFlowRunner:
                 return dialog
             except Exception:
                 continue
+        return None
+
+    def _item_form_dialog(self, page: Any) -> Any | None:
+        """Return the active dialog that hosts the 'Item para venda' form.
+
+        Every search/click inside the group sale must be anchored to this
+        dialog, never to the global document nor to an about:blank tab.
+        """
+        if page is None or self._page_blocked(page):
+            return None
+        for marker in (
+            "Item para venda", "Criar novo classificado", "Adicionar fotos",
+            "Fotos", "Mais detalhes",
+        ):
+            dialog = self._visible_dialog(page, marker)
+            if dialog is not None:
+                return dialog
+        return self._visible_dialog(page)
+
+    def _photo_upload_target(self, scope: Any) -> Any | None:
+        """Return the file input/dropzone for photos, never the 'Testar' button."""
+        file_input = self._first_visible(scope, (
+            'input[type="file"][accept*="image" i]',
+            'input[type="file"]',
+        ))
+        existing = getattr(scope, "locator", None)
+        if existing is not None:
+            try:
+                inputs = scope.locator('input[type="file"]')
+                if self._count(inputs) > 0:
+                    first = inputs.first if hasattr(inputs, "first") else inputs
+                    return first
+            except Exception:
+                pass
+        if file_input is not None:
+            return file_input
+        dropzone = self._first_visible(scope, (
+            '[role="button"]:has-text("Adicionar fotos")',
+            'button:has-text("Adicionar fotos")',
+            '[role="button"]:has-text("Adicione fotos")',
+            '[role="button"]:has-text("Add photos")',
+        ))
+        if dropzone is not None:
+            try:
+                nested = dropzone.locator('input[type="file"]')
+                if self._count(nested) > 0:
+                    return nested.first if hasattr(nested, "first") else nested
+            except Exception:
+                pass
         return None
 
     @staticmethod
@@ -1022,6 +1195,24 @@ class MarketplaceFlowRunner:
         if not str(option_text or "").strip():
             return True
         wanted = self._choice_key(option_text)
+        # Try the promoted strategy first, then the remaining variations, so
+        # one broken UI path does not stop Category/Condition.
+        preferred = self._current_strategy
+        order = [preferred] + [name for name in self.STRATEGIES if name != preferred]
+        for strategy_name in order:
+            if self._select_combobox_with(strategy_name, page, scope, labels, option_text, wanted):
+                if strategy_name != preferred:
+                    self._promote_strategy(strategy_name)
+                return True
+        return False
+
+    def _select_combobox_with(self, strategy_name: str, page: Any, scope: Any, labels: Sequence[str], option_text: str, wanted: str) -> bool:
+        if strategy_name == "scroll_retry":
+            self._smooth_scroll(page, scope, steps=2)
+        elif strategy_name == "details_fallback":
+            if self._first_visible(scope, self._choice_trigger_selectors(labels)) is None:
+                self._expand_details(scope)
+                self._sleep_for(0.3)
         # Some Facebook variants still render a native select. Prefer an exact
         # visible label, then fall back to the option text/value.
         for label in labels:
@@ -1070,27 +1261,12 @@ class MarketplaceFlowRunner:
                 shown_before = self._choice_key(self._text_of(trigger))
                 if not self._click(trigger, 4000):
                     continue
-                options = page.locator('[role="option"], [role="listbox"] [role="menuitem"], [role="menu"] [role="menuitem"]')
-                # Wait for the dropdown to render instead of reading it too early.
-                self._wait_until(lambda: self._count(options) > 0, 2.0)
-                candidates = []
-                for index in range(min(self._count(options), 50)):
-                    try:
-                        option = options.nth(index)
-                        if option.is_visible():
-                            candidates.append((self._choice_key(self._text_of(option)), option))
-                    except Exception:
-                        continue
-                if not candidates:
-                    # The list can render slightly after the 2 s window.
-                    self._wait_until(lambda: self._count(options) > 0, 1.5)
-                    for index in range(min(self._count(options), 50)):
-                        try:
-                            option = options.nth(index)
-                            if option.is_visible():
-                                candidates.append((self._choice_key(self._text_of(option)), option))
-                        except Exception:
-                            continue
+                # Reactive polling (max 3 s, early exit): re-map the options on
+                # every cycle instead of reading them once after a fixed wait.
+                candidates = self._poll_until(
+                    lambda: self._combobox_options_ready(page, scope),
+                    3.0, 0.3,
+                ) or []
                 # Prefer the preferred label before a partial match so "Novo"
                 # never picks "Usado - como novo".
                 exact = [option for text, option in candidates if text == wanted]
@@ -1122,6 +1298,18 @@ class MarketplaceFlowRunner:
             except Exception:
                 continue
         return False
+
+    def _combobox_options_ready(self, page: Any, scope: Any = None) -> list[Any]:
+        """Return visible (text, option) pairs once at least one is rendered."""
+        options = self._visible_options(page, scope)
+        if not options:
+            return []
+        # Minimum stability before clicking.
+        self._sleep_for(0.2)
+        again = self._visible_options(page, scope)
+        if not again:
+            return []
+        return [(self._choice_key(self._text_of(option)), option) for option in again[:50]]
 
     def _choice_applied(self, trigger: Any, wanted: str, shown_before: str) -> bool:
         """Confirm the dropdown trigger shows the selected option."""
@@ -1212,29 +1400,30 @@ class MarketplaceFlowRunner:
                             continue
                         if not self._fill_value(element, ""):
                             continue
-                        try:
-                            element.type(location, delay=60)
-                        except Exception:
-                            if not self._fill_value(element, location):
-                                continue
-                        self._sleep_for(3.0)
-                        # Facebook may close/replace the tab while the
-                        # autocomplete is open. Reattach before clicking.
+                        if not self._type_location(element, location):
+                            continue
+                        # Reactive polling (max 3 s, early exit): re-map the
+                        # listbox/options on every cycle instead of a blind
+                        # 3 s sleep.  Never reloads the page nor presses Escape.
+                        visible_options = self._poll_until(
+                            lambda: self._location_options_ready(page, scope, context, destination),
+                            3.0, 0.3,
+                        )
+                        if not visible_options:
+                            # Light retry: re-focus/retype with a small delay
+                            # and run one more short scanning cycle.
+                            self._sleep_for(0.3)
+                            if self._type_location(element, location):
+                                visible_options = self._poll_until(
+                                    lambda: self._location_options_ready(page, scope, context, destination),
+                                    2.0, 0.3,
+                                )
+                        if not visible_options:
+                            self._location_error = "O autocomplete de localização não exibiu opções após 3 segundos."
+                            return False
                         page = self._resolve_active_page(page, context, destination)
                         if self._page_is_closed(page):
                             self._location_error = "A aba do formulário foi fechada durante o autocomplete de localização."
-                            return False
-                        options = page.locator('[role="option"], [role="listbox"] li')
-                        visible_options = []
-                        for option_index in range(min(self._count(options), 30)):
-                            try:
-                                option = options.nth(option_index)
-                                if option.is_visible():
-                                    visible_options.append(option)
-                            except Exception:
-                                continue
-                        if not visible_options:
-                            self._location_error = "O autocomplete de localização não exibiu opções após 3 segundos."
                             return False
                         # The requested behavior is the first visible option,
                         # not a fuzzy match against the typed text.
@@ -1252,6 +1441,32 @@ class MarketplaceFlowRunner:
         except Exception as exc:
             self._location_error = str(exc) or "Falha no autocomplete de localização."
             return False
+
+    def _type_location(self, element: Any, location: str) -> bool:
+        """Type the location again, focusing the field first."""
+        try:
+            element.click(timeout=2000)
+        except Exception:
+            pass
+        try:
+            element.type(location, delay=60)
+            return True
+        except Exception:
+            return bool(self._fill_value(element, location))
+
+    def _location_options_ready(self, page: Any, scope: Any, context: Any = None, destination: str | None = None) -> list[Any]:
+        """Return >=1 stable visible option (re-mapping the DOM each cycle)."""
+        page = self._resolve_active_page(page, context, destination)
+        if self._page_is_closed(page):
+            return []
+        options = self._visible_options(page, scope)
+        if not options:
+            return []
+        # Minimum stability: the first option must still be visible on the
+        # next short read, so a half-mounted dropdown is not clicked.
+        self._sleep_for(0.2)
+        again = self._visible_options(page, scope)
+        return again if again else []
 
     def _has_visible_location(self, candidates: Sequence[Any]) -> bool:
         for candidate in candidates:
@@ -1363,19 +1578,42 @@ class MarketplaceFlowRunner:
         # desired value is False. Fail closed instead of silently ignoring it.
         return False
 
-    def _expand_details(self, scope: Any) -> None:
-        """Click "Mais detalhes" when present so description/availability exist."""
+    _DETAILS_FIELD_SELECTORS = (
+        'textarea[aria-label*="Descrição" i]', 'textarea[placeholder*="Descrição" i]',
+        'textarea[aria-label*="Description" i]', 'textarea[placeholder*="Description" i]',
+        'label:has-text("Descrição")', 'label:has-text("Description")',
+        'label:has-text("Disponibilidade")', 'label:has-text("Availability")',
+        'input[aria-label*="Localização" i]', 'input[placeholder*="Localização" i]',
+        'input[aria-label*="Location" i]', 'input[placeholder*="Location" i]',
+    )
+
+    def _details_fields_visible(self, scope: Any) -> bool:
+        return self._first_visible(scope, self._DETAILS_FIELD_SELECTORS) is not None
+
+    def _expand_details(self, scope: Any) -> bool:
+        """Click "Mais detalhes" when present so description/availability exist.
+
+        The expansion is followed by a short reactive poll (early exit) so the
+        caller continues as soon as the fields mount, not after a fixed wait.
+        """
         try:
+            if self._details_fields_visible(scope):
+                return True
             more = self._first_visible(scope, (
                 '[role="button"]:has-text("Mais detalhes")',
                 'button:has-text("Mais detalhes")',
                 'summary:has-text("Mais detalhes")',
                 '[role="button"]:has-text("More details")',
+                '[role="button"]:has-text("Ver mais")',
             ))
-            if more is not None and self._click(more, 2500):
-                self._sleep_for(0.6)
+            if more is None:
+                return False
+            if not self._click(more, 2500):
+                return False
+            # Poll until the inner fields mount (max 2.5 s, early exit).
+            return bool(self._poll_until(lambda: self._details_fields_visible(scope), 2.5, 0.3))
         except Exception:
-            pass
+            return False
 
     _PHOTO_COUNTER_PATTERN = None
 
@@ -1396,6 +1634,24 @@ class MarketplaceFlowRunner:
         except Exception:
             return False
         return False
+
+    def _diagnose_group_stall(self, page: Any, scope: Any, checks: Dict[str, bool], item: ItemAnuncio) -> str:
+        """Return the precise reason an open 'Item para venda' modal stayed empty."""
+        if self._page_blocked(page):
+            return "dialog_scope_mismatch"
+        if self._item_form_dialog(page) is None:
+            return "dialog_scope_mismatch"
+        if not checks.get("fotos_ok"):
+            if self._photo_upload_target(scope) is None:
+                return "file_input_not_found"
+        if checks.get("fotos_ok") and not checks.get("titulo_ok"):
+            if not self._text_field_targets(scope, ("Título", "Title")):
+                return "title_field_not_found"
+        if not checks.get("cond_ok"):
+            if self._first_visible(scope, self._choice_trigger_selectors(("Condição", "Estado", "Condition"))) is None:
+                return "condition_select_failed"
+            return "condition_not_confirmed"
+        return "modal_fields_empty"
 
     def _set_ai_label(self, scope: Any, desired: bool) -> bool:
         """Keep 'Adicionar rótulo de IA' unchecked unless explicitly requested."""
@@ -1435,6 +1691,7 @@ class MarketplaceFlowRunner:
         item: ItemAnuncio,
         context: Any = None,
         destination: str | None = None,
+        options: Dict[str, Any] | None = None,
     ) -> Dict[str, bool]:
         """Fill the item form, including checkbox preferences.
 
@@ -1459,9 +1716,9 @@ class MarketplaceFlowRunner:
             if self._aborted():
                 break
             try:
-                file_inputs = scope.locator('input[type="file"]')
-                if self._count(file_inputs) > 0:
-                    file_inputs.first.set_input_files(item.fotos)
+                file_inputs = self._photo_upload_target(scope)
+                if file_inputs is not None and self._count(file_inputs) > 0:
+                    file_inputs.set_input_files(item.fotos)
                     fotos_ok = True
                     # Wait 3–6 s for the thumbnail/preview before typing: the
                     # upload slot mounts after the image is decoded.
@@ -1493,12 +1750,13 @@ class MarketplaceFlowRunner:
             scope = page
         title_ok = self._fill_scope_text(scope, ("Título", "Title"), item.titulo)
         price_ok = self._fill_price(scope, item.preco)
-        # Category and Condition must both be confirmed before Location.  Fill
-        # them in the order they appear in the DOM and never skip either one.
-        choice_fields = [
-            ("cat", ("Categoria", "Category"), item.categoria),
-            ("cond", ("Condição", "Estado", "Condition"), item.condicao),
-        ]
+        # Category and Condition: both confirmed before Location, in the DOM
+        # order.  Category is optional when the modal does not render it.
+        category_required = True if options is None else bool(options.get("category_required", True))
+        choice_fields = []
+        if category_required or self._first_visible(scope, self._choice_trigger_selectors(("Categoria", "Category"))) is not None:
+            choice_fields.append(("cat", ("Categoria", "Category"), item.categoria))
+        choice_fields.append(("cond", ("Condição", "Estado", "Condition"), item.condicao))
         ordered = self._order_choice_fields(scope, choice_fields)
         selected: Dict[str, bool] = {}
         for key, labels, value in ordered:
@@ -1529,7 +1787,7 @@ class MarketplaceFlowRunner:
                     self._selected_options["categoria"] = value
                 if key == "cond":
                     self._selected_options["condicao"] = value
-        category_ok = bool(selected.get("cat"))
+        category_ok = bool(selected.get("cat")) if "cat" in selected else (not category_required)
         condition_ok = bool(selected.get("cond"))
         self._location_error = None
         try:
@@ -1918,12 +2176,13 @@ class MarketplaceFlowRunner:
                     confirmed = self._wait_marketplace_confirmation(page, 7.0, item)
                 if confirmed:
                     self._checkpoint(submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL, "publicado_ok")
+                    self._promote_strategy(self._current_strategy)
                 self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
                              status="sucesso" if confirmed else "incerto",
                              reason="posted_marketplace_item" if confirmed else "uncertain_confirmation",
                              error=None if confirmed else "A página de venda/classificados não confirmou a publicação.",
                              click_attempted=True, click_known=confirmed,
-                             baseline={**checks, "boost_dismissed": boost_closed})
+                             baseline={**checks, "boost_dismissed": boost_closed, "strategy": self._current_strategy})
                 if not confirmed:
                     # Never start another advertisement after an unknown final click.
                     break
@@ -2360,10 +2619,11 @@ class MarketplaceFlowRunner:
                     self._group_sale_unsupported(results, submission_id, index, destination, page,
                                                  "O formulário aberto não pertence ao grupo selecionado; nenhum campo foi preenchido.")
                     continue
-                dialog = self._visible_dialog(page) or dialog
-                # The item type can be inline on the group page or inside the
-                # classifieds dialog. Never fill an unrelated page after navigation.
-                form_scope = dialog or page
+                # Strict scope: anchor every search/click inside the active
+                # "Item para venda" dialog, never in the global document nor in
+                # an about:blank tab.
+                dialog = self._item_form_dialog(page) or dialog
+                form_scope = dialog if dialog is not None else page
                 # Same barrier as the Marketplace flow: wait until the details
                 # area is present instead of filling a half-mounted form.
                 self._wait_until(
@@ -2383,7 +2643,30 @@ class MarketplaceFlowRunner:
                     self._expand_details(form_scope)
                 self._flow_context = context
                 self._flow_destination = destination
-                checks = self._fill_item_fields(page, form_scope, item)
+                checks = self._fill_item_fields(page, form_scope, item, options={"category_required": False})
+                # Stall diagnosis: if the modal opened but stayed empty, log the
+                # exact cause and retry once before giving up on this group.
+                if not checks.get("fotos_ok") or not checks.get("titulo_ok"):
+                    cause = self._diagnose_group_stall(page, form_scope, checks, item)
+                    self._log(self._base_record(submission_id, "etapa", index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination) | {
+                        "error": cause, "reason": cause,
+                        "checks": {key: bool(value) for key, value in checks.items()},
+                    })
+                    self._smooth_scroll(page, form_scope, steps=2)
+                    new_dialog = self._item_form_dialog(page)
+                    if new_dialog is not None:
+                        dialog = new_dialog
+                        form_scope = dialog
+                    self._sleep_for(1.0)
+                    retry_checks = self._fill_item_fields(page, form_scope, item, options={"category_required": False})
+                    for key, value in retry_checks.items():
+                        if value:
+                            checks[key] = True
+                    if not checks.get("fotos_ok") or not checks.get("titulo_ok"):
+                        self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                                     status="falha", reason=cause, error="O modal Item para venda permaneceu vazio após retentativa.",
+                                     baseline=checks)
+                        continue
                 page = self._resolve_active_page(page, context, destination)
                 if self._page_blocked(page):
                     page, _ = self._ensure_live_page(page, context, destination)
@@ -2503,6 +2786,7 @@ class MarketplaceFlowRunner:
                     confirmed = self._wait_group_confirmation(page, destination, item, 7.0)
                 if confirmed:
                     self._checkpoint(submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination, "publicado_ok")
+                    self._promote_strategy(self._current_strategy)
                 dialog_open = self._visible_dialog(page) is not None
                 self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
                              status="sucesso" if confirmed else "incerto",

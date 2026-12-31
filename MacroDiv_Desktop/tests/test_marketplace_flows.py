@@ -220,7 +220,10 @@ class MarketplaceFlowTests(unittest.TestCase):
         self.assertTrue(runner._fill_location_autocomplete(page, scope, "São Paulo, SP"))
         self.assertEqual(first.clicks, 1)
         self.assertEqual(second.clicks, 0)
-        self.assertIn(3.0, sleeps)
+        # Reactive polling exits early instead of a blind 3 s sleep, and never
+        # sleeps the whole budget when the first option is already visible.
+        self.assertNotIn(3.0, sleeps)
+        self.assertLess(sum(sleeps), 3.0)
 
         page.options.items = []
         self.assertFalse(runner._fill_location_autocomplete(page, scope, "São Paulo, SP"))
@@ -897,6 +900,64 @@ class MarketplaceFlowTests(unittest.TestCase):
             ("cond", ("Condição", "Estado", "Condition"), "Novo"),
         ])
         self.assertEqual([entry[0] for entry in order], ["cond", "cat"])
+
+
+    def test_reactive_polling_exits_early_and_respects_the_cap(self):
+        class Clock:
+            def __init__(self):
+                self.value = 0.0
+
+            def monotonic(self):
+                return self.value
+
+            def sleep(self, seconds):
+                self.value += seconds
+
+        clock = Clock()
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=clock.sleep, clock=clock.monotonic)
+        calls = []
+
+        def ready_on_third():
+            calls.append(clock.value)
+            return "ok" if len(calls) >= 3 else None
+
+        self.assertEqual(runner._poll_until(ready_on_third, 3.0, 0.3), "ok")
+        self.assertLess(clock.value, 3.0)
+        # A condition that never becomes true stops at the 3 s cap.
+        clock.value = 0.0
+        self.assertIsNone(runner._poll_until(lambda: None, 3.0, 0.3))
+        self.assertAlmostEqual(clock.value, 3.0, delta=0.4)
+
+    def test_strategy_is_promoted_and_saved_after_success(self):
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        self.assertEqual(runner.load_default_strategy(), "combobox_direct")
+        runner._promote_strategy("scroll_retry")
+        self.assertEqual(runner.load_default_strategy(), "scroll_retry")
+        saved = (Path(self.temporary.name) / "marketplace_strategy.json").read_text(encoding="utf-8")
+        self.assertIn('"default": "scroll_retry"', saved)
+        runner.reset_default_strategy()
+        self.assertEqual(runner.load_default_strategy(), "combobox_direct")
+
+    def test_group_stall_diagnosis_reports_the_exact_reason(self):
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+
+        class BlankPage:
+            url = "https://www.facebook.com/groups/123/"
+
+            def is_closed(self):
+                return False
+
+            def locator(self, _selector):
+                return EmptyLocator()
+
+            def inner_text(self, _selector):
+                return ""
+
+        page = BlankPage()
+        # Page blocked (about:blank) or no active item dialog -> scope mismatch.
+        blank = type("Blank", (), {"url": "about:blank", "is_closed": lambda self: False})()
+        self.assertEqual(runner._diagnose_group_stall(blank, BlankPage(), {}, self.item()), "dialog_scope_mismatch")
+        self.assertEqual(runner._diagnose_group_stall(page, BlankPage(), {}, self.item()), "dialog_scope_mismatch")
 
 
 if __name__ == "__main__":
