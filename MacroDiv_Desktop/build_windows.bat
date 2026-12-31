@@ -21,6 +21,6 @@ pyinstaller --noconfirm --clean MacroDiv_Desktop.spec
 if errorlevel 1 exit /b 1
 
 echo.
-echo Build concluido: dist\MacroDiv_Desktop.exe
+echo Build concluido: dist\MACRODIV.exe
 echo Execute em Windows com Chrome/Chromium instalado.
 endlocal

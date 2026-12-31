@@ -16,7 +16,10 @@ from typing import Any
 from .urls import normalize_mode, text_key, valid_message
 
 SCHEMA = 1
-APP = "Macro Divulgações"
+APP = "MACRODIV"
+# Existing schema-1 files used the previous display name.  Accept them on
+# import, but always export the new MACRODIV identifier.
+LEGACY_APP = "Macro Divulgações"
 FORMAT = "macrodiv-messages"
 MAX_MESSAGES = 6
 MAX_PHOTOS = 10
@@ -142,11 +145,11 @@ def build_message_bundle(draft: dict[str, Any], media_manager: Any, include_atta
 def parse_message_bundle(payload: Any, include_attachments: bool = True) -> dict[str, Any]:
     """Validate a complete bundle before any media or draft is written."""
     if not isinstance(payload, dict):
-        raise ValueError("O arquivo não é um preset Macro Divulgações.")
-    extension_format = payload.get("schema") == SCHEMA and payload.get("app") == APP
+        raise ValueError("O arquivo não é um preset MACRODIV.")
+    extension_format = payload.get("schema") == SCHEMA and payload.get("app") in {APP, LEGACY_APP}
     desktop_format = payload.get("format") == FORMAT and payload.get("version") == 1
     if not extension_format and not desktop_format:
-        raise ValueError("Este não é um arquivo de mensagens do Macro Divulgações.")
+        raise ValueError("Este não é um arquivo de mensagens do MACRODIV.")
     if payload.get("version", 1) != 1 or payload.get("schema", 1) != 1:
         raise ValueError("A versão do preset não é suportada.")
     raw_messages = payload.get("messages")

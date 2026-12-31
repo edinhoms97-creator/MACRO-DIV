@@ -291,6 +291,23 @@ class RequestedEdgeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_message_bundle(payload, include_attachments=False)
 
+    def test_schema_one_legacy_preset_is_accepted_but_export_uses_macrodiv(self):
+        legacy = {
+            'schema': 1, 'app': 'Macro Divulgações', 'version': 1,
+            'messages': [{'id': 'legacy-message', 'text': 'Texto preservado', 'photos': []}],
+        }
+        parsed = parse_message_bundle(legacy, include_attachments=False)
+        self.assertEqual(parsed['messages'][0]['text'], 'Texto preservado')
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, defer_startup=True)
+            imported = api.import_messages(legacy)
+            self.assertTrue(imported['ok'], imported)
+            exported = api.export_messages()
+            self.assertTrue(exported['ok'], exported)
+            self.assertEqual(exported['preset']['app'], 'MACRODIV')
+            self.assertEqual(exported['preset']['messages'][0]['text'], 'Texto preservado')
+            api.close()
+
     def test_long_duplicate_ids_are_unique_and_bounded(self):
         used = {'x' * 100}
         first = unique_id('x' * 100, 'fallback', used)
@@ -309,7 +326,7 @@ class RequestedEdgeTests(unittest.TestCase):
             self.assertTrue(exported['ok'], exported)
             preset = exported['preset']
             self.assertEqual(preset['schema'], 1)
-            self.assertEqual(preset['app'], 'Macro Divulgações')
+            self.assertEqual(preset['app'], 'MACRODIV')
             self.assertIn('dataUrl', preset['messages'][0]['photos'][0])
             api.save_draft({'variations': [{'id': 'draft', 'text': 'Original'}]})
             imported = api.import_messages(preset)

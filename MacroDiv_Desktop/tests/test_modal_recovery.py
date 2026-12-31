@@ -10,7 +10,7 @@ from macrodiv.readiness import PageLoadTimeout, wait_for_page_ready
 
 
 class ModalRecoveryTests(unittest.TestCase):
-    def test_missing_identity_stops_before_click(self):
+    def test_missing_identity_is_recorded_without_blocking_active_composer(self):
         publisher = Publisher()
         page = Mock()
         page.url = "https://www.facebook.com/groups/123/"
@@ -24,15 +24,16 @@ class ModalRecoveryTests(unittest.TestCase):
             "kind": "none", "photos": 0, "video": 0, "preview_required": False,
         })
         publisher._wait_identity = Mock(side_effect=PublishError("identity_missing", "sem autor"))
-        publisher._click_and_observe = Mock()
-        with self.assertRaises(PublishError) as caught:
-            publisher._publish_common(
-                page, {"submission_id": "s", "group_url": page.url, "mode": "common"},
-                {"url": page.url}, "mensagem", page.url, None,
-            )
-        self.assertEqual(caught.exception.reason, "identity_missing")
-        publisher._click_and_observe.assert_not_called()
-        self.assertFalse(hasattr(publisher, "_identity_fallback_allowed"))
+        publisher._click_and_observe = Mock(return_value={"status": "sucesso"})
+        result = publisher._publish_common(
+            page, {"submission_id": "s", "group_url": page.url, "mode": "common"},
+            {"url": page.url}, "mensagem", page.url, None,
+        )
+        self.assertEqual(result["status"], "sucesso")
+        publisher._click_and_observe.assert_called_once()
+        baseline = publisher._click_and_observe.call_args.args[4]
+        self.assertFalse(baseline["identity_ok"])
+        self.assertTrue(publisher._click_and_observe.call_args.kwargs["group_modal_close"])
 
     def test_missing_active_dialog_does_not_use_stale_root(self):
         publisher = Publisher()

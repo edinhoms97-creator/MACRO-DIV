@@ -5,11 +5,11 @@ import sys
 
 ROOT = Path(SPECPATH) if "SPECPATH" in globals() else Path.cwd()
 BRAND_ASSET = ROOT / "ui" / "assets" / "Macro.jpg"
-APP_ICON = ROOT / "ui" / "assets" / "app-icon.ico"  # Regenerated from BRAND_ASSET.
+APP_ICON = ROOT / "ui" / "assets" / "app-icon.ico"  # Approved icon; do not regenerate.
 
 for required_asset in (BRAND_ASSET, APP_ICON):
     if not required_asset.is_file():
-        raise FileNotFoundError(f"Required Macro Div visual asset is missing: {required_asset}")
+        raise FileNotFoundError(f"Required MACRODIV visual asset is missing: {required_asset}")
 
 # Package every UI file explicitly, with the new brand named in the spec.
 ui_datas = [
@@ -48,7 +48,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="MacroDiv_Desktop",
+    name="MACRODIV",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

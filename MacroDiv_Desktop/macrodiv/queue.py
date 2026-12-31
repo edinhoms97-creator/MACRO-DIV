@@ -418,10 +418,20 @@ class QueueManager:
             valid_evidence = isinstance(evidence, dict) and evidence.get("kind") in {
                 "own_post", "facebook_message", "modal_confirmation",
             }
+            modal = result.get("modal") if isinstance(result.get("modal"), dict) else {}
+            closure_confirmed = bool(
+                isinstance(evidence, dict)
+                and evidence.get("kind") == "modal_confirmation"
+                and evidence.get("dialogClosed") is True
+                and modal.get("closed") is True
+            )
+            modal_baseline = isinstance(baseline, dict) and baseline.get("kind") == "modal_close"
             if (
                 not result.get("attempted") or not result.get("click_attempted")
-                or not result.get("click_known") or not isinstance(baseline, dict)
+                or (not result.get("click_known") and not closure_confirmed)
+                or not isinstance(baseline, dict)
                 or baseline.get("complete") is not True or not valid_evidence
+                or (modal_baseline and not closure_confirmed)
             ):
                 result.update({
                     "status": "incerto", "ok": False, "reason": "incomplete_confirmation",
@@ -771,7 +781,7 @@ class QueueManager:
     def report(self) -> dict[str, Any]:
         state = self.get_state()
         return {
-            "app": "Macro Divulgações Desktop", "version": 1,
+            "app": "MACRODIV", "version": 1,
             "exportedAt": utc_now(), "runId": state.get("run_id"),
             "startedAt": state.get("created_at"), "finishedAt": state.get("updated_at"),
             "settings": {"delay_min": state.get("delay_min"), "delay_max": state.get("delay_max")},

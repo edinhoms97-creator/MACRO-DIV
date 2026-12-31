@@ -35,7 +35,7 @@ class RuntimeContractTests(unittest.TestCase):
         self.assertNotIn('object-fit: cover', declarations)
         html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')
         self.assertIn('id="brand-image" src="assets/Macro.jpg"', html)
-        self.assertIn('alt="Macro Divulgações"', html)
+        self.assertIn('alt="MACRODIV"', html)
         self.assertIn("invoke('get_brand_asset_url')", (ROOT / 'ui' / 'core.js').read_text(encoding='utf-8'))
         self.assertIn('<link rel="stylesheet" href="compat.css" />', html)
         self.assertEqual(
@@ -65,7 +65,7 @@ class RuntimeContractTests(unittest.TestCase):
         css = (ROOT / 'ui' / 'styles.css').read_text(encoding='utf-8')
         self.assertEqual(
             hashlib.sha256(css.encode('utf-8')).hexdigest(),
-            'b081386f04551bbeda0c232976449f01f9611073a85ae860a7cfce1c7940498b',
+            '63ea038941cb213f0dd871acd8084e54b168c9eb093b8058716b04234db8eb61',
         )
         self.assertNotIn('Desktop functional adapters', css)
         lowered = css.lower()
@@ -101,6 +101,11 @@ class RuntimeContractTests(unittest.TestCase):
         self.assertIn('ROOT / "ui" / "assets" / "Macro.jpg"', spec)
         self.assertIn('(str(BRAND_ASSET), "ui/assets")', spec)
         self.assertIn('icon=str(APP_ICON)', spec)
+        self.assertIn('name="MACRODIV"', spec)
+        self.assertIn('<title>MACRODIV</title>', (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8'))
+        workflow = (ROOT.parent / '.github' / 'workflows' / 'build-windows.yml').read_text(encoding='utf-8')
+        self.assertIn('MACRODIV.exe', workflow)
+        self.assertNotIn('MacroDiv_Desktop.exe', workflow)
         self.assertEqual(main.brand_asset_path(), ROOT / 'ui' / 'assets' / 'Macro.jpg')
         self.assertIn('resource_path("ui/assets/Macro.jpg")', (ROOT / 'main.py').read_text(encoding='utf-8'))
 

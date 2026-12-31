@@ -1,4 +1,4 @@
-name: Build Macro Div Desktop Windows
+name: Build MACRODIV Windows
 
 on:
   workflow_dispatch:
@@ -58,7 +58,7 @@ jobs:
           from PyInstaller.archive.readers import CArchiveReader
 
           root = Path.cwd()
-          archive = CArchiveReader(str(root / "dist" / "MacroDiv_Desktop.exe"))
+          archive = CArchiveReader(str(root / "dist" / "MACRODIV.exe"))
           entries = {name.replace("\\", "/"): name for name in archive.toc}
           expected_assets = {
               "Macro.jpg", "app-icon.ico", "icon-16.png", "icon-32.png",
@@ -86,15 +86,15 @@ jobs:
         run: |
           cd MacroDiv_Desktop
           mkdir -p release
-          cp dist/MacroDiv_Desktop.exe release/MacroDiv_Desktop.exe
-          sha256sum dist/MacroDiv_Desktop.exe > release/MacroDiv_Desktop.exe.sha256
-          cat release/MacroDiv_Desktop.exe.sha256
+          cp dist/MACRODIV.exe release/MACRODIV.exe
+          sha256sum dist/MACRODIV.exe > release/MACRODIV.exe.sha256
+          cat release/MACRODIV.exe.sha256
           ls -lh release
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MacroDiv-Desktop-Windows
+          name: MACRODIV-Windows
           path: MacroDiv_Desktop/release/**
           if-no-files-found: error
           retention-days: 14
@@ -106,16 +106,16 @@ jobs:
         run: |
           cd MacroDiv_Desktop
           TAG="desktop-${GITHUB_SHA::7}"
-          ls -lh release/MacroDiv_Desktop.exe release/MacroDiv_Desktop.exe.sha256
+          ls -lh release/MACRODIV.exe release/MACRODIV.exe.sha256
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY"; then
             gh api "repos/$GITHUB_REPOSITORY/releases" \
               -f tag_name="$TAG" \
               -f target_commitish="$GITHUB_SHA" \
-              -f name="Macro Div Desktop $TAG" \
+              -f name="MACRODIV $TAG" \
               -f body="Build Windows gerado pelo GitHub Actions para o commit $GITHUB_SHA."
           fi
-          gh release upload "$TAG" release/MacroDiv_Desktop.exe.sha256 --repo "$GITHUB_REPOSITORY" --clobber
-          gh release upload "$TAG" release/MacroDiv_Desktop.exe --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" release/MACRODIV.exe.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" release/MACRODIV.exe --repo "$GITHUB_REPOSITORY" --clobber
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets
 
       - name: Verify published download
@@ -128,17 +128,17 @@ jobs:
           rm -rf release/verify-download
           mkdir -p release/verify-download
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern 'MacroDiv_Desktop.exe*' --dir release/verify-download
+            --pattern 'MACRODIV.exe*' --dir release/verify-download
           python - <<'PY'
           from pathlib import Path
           import hashlib
 
           release = Path("release")
-          downloaded = release / "verify-download" / "MacroDiv_Desktop.exe"
-          checksum = release / "verify-download" / "MacroDiv_Desktop.exe.sha256"
+          downloaded = release / "verify-download" / "MACRODIV.exe"
+          checksum = release / "verify-download" / "MACRODIV.exe.sha256"
           expected = checksum.read_text(encoding="utf-8").split()[0]
           actual = hashlib.sha256(downloaded.read_bytes()).hexdigest()
           assert actual == expected, (actual, expected)
-          assert downloaded.read_bytes() == (release / "MacroDiv_Desktop.exe").read_bytes()
+          assert downloaded.read_bytes() == (release / "MACRODIV.exe").read_bytes()
           print(f"PUBLISHED_DOWNLOAD_VERIFIED_PASS: {actual}")
           PY

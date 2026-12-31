@@ -1,4 +1,4 @@
-"""Macro Divulgações Desktop — local pywebview application (no HTTP bridge)."""
+"""MACRODIV — local pywebview application (no HTTP bridge)."""
 from __future__ import annotations
 
 import atexit
@@ -24,7 +24,7 @@ def brand_asset_path() -> Path:
     """Resolve the new brand inside the source tree or bundled executable."""
     path = resource_path("ui/assets/Macro.jpg")
     if not path.is_file():
-        raise FileNotFoundError(f"Required Macro Div visual asset is missing: {path}")
+        raise FileNotFoundError(f"Required MACRODIV visual asset is missing: {path}")
     return path
 
 
@@ -53,7 +53,7 @@ def main() -> None:
             pass
 
     window = webview.create_window(
-        "Macro Divulgações Desktop",
+        "MACRODIV",
         url=window_url("ui/index.html"),
         width=1440, height=960, min_size=(1050, 700),
         js_api=api,

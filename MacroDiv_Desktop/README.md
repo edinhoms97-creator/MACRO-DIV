@@ -1,11 +1,11 @@
-# Macro Divulgações Desktop
+# MACRODIV
 
 Aplicativo desktop local em Python para preparar e executar publicações no Facebook com `pywebview` + Playwright Python. A interface usa os arquivos HTML/CSS/JS deste diretório e a API nativa do pywebview. **Não há extensão MV3, bridge HTTP ou servidor HTTP local.**
 
 ## Como usar no Windows
 
 1. Instale Python 3.10 ou superior e Google Chrome/Chromium.
-2. Execute `build_windows.bat`. O script cria `.venv`, instala as dependências e gera `dist/MacroDiv_Desktop.exe` com PyInstaller.
+2. Execute `build_windows.bat`. O script cria `.venv`, instala as dependências e gera `dist/MACRODIV.exe` com PyInstaller.
 3. Abra o executável. Para usar um Chrome já autenticado, inicie-o com o mesmo perfil e a porta CDP:
 
    ```bat
@@ -16,7 +16,7 @@ Aplicativo desktop local em Python para preparar e executar publicações no Fac
 4. Como alternativa, escolha **Iniciar Chromium com perfil**, informe a pasta do perfil e, se necessário, o executável do Chrome. O modo launch usa o Chromium do Playwright; instale-o com `playwright install chromium` se o executável não estiver disponível.
 5. Importe os cookies do Facebook na aba **Cookies**, selecione grupos na aba **Meus grupos** e revise o rascunho antes de adicionar ou iniciar a fila.
 
-Os dados do Desktop ficam em `%LOCALAPPDATA%\MacroDiv` no Windows. A interface carrega `ui/index.html` por uma URL `file://`; isso evita o servidor embutido do pywebview.
+Os dados do Desktop ficam em `%LOCALAPPDATA%\MacroDiv` no Windows para preservar a fila e os logs existentes. A interface carrega `ui/index.html` por uma URL `file://`; isso evita o servidor embutido do pywebview.
 
 ## Segurança da publicação
 

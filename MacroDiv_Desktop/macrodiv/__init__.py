@@ -1,3 +1,3 @@
-"""Macro Divulgações desktop automation package."""
+"""MACRODIV desktop automation package."""
 
 __version__ = "1.0.0"

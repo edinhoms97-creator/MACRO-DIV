@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import time
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable
 
-from .logs import DEBUG_MODAL_REASONS, normalize_modal
+from .logs import DEBUG_MODAL_REASONS, LogManager, normalize_modal
 from .publisher_text import EditorWriteError, EditorWriter, prepare_message, same_editor_text
 from .readiness import PageLoadTimeout, is_page_timeout, wait_for_page_ready
 from .urls import group_base_url, normalize_mode, same_destination, same_group, validate_listing
@@ -24,6 +25,54 @@ TRANSIENT_REASONS = {
     "button_missing", "button_disabled", "button_timeout", "geometry_unavailable",
     "composer_open_timeout", "trigger_timeout", "identity_missing",
 }
+
+# The queue owns one submission_id per group.  This budget bounds only the
+# work after the editor write has been confirmed; it is not a license to click
+# Postar/Publicar again after an uncertain click.
+GROUP_PUBLICATION_BUDGET_SECONDS = 120
+GROUP_PUBLICATION_POLL_MS = 250
+
+# Internal queue/page state is kept out of the public six-argument contract.
+# Context variables also make the handoff safe if another queue is started in
+# a different thread while a group is being prepared.
+_GROUP_PUBLICATION_CONTEXT = ContextVar("macrodiv_group_publication", default=None)
+
+
+class _AttachmentResolver:
+    """Resolve file paths supplied by the standalone group-publication API.
+
+    Desktop queue items normally use MediaManager references.  The public
+    function also accepts paths so it can be used by backend callers without
+    constructing a MediaManager.  No path is ever used as a DOM selector or as
+    a fallback editor.
+    """
+
+    @staticmethod
+    def resolve(reference: Any) -> Path:
+        if isinstance(reference, dict):
+            reference = reference.get("path") or reference.get("file") or reference.get("source")
+        if reference is None:
+            raise ValueError("O anexo não informa um arquivo local.")
+        path = Path(reference).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"O anexo não foi encontrado: {path}")
+        return path.resolve()
+
+
+def _attachment_fields(anexos: Any, video: Any = None) -> tuple[list[Any], Any]:
+    """Accept both queue media references and a simple list of file paths."""
+    if isinstance(anexos, dict):
+        video = anexos.get("video", video)
+        photos = anexos.get("photos", anexos.get("media", [])) or []
+    elif anexos is None:
+        photos = []
+    elif isinstance(anexos, (list, tuple)):
+        photos = list(anexos)
+    else:
+        photos = [anexos]
+    if not isinstance(photos, list):
+        raise ValueError("A lista de anexos é inválida.")
+    return photos, video
 
 
 class PublishError(RuntimeError):
@@ -112,6 +161,73 @@ class Publisher:
     def _wait(page, milliseconds: int) -> None:
         page.wait_for_timeout(max(0, int(milliseconds)))
 
+    @staticmethod
+    def _new_state(item: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "click_attempted": False, "click_known": False,
+            "url": item.get("group_url"), "reload_budget": [0],
+        }
+
+    def _start_group_budget(self, state: dict[str, Any]) -> None:
+        """Start the 120 s budget only after the modal text is confirmed."""
+        if state.get("group_deadline") is not None:
+            return
+        started = time.monotonic()
+        state["group_budget_started_at"] = started
+        state["group_deadline"] = started + GROUP_PUBLICATION_BUDGET_SECONDS
+        state["group_budget_started_after"] = "editor_write_confirmed"
+        state["group_budget_started"] = True
+
+    def _group_remaining_ms(self, state: dict[str, Any], default_ms: int) -> int:
+        deadline = state.get("group_deadline")
+        if deadline is None:
+            return max(0, int(default_ms))
+        remaining = int((float(deadline) - time.monotonic()) * 1000)
+        return max(0, min(max(0, int(default_ms)), remaining))
+
+    def _group_ensure_budget(self, state: dict[str, Any]) -> None:
+        if state.get("group_deadline") is None:
+            return
+        if self._group_remaining_ms(state, GROUP_PUBLICATION_BUDGET_SECONDS * 1000) <= 0:
+            clicked = bool(state.get("click_attempted"))
+            raise PublishError(
+                "group_budget_exceeded",
+                (
+                    "O tempo de 120 s terminou depois do clique; a publicação fica incerta e nenhum novo clique será feito."
+                    if clicked else
+                    "O tempo de 120 s terminou antes do clique; nenhum envio foi acionado."
+                ),
+                status="incerto" if clicked else "falha",
+            )
+
+    def _group_wait(self, page, state: dict[str, Any], milliseconds: int) -> int:
+        """Wait no longer than the remaining group budget and return the wait."""
+        wait_ms = min(max(0, int(milliseconds)), self._group_remaining_ms(state, milliseconds))
+        if wait_ms:
+            self._wait(page, wait_ms)
+        return wait_ms
+
+    def _group_operation_timeout(self, state: dict[str, Any] | None, default_ms: int) -> int:
+        if state is None or state.get("group_deadline") is None:
+            return max(0, int(default_ms))
+        self._group_ensure_budget(state)
+        remaining = self._group_remaining_ms(state, default_ms)
+        if remaining <= 0:
+            self._group_ensure_budget(state)
+        return remaining
+
+    @staticmethod
+    def _media_deadline(state: dict[str, Any] | None, seconds: int) -> float:
+        deadline = time.monotonic() + seconds
+        if state is not None and state.get("group_deadline") is not None:
+            deadline = min(deadline, float(state["group_deadline"]))
+        return deadline
+
+    @staticmethod
+    def _media_iterations(deadline: float, interval_ms: int = 400) -> int:
+        remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+        return max(1, remaining_ms // max(1, interval_ms) + 2)
+
     def _modal_diagnostics(self, page) -> dict[str, Any]:
         """Read only safe, rendered modal metadata for failure diagnostics."""
         if page is None:
@@ -162,6 +278,11 @@ class Publisher:
 
     def _wait_before_opener(self, page, item: dict[str, Any], state: dict[str, Any]) -> None:
         """Stabilize the group before opening a modal, never reload a draft."""
+        if state.get("group_budget_started"):
+            raise PublishError(
+                "reload_after_write_forbidden",
+                "O reload só é permitido antes da escrita no modal; nenhum novo reload foi feito.",
+            )
         try:
             existing = self._composer(page)
             dialog_open = self._dialog_state(page).get("open")
@@ -347,20 +468,15 @@ class Publisher:
         }
         return result
 
-    def publish(self, browser, item: dict[str, Any], cancel_event=None) -> dict[str, Any]:
-        """Execute one queue item. This method never retries the item itself."""
-        state: dict[str, Any] = {"click_attempted": False, "click_known": False, "url": item.get("group_url"), "reload_budget": [0]}
+    def _log_start(self, item: dict[str, Any]) -> None:
         if self.log:
             self.log.record(
                 item.get("submission_id") or uuid.uuid4().hex, "inicio",
                 attempt=1, strategy=None, url=item.get("group_url"), grupo_url=item.get("group_url"),
                 reason="preparando", modal={"open": None, "count": None},
             )
-        try:
-            result = browser.call(lambda service: self._publish(service, item, state, cancel_event))
-        except BaseException as exc:
-            result = self._error_result(item, state, exc)
-        self._write_debug_modal(item, state, result)
+
+    def _log_result(self, item: dict[str, Any], result: dict[str, Any]) -> None:
         if self.log:
             self.log.record(
                 item.get("submission_id") or uuid.uuid4().hex, "resultado",
@@ -370,7 +486,37 @@ class Publisher:
                 status=result.get("status"), click_attempted=result.get("click_attempted"),
                 click_known=result.get("click_known"), baseline=result.get("baseline"),
             )
+
+    def _finish_publication(self, item: dict[str, Any], state: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+        self._write_debug_modal(item, state, result)
+        self._log_result(item, result)
         return result
+
+    def publish(self, browser, item: dict[str, Any], cancel_event=None) -> dict[str, Any]:
+        """Execute one queue item. This method never retries the item itself."""
+        state = self._new_state(item)
+        self._log_start(item)
+        try:
+            result = browser.call(lambda service: self._publish(service, item, state, cancel_event))
+        except BaseException as exc:
+            result = self._error_result(item, state, exc)
+        return self._finish_publication(item, state, result)
+
+    def publish_on_page(self, page, item: dict[str, Any], cancel_event=None, allow_reload: bool = True) -> dict[str, Any]:
+        """Publish on an already selected page, with the same audit contract.
+
+        ``allow_reload`` applies only to the pre-opener readiness barrier.  The
+        group flow rejects any reload after the editor write.
+        """
+        state = self._new_state(item)
+        state["allow_reload"] = bool(allow_reload)
+        state["direct_page"] = True
+        self._log_start(item)
+        try:
+            result = self._execute_page(page, item, state, cancel_event)
+        except BaseException as exc:
+            result = self._error_result(item, state, exc)
+        return self._finish_publication(item, state, result)
 
     def _publish(self, service, item: dict[str, Any], state: dict[str, Any], cancel_event) -> dict[str, Any]:
         mode = normalize_mode(item.get("mode", "common"))
@@ -380,8 +526,9 @@ class Publisher:
         elif not group_base_url(destination):
             raise PublishError("destination_invalid", "O link do grupo é inválido.")
         variation = item.get("variation") if isinstance(item.get("variation"), dict) else {}
-        message = self.prepare_message(item.get("message", variation.get("text", variation.get("message", ""))))
-        state["url"] = destination
+        state["prepared_message"] = self.prepare_message(
+            item.get("message", variation.get("text", variation.get("message", "")))
+        )
         readiness = "composer" if mode == "common" else "sale"
         page_options = {}
         if "reload_attempts" in item or self.reload_attempts != 1:
@@ -404,7 +551,33 @@ class Publisher:
         except (AttributeError, TypeError):
             # Without an explicit policy, do not risk reloading a reused draft.
             state["allow_reload"] = False
+        return self._execute_page(page, item, state, cancel_event)
+
+    def _execute_page(self, page, item: dict[str, Any], state: dict[str, Any], cancel_event) -> dict[str, Any]:
+        """Run the already selected page through the active-dialog barrier."""
+        mode = normalize_mode(item.get("mode", "common"))
+        destination = item.get("group_url") or ("https://www.facebook.com/marketplace/create/item/" if mode == "marketplace" else "")
+        if mode == "marketplace":
+            destination = "https://www.facebook.com/marketplace/create/item/"
+        elif not group_base_url(destination):
+            raise PublishError("destination_invalid", "O link do grupo é inválido.")
+        message = state.get("prepared_message")
+        if message is None:
+            variation = item.get("variation") if isinstance(item.get("variation"), dict) else {}
+            message = self.prepare_message(item.get("message", variation.get("text", variation.get("message", ""))))
+        state["url"] = getattr(page, "url", None) or destination
+        # The policy is consulted only by the pre-opener readiness barrier;
+        # _wait_before_opener rejects reload after the editor write.
+        state.setdefault("allow_reload", False)
         page.bring_to_front()
+        if state.get("direct_page"):
+            readiness = "composer" if mode == "common" else "sale"
+            wait_for_page_ready(
+                page, readiness, timeout_ms=self.page_ready_timeout_ms,
+                reload_attempts=self.reload_attempts,
+                reload_budget=state["reload_budget"], allow_reload=state["allow_reload"],
+            )
+            state["url"] = getattr(page, "url", None) or destination
         self._inject(page)
         self._capture_modal(page, state)
         self._cancelled(cancel_event, state)
@@ -420,8 +593,23 @@ class Publisher:
                 }
                 raise PublishError(reason, messages.get(reason, "A página não permite a publicação neste momento."), restriction=reason == "login_or_verification")
         try:
-            if mode in {"common"}:
-                return self._publish_common(page, item, state, message, destination, cancel_event)
+            if mode == "common":
+                # Keep the public backend entry point explicit.  The six values
+                # below are the contract used by group publication; the temporary
+                # context only connects the existing queue/page state.
+                token = _GROUP_PUBLICATION_CONTEXT.set({
+                    "publisher": self, "item": item, "state": state,
+                    "cancel_event": cancel_event,
+                })
+                try:
+                    return publicar_grupo_com_retentativa(
+                        page, destination, message,
+                        {"photos": item.get("photos") or [], "video": item.get("video")},
+                        str(self.log.directory) if self.log else item.get("log_dir"),
+                        item.get("submission_id"),
+                    )
+                finally:
+                    _GROUP_PUBLICATION_CONTEXT.reset(token)
             return self._publish_sale(page, item, state, message, destination, mode, cancel_event)
         except BaseException:
             self._capture_modal(page, state)
@@ -532,14 +720,26 @@ class Publisher:
 
     def _open_common_composer(self, page, mode: str, item: dict[str, Any] | None = None, state: dict[str, Any] | None = None):
         # Prefer an existing dialog before looking for an opener in the feed.
-        composer = self._wait_composer(page, 4)
+        # A timeout while reading the initial DOM is the slow-load case: run
+        # the shared pre-opener readiness barrier, then re-read the fresh DOM.
+        readiness_done = False
+        try:
+            composer = self._wait_composer(page, 4)
+            dialog_open = False if composer else self._dialog_state(page).get("open")
+        except Exception as exc:
+            if state is None or not is_page_timeout(exc):
+                raise
+            self._wait_before_opener(page, item or {}, state)
+            readiness_done = True
+            composer = self._wait_composer(page, 4)
+            dialog_open = False if composer else self._dialog_state(page).get("open")
         if composer:
             return composer
         # A visible but still mounting dialog must get the full composer wait.
         # In particular, never fall through to a feed opener behind it.
-        if self._dialog_state(page).get("open"):
+        if dialog_open:
             return self._wait_composer(page, 40)
-        if state is not None:
+        if state is not None and not readiness_done:
             self._wait_before_opener(page, item or {}, state)
             # A reload can change the DOM; re-check before finding a trigger.
             composer = self._wait_composer(page, 4)
@@ -630,12 +830,14 @@ class Publisher:
             raise PublishError("media_invalid", "O vídeo deve ter até 200 MB.")
         return paths, video
 
-    def _wait_existing_media(self, page, root, kind: str, expected: int, before: dict[str, Any], require_dialog: bool = False) -> dict[str, Any]:
+    def _wait_existing_media(self, page, root, kind: str, expected: int, before: dict[str, Any], require_dialog: bool = False, state: dict[str, Any] | None = None) -> dict[str, Any]:
         """Reuse an exactly matching attachment set without uploading it again."""
-        deadline = time.monotonic() + (180 if kind == "video" else 30)
+        deadline = self._media_deadline(state, 180 if kind == "video" else 30)
         stable = 0
         counts = before
-        while time.monotonic() < deadline:
+        for _ in range(self._media_iterations(deadline)):
+            if time.monotonic() >= deadline:
+                break
             if require_dialog:
                 self._require_common_root(root)
             if not root.evaluate("el => el.isConnected"):
@@ -655,10 +857,14 @@ class Publisher:
                     "video": 1 if kind == "video" else 0,
                     "preview_required": True, "counts": counts, "reused_existing": True,
                 }
-            self._wait(page, 400)
+            if state is not None:
+                self._group_ensure_budget(state)
+                self._group_wait(page, state, 400)
+            else:
+                self._wait(page, 400)
         raise PublishError("media_preview", "A mídia já anexada não apresentou todas as pré-visualizações; nenhum clique de publicação foi feito.")
 
-    def _attach_media(self, page, item: dict[str, Any], root, supplied: dict[str, Any] | None = None, require_dialog: bool = False) -> dict[str, Any]:
+    def _attach_media(self, page, item: dict[str, Any], root, supplied: dict[str, Any] | None = None, require_dialog: bool = False, state: dict[str, Any] | None = None) -> dict[str, Any]:
         if supplied is not None:
             return supplied
         paths, video = self._media_paths(item)
@@ -678,7 +884,7 @@ class Publisher:
         if existing:
             # A composer reopened with the requested attachment set must not be
             # uploaded a second time. Any count mismatch is left for review.
-            return self._wait_existing_media(page, root, kind, expected, before, require_dialog=require_dialog)
+            return self._wait_existing_media(page, root, kind, expected, before, require_dialog=require_dialog, state=state)
         input_expression = "(root, options) => window.MacroDiv.fileInputs(options.kind, root, options.requireDialog)[0]?.input || null"
         input_handle = root.evaluate_handle(input_expression, {"kind": kind, "requireDialog": require_dialog})
         file_input = input_handle.as_element()
@@ -700,8 +906,8 @@ class Publisher:
                 # file chooser is a real upload path too; do not substitute a
                 # synthetic image or claim success without a visual preview.
                 try:
-                    with page.expect_file_chooser(timeout=5000) as chooser_info:
-                        add_button.click(force=False, timeout=5000)
+                    with page.expect_file_chooser(timeout=self._group_operation_timeout(state, 5000)) as chooser_info:
+                        add_button.click(force=False, timeout=self._group_operation_timeout(state, 5000))
                     if require_dialog:
                         self._require_common_root(root)
                         try:
@@ -710,7 +916,7 @@ class Publisher:
                             add_button_in_active_dialog = False
                         if not add_button_in_active_dialog:
                             raise PublishError("media_root_changed", "O dialog de anexo mudou antes da seleção; nenhum arquivo foi enviado.")
-                    chooser_info.value.set_files(files, timeout=10000)
+                    chooser_info.value.set_files(files, timeout=self._group_operation_timeout(state, 10000))
                     chooser_used = True
                 except PublishError:
                     raise
@@ -731,16 +937,18 @@ class Publisher:
                 raise PublishError("media_multiple", "Este formulário aceita uma foto por seleção; os anexos não foram concluídos.")
             if not chooser_used:
                 try:
-                    file_input.set_input_files(files, timeout=10000)
+                    file_input.set_input_files(files, timeout=self._group_operation_timeout(state, 10000))
                 except Exception as exc:
                     raise PublishError("media_upload", f"O Facebook recusou os anexos: {exc}") from exc
         elif not chooser_used:
             detail = f": {upload_error}" if upload_error is not None else ""
             raise PublishError("media_input_missing", "Nenhum campo de mídia ou dropzone reconhecível foi encontrado no modal ativo; a publicação não foi acionada." + detail)
-        deadline = time.monotonic() + (180 if video else 75)
+        deadline = self._media_deadline(state, 180 if video else 75)
         stable = 0
         last_reason = "O Facebook não confirmou a pré-visualização visual de todos os anexos."
-        while time.monotonic() < deadline:
+        for _ in range(self._media_iterations(deadline)):
+            if time.monotonic() >= deadline:
+                break
             current_root = root if root.evaluate("el => el.isConnected") else None
             if current_root is None:
                 raise PublishError("media_root_changed", "O formulário foi substituído durante o upload da mídia.")
@@ -752,7 +960,11 @@ class Publisher:
             stable = stable + 1 if ready else 0
             if stable >= 3:
                 return {"kind": kind, "expected": expected, "photos": 0 if video else expected, "video": 1 if video else 0, "preview_required": True, "counts": counts}
-            self._wait(page, 400)
+            if state is not None:
+                self._group_ensure_budget(state)
+                self._group_wait(page, state, 400)
+            else:
+                self._wait(page, 400)
         raise PublishError("media_preview", last_reason + (f" Detalhe: {upload_error}" if upload_error is not None else ""))
 
     def _active_dialog_root(self, page):
@@ -797,10 +1009,12 @@ class Publisher:
             raise PublishError("identity_missing", "Não foi possível identificar com segurança o autor no dialog ativo; nenhum clique foi feito." + detail)
         return identity
 
-    def _wait_identity(self, page, root, attempts: int = 40) -> dict[str, Any]:
+    def _wait_identity(self, page, root, attempts: int = 40, state: dict[str, Any] | None = None) -> dict[str, Any]:
         """Wait for identity only in the exact active Criar post dialog."""
         last_error = None
         for attempt in range(max(1, int(attempts))):
+            if state is not None:
+                self._group_ensure_budget(state)
             try:
                 active_root = self._active_dialog_root(page)
                 if active_root is None:
@@ -812,13 +1026,18 @@ class Publisher:
                     self._require_common_root(root)
                 return self._identity(active_root)
             except PublishError as exc:
-                if exc.reason in {"modal_missing", "modal_changed"}:
+                if exc.reason in {"modal_missing", "modal_changed", "group_budget_exceeded"}:
                     raise
                 last_error = exc
             except Exception as exc:
                 last_error = exc
             if attempt + 1 < max(1, int(attempts)):
-                self._wait(page, 250)
+                if state is not None:
+                    self._group_wait(page, state, 250)
+                else:
+                    self._wait(page, 250)
+        if state is not None:
+            self._group_ensure_budget(state)
         detail = f" Detalhe: {last_error}" if last_error is not None else ""
         raise PublishError("identity_missing", "Não foi possível identificar com segurança o autor no dialog ativo; nenhum clique foi feito." + detail)
 
@@ -861,10 +1080,34 @@ class Publisher:
             raise PublishError("baseline_missing", "A baseline anterior ao envio não foi registrada; nenhum clique foi feito.")
         return context
 
+    def _arm_modal_baseline(self, page, item: dict[str, Any], message: str, destination: str, media: dict[str, Any], identity: dict[str, Any] | None) -> dict[str, Any]:
+        """Create the baseline for the modal-close confirmation contract.
+
+        This is deliberately not a feed claim.  ``complete`` describes the
+        modal observation baseline, while ``identity_ok`` records whether the
+        optional author was actually read in the active Criar post dialog.
+        """
+        captured_at = _now_ms()
+        baseline = {
+            "complete": True,
+            "identity_ok": identity is not None,
+            "kind": "modal_close",
+            "destination": destination,
+            "message": message,
+            "expectedPhotos": media.get("photos", 0),
+            "expectedVideos": media.get("video", 0),
+            "capturedAt": captured_at,
+        }
+        return {
+            "schema": 1, "submittedAt": captured_at, "kind": "common",
+            "requireIdentity": False, "identity": identity or {},
+            "baseline": baseline,
+        }
+
     def _dialog_state(self, page) -> dict[str, Any]:
         return page.evaluate("() => window.MacroDiv.dialogState()")
 
-    def _validate_common(self, page, item, message: str, destination: str, identity: dict[str, Any], media: dict[str, Any], allow_next: bool = False, review_state: dict[str, int] | None = None):
+    def _validate_common(self, page, item, message: str, destination: str, identity: dict[str, Any] | None, media: dict[str, Any], allow_next: bool = False, review_state: dict[str, int] | None = None, require_identity: bool = True):
         if not same_group(page.url, destination):
             raise PublishError("destination_changed", "A página mudou para outro grupo; nenhum clique foi feito.")
         preflight = page.evaluate("() => window.MacroDiv.preflight()")
@@ -875,11 +1118,22 @@ class Publisher:
         actual = self.editor_writer.read(editor)
         if not same_editor_text(actual, message):
             raise PublishError("message_changed", "A mensagem mudou antes do envio; nenhum clique foi feito.")
+        # Group publication may continue when Facebook does not expose an
+        # author.  The editor and the active Postar/Publicar control remain
+        # mandatory; identity is recorded as baseline.identity_ok instead of
+        # becoming a hidden feed/comment fallback.
         if identity is None:
-            raise PublishError("identity_missing", "A identidade do autor não foi confirmada no dialog ativo; nenhum clique foi feito.")
-        current_identity = self._identity(root)
-        if not self._same_identity(page, identity, current_identity):
-            raise PublishError("identity_changed", "A identidade do autor mudou; nenhum clique foi feito.")
+            if require_identity:
+                raise PublishError("identity_missing", "A identidade do autor não foi confirmada no dialog ativo; nenhum clique foi feito.")
+        else:
+            try:
+                current_identity = self._identity(root)
+            except PublishError as exc:
+                if require_identity or exc.reason != "identity_missing":
+                    raise
+                current_identity = None
+            if current_identity is not None and not self._same_identity(page, identity, current_identity):
+                raise PublishError("identity_changed", "A identidade do autor mudou; nenhum clique foi feito.")
         dialogs = self._dialog_state(page)
         root_in_dialog = root.evaluate("el => !!el.closest('[role=\"dialog\"]')")
         dialog_count = int(dialogs.get("count", 0) or 0)
@@ -929,7 +1183,7 @@ class Publisher:
                         "O botão de revisão não ficou estável; o envio final não foi acionado.",
                     )
                     self._wait(page, 900)
-                    return self._validate_common(page, item, message, destination, identity, media, allow_next=False, review_state=review_state)
+                    return self._validate_common(page, item, message, destination, identity, media, allow_next=False, review_state=review_state, require_identity=require_identity)
             raise PublishError("button_missing", "Postar/Publicar não está habilitado ou exige uma etapa de revisão.")
         try:
             button_in_active_dialog = bool(button.evaluate("el => window.MacroDiv.isActiveComposerControl(el)"))
@@ -942,13 +1196,18 @@ class Publisher:
             raise PublishError("button_disabled", "Postar/Publicar está desabilitado.")
         return root, editor, button
 
-    def _stabilize(self, page, validator: Callable[[], tuple], timeout_ms: int = 30000, stable_ms: int = 1600):
+    def _stabilize(self, page, validator: Callable[[], tuple], timeout_ms: int = 30000, stable_ms: int = 1600, state: dict[str, Any] | None = None):
         deadline = time.monotonic() + timeout_ms / 1000
         stable_since = None
         previous_box = None
         last_error = None
         token = uuid.uuid4().hex
-        while time.monotonic() < deadline:
+        max_iterations = max(1, max(0, int(timeout_ms)) // 250 + 2)
+        for _ in range(max_iterations):
+            if time.monotonic() >= deadline:
+                break
+            if state is not None:
+                self._group_ensure_budget(state)
             try:
                 context = validator()
                 button = context[-1]
@@ -987,17 +1246,30 @@ class Publisher:
                 # control. This is a preparation retry, never a second click.
                 stable_since = None
                 previous_box = None
-            self._wait(page, 250)
+            if state is not None:
+                self._group_ensure_budget(state)
+                self._group_wait(page, state, 250)
+            else:
+                self._wait(page, 250)
         if last_error is not None and last_error.reason == "identity_missing":
             raise last_error
+        if state is not None:
+            self._group_ensure_budget(state)
         raise PublishError("postar_not_stable", "Postar não ficou habilitado e estável a tempo; nenhum clique foi feito.")
 
-    def _click_and_observe(self, page, item: dict[str, Any], state: dict[str, Any], validator: Callable[[], tuple], baseline: dict[str, Any], media: dict[str, Any], destination: str, timeout_ms: int = 30000, final_validator: Callable[[], tuple] | None = None, require_common_dialog: bool = False) -> dict[str, Any]:
+    def _click_and_observe(self, page, item: dict[str, Any], state: dict[str, Any], validator: Callable[[], tuple], baseline: dict[str, Any], media: dict[str, Any], destination: str, timeout_ms: int = 30000, final_validator: Callable[[], tuple] | None = None, require_common_dialog: bool = False, group_modal_close: bool = False) -> dict[str, Any]:
+        if group_modal_close:
+            state["group_modal_close"] = True
+            self._group_ensure_budget(state)
+            timeout_ms = self._group_remaining_ms(state, timeout_ms)
         self._capture_modal(page, state)
         result = None
         try:
             try:
-                (context, stable_box, token) = self._stabilize(page, validator)
+                (context, stable_box, token) = self._stabilize(
+                    page, validator, timeout_ms=timeout_ms,
+                    state=state if group_modal_close else None,
+                )
                 # Final revalidation is intentionally separate from the stability
                 # wait. It never advances another review step after authorization.
                 try:
@@ -1014,40 +1286,199 @@ class Publisher:
                 if is_page_timeout(exc):
                     raise PublishError("postar_not_stable", "Postar não ficou habilitado e estável a tempo; nenhum clique foi feito.") from exc
                 raise
+            if group_modal_close:
+                self._group_ensure_budget(state)
             button = context[-1]
             final_box = button.bounding_box()
             final_token = button.evaluate("el => el.__macroDivPublishToken || ''")
             if final_token != token or not same_geometry(stable_box, final_box):
                 raise PublishError("target_changed", "O controle de envio mudou antes do clique; nenhum clique foi feito.")
             state["url"] = page.url
+            if group_modal_close:
+                # Keep the exact dialog handle.  A different empty overlay must
+                # not be mistaken for the closure of the composer we clicked.
+                state["modal_root"] = context[0]
             self._capture_modal(page, state)
             if self.log:
-                self.log.record(item.get("submission_id"), "tentativa", attempt=1, strategy="playwright_native_click", url=page.url, grupo_url=destination, reason="native_click_enviado", modal=state.get("modal"))
+                self.log.record(item.get("submission_id"), "tentativa", attempt=state.get("attempt", 1), strategy="playwright_native_click", url=page.url, grupo_url=destination, reason="native_click_enviado", modal=state.get("modal"))
             # The common-post gate runs after all logging and geometry checks,
             # immediately before the only final API call. If the dialog closed
             # or changed, fail before marking or attempting the click.
             if require_common_dialog:
                 self._require_common_click_target(context)
+            click_timeout_ms = 15000
+            if group_modal_close:
+                # Logging and the final dialog gate can be slow too.  Recheck
+                # the shared deadline immediately before the only final click.
+                self._group_ensure_budget(state)
+                click_timeout_ms = self._group_remaining_ms(state, click_timeout_ms)
+                if click_timeout_ms <= 0:
+                    self._group_ensure_budget(state)
             # Set immediately before the only final API call: loss of its
             # response is uncertain, while a logging/validation failure is not.
             state["click_attempted"] = True
+            click_error = None
             try:
-                button.click(force=False, timeout=15000)
+                button.click(force=False, timeout=click_timeout_ms)
                 state["click_known"] = True
             except Exception as exc:
                 state["click_known"] = False
-                raise PublishError("click_error", f"O clique foi acionado, mas a resposta foi interrompida: {exc}", status="incerto") from exc
-            self._wait(page, 1200)
-            result = self._observe(page, item, state, baseline, media, destination, timeout_ms)
+                click_error = exc
+                state["click_error"] = str(exc)
+                if not group_modal_close:
+                    raise PublishError("click_error", f"O clique foi acionado, mas a resposta foi interrompida: {exc}", status="incerto") from exc
+            if group_modal_close:
+                self._group_wait(page, state, 1200)
+                result = self._observe(
+                    page, item, state, baseline, media, destination,
+                    self._group_remaining_ms(state, timeout_ms),
+                )
+                if click_error is not None and result.get("status") != "sucesso":
+                    result["error"] = str(click_error)
+                    result["click_known"] = False
+            else:
+                self._wait(page, 1200)
+                result = self._observe(page, item, state, baseline, media, destination, timeout_ms)
             return result
         finally:
             # Preserve the latest real dialog state for logs and error results,
             # including a failed click or an interrupted observation channel.
             self._capture_modal(page, state)
-            if isinstance(result, dict) and isinstance(state.get("modal"), dict):
+            if isinstance(result, dict) and isinstance(state.get("modal"), dict) and not group_modal_close:
                 result["modal"] = state["modal"]
 
+    def _group_modal_result(self, page, item: dict[str, Any], state: dict[str, Any], baseline: dict[str, Any], destination: str, status: str, reason: str, message: str, modal: dict[str, Any], evidence: dict[str, Any], restriction: bool = False) -> dict[str, Any]:
+        baseline = dict(baseline or state.get("baseline") or {})
+        baseline.setdefault("identity_ok", False)
+        clicked = bool(state.get("click_attempted"))
+        known_click = bool(state.get("click_known"))
+        return {
+            "status": status, "ok": status == "sucesso", "motivo": message,
+            "reason": reason, "error": state.get("click_error"),
+            "submission_id": item.get("submission_id"), "destination": destination,
+            "url": getattr(page, "url", None) or destination, "attempt": state.get("attempt", 1),
+            "strategy_id": "playwright_native_click" if clicked else None,
+            "strategy": {
+                "strategyId": "t01_native_click", "activation": "native",
+                "activated": clicked, "responseKnown": known_click,
+            } if clicked else None,
+            "attempted": clicked, "click_attempted": clicked, "click_known": known_click,
+            "keepTab": True, "baseline": baseline, "verification": state.get("verification"),
+            "modal": normalize_modal(modal), "modal_error": state.get("modal_error"),
+            "catalogConfirmation": {
+                "confirmed": status == "sucesso", "submissionId": item.get("submission_id"),
+                "strategyId": "t01_native_click", "signal": "modal_closed_after_click",
+                "dialogStillOpen": False, "observedAt": _now_ms(),
+            } if status == "sucesso" else None,
+            "restriction": restriction, "evidence": evidence,
+        }
+
+    def _group_dialog_closed(self, page, state: dict[str, Any]) -> tuple[bool | None, BaseException | None]:
+        """Return closure of the exact pre-click dialog, never a lookalike."""
+        root = state.get("modal_root")
+        if root is None:
+            return None, PublishError(
+                "modal_root_missing", "O handle do dialog clicado não está disponível para confirmar o fechamento."
+            )
+        root_missing = False
+        try:
+            present = root.evaluate("el => el.isConnected && !!el.getClientRects().length && !el.closest('[hidden], [aria-hidden=\"true\"]')")
+            if present is True:
+                return False, None
+            if present is False:
+                root_missing = True
+        except Exception as exc:
+            # Never use a page-wide closed snapshot to override a failed read
+            # of the exact dialog handle.
+            return None, exc
+        try:
+            raw_dialogs = self._dialog_state(page)
+            dialogs = normalize_modal(raw_dialogs)
+        except Exception as exc:
+            # A detached handle alone is not proof of a clean close: React can
+            # remount the composer.  Without a fresh DOM snapshot stay unsure.
+            return None, exc
+        if dialogs.get("open") is True:
+            if root_missing:
+                # A new active composer means a remount, not a closed dialog.
+                # Only an inert/empty overlay beside the closed composer is
+                # ignored for this confirmation.
+                composer_count = raw_dialogs.get("composerCount", 0) if isinstance(raw_dialogs, dict) else 0
+                try:
+                    has_composer = bool(raw_dialogs.get("activeComposer")) or int(composer_count or 0) > 0
+                except (TypeError, ValueError):
+                    has_composer = True
+                if has_composer:
+                    return False, None
+                return True, None
+            return False, None
+        if dialogs.get("closed") is True:
+            return True, None
+        return None, None
+
+    def _observe_group_modal(self, page, item: dict[str, Any], state: dict[str, Any], baseline: dict[str, Any], destination: str, timeout_ms: int) -> dict[str, Any]:
+        """Confirm success only when the clicked Criar post dialog closes."""
+        timeout_ms = max(0, int(timeout_ms))
+        if not state.get("click_attempted"):
+            return self._group_modal_result(
+                page, item, state, baseline, destination, "incerto",
+                "click_not_attempted", "Não há clique registrado; a publicação não pode ser marcada como sucesso.",
+                normalize_modal(state.get("modal")),
+                {"kind": "observation", "stage": "antes do clique", "text": "Nenhum clique registrado.", "url": getattr(page, "url", None) or destination, "observedAt": _now_ms(), "dialogClosed": False},
+            )
+        deadline = time.monotonic() + timeout_ms / 1000
+        # The iteration cap also protects lightweight adapters whose clock or
+        # wait method is a test double and does not advance monotonic time.
+        max_reads = max(1, timeout_ms // GROUP_PUBLICATION_POLL_MS + 2)
+        last_error = None
+        for _ in range(max_reads):
+            if not same_group(getattr(page, "url", "") or "", destination):
+                return self._group_modal_result(
+                    page, item, state, baseline, destination, "incerto",
+                    "destination_changed_after_click",
+                    "O clique foi acionado, mas a aba mudou de grupo; confirme manualmente antes de repetir.",
+                    normalize_modal(state.get("modal")),
+                    {"kind": "observation", "stage": "após o clique", "text": "O destino mudou após o clique", "url": getattr(page, "url", None), "observedAt": _now_ms(), "dialogClosed": False},
+                )
+            closed, error = self._group_dialog_closed(page, state)
+            if error is not None:
+                last_error = error
+            if closed is True and (
+                state.get("group_deadline") is None
+                or time.monotonic() < float(state["group_deadline"])
+            ):
+                modal = normalize_modal({"open": False, "closed": True, "count": 0, "reason": "dialog_closed"})
+                state["modal"] = modal
+                evidence = {
+                    "kind": "modal_confirmation", "stage": "após o clique",
+                    "text": "O dialog ativo de Criar post fechou após o clique.",
+                    "url": getattr(page, "url", None) or destination,
+                    "observedAt": _now_ms(), "dialogClosed": True,
+                }
+                return self._group_modal_result(
+                    page, item, state, baseline, destination, "sucesso",
+                    "modal_closed_after_click", "O dialog de Criar post fechou após o clique.",
+                    modal, evidence,
+                )
+            if state.get("group_deadline") is not None and time.monotonic() >= float(state["group_deadline"]):
+                break
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            if remaining_ms <= 0:
+                break
+            self._group_wait(page, state, min(GROUP_PUBLICATION_POLL_MS, remaining_ms))
+        modal = normalize_modal(state.get("modal"))
+        detail = f" Detalhe: {last_error}" if last_error is not None else ""
+        return self._group_modal_result(
+            page, item, state, baseline, destination, "incerto",
+            "modal_close_timeout",
+            "O clique foi acionado, mas o dialog não fechou no prazo restante do orçamento de 120 s. Confira o Facebook antes de repetir." + detail,
+            modal,
+            {"kind": "observation", "stage": "após o clique", "text": "O dialog não confirmou fechamento dentro do prazo.", "url": getattr(page, "url", None) or destination, "observedAt": _now_ms(), "dialogClosed": False},
+        )
+
     def _observe(self, page, item: dict[str, Any], state: dict[str, Any], baseline: dict[str, Any], media: dict[str, Any], destination: str, timeout_ms: int) -> dict[str, Any]:
+        if state.get("group_modal_close"):
+            return self._observe_group_modal(page, item, state, baseline, destination, timeout_ms)
         try:
             monitored = page.evaluate("milliseconds => globalThis.__macroDivMonitor.wait(milliseconds)", max(0, int(timeout_ms)))
         except Exception as exc:
@@ -1145,37 +1576,51 @@ class Publisher:
         self._capture_modal(page, state)
         self._cancelled(cancel_event, state)
         self._write_common_message(page, message)
+        # The user-facing budget starts after the editor write is confirmed,
+        # not while the group page is loading or while text is being entered.
+        self._start_group_budget(state)
+        self._group_ensure_budget(state)
         composer = self._require_common_composer(self._wait_composer(page, 10))
         root, _ = composer
-        media = self._attach_media(page, item, root, require_dialog=True)
-        # Identity is mandatory and is read only from the same active dialog.
-        # There is no missing-identity or feed fallback for a common post.
-        identity = self._wait_identity(page, root, attempts=40)
+        media = self._attach_media(page, item, root, require_dialog=True, state=state)
+        self._group_ensure_budget(state)
+        # Identity is optional for group publication, but it is still read only
+        # in the active dialog.  A missing author is recorded in the baseline;
+        # modal/editor/button failures continue to block the final click.
+        identity = None
+        try:
+            identity = self._wait_identity(page, root, attempts=40, state=state)
+        except PublishError as exc:
+            if exc.reason != "identity_missing":
+                raise
         self._capture_modal(page, state)
-        baseline_context = self._arm_baseline(page, item, message, destination, media, identity, "common")
+        baseline_context = self._arm_modal_baseline(page, item, message, destination, media, identity)
         state["baseline"] = baseline_context["baseline"]
         state["verification"] = baseline_context
+        state["group_modal_close"] = True
 
         review_state = state.setdefault("review", {"count": 0})
 
         def validator():
             self._cancelled(cancel_event, state)
+            self._group_ensure_budget(state)
             return self._validate_common(
                 page, item, message, destination, identity, media,
-                allow_next=True, review_state=review_state,
+                allow_next=True, review_state=review_state, require_identity=False,
             )
 
         def final_validator():
             self._cancelled(cancel_event, state)
+            self._group_ensure_budget(state)
             return self._validate_common(
                 page, item, message, destination, identity, media,
-                allow_next=False, review_state=review_state,
+                allow_next=False, review_state=review_state, require_identity=False,
             )
 
         return self._click_and_observe(
             page, item, state, validator, baseline_context["baseline"], media, destination,
             int(item.get("confirmation_timeout_ms", 30000)), final_validator=final_validator,
-            require_common_dialog=True,
+            require_common_dialog=True, group_modal_close=True,
         )
 
     # Sale/marketplace uses the same final click barrier, but its own form
@@ -1343,6 +1788,46 @@ class Publisher:
         if button is None or not button.is_visible() or not button.is_enabled() or button.get_attribute("aria-disabled") == "true":
             raise PublishError("button_missing", "Postar/Publicar não está habilitado no formulário de venda.")
         return root, root, button
+
+
+def publicar_grupo_com_retentativa(
+    page,
+    url: str,
+    texto: str,
+    anexos: Any,
+    log_dir: str | Path | None,
+    submission_id: str,
+) -> dict[str, Any]:
+    """Publish one group with bounded preparation retries and one final click.
+
+    The six positional values are the complete public backend contract.
+    ``anexos`` accepts a list of paths/references or
+    ``{"photos": ..., "video": ...}``.  The 120-second deadline is initialized
+    by ``Publisher`` immediately after the editor write is confirmed.
+    Preparation retries never reload a draft and never repeat the final
+    Postar/Publicar click.
+    """
+    photos, video = _attachment_fields(anexos)
+    submission_id = str(submission_id or uuid.uuid4().hex)
+    context = _GROUP_PUBLICATION_CONTEXT.get()
+    if context is not None:
+        publisher = context["publisher"]
+        item = context["item"]
+        state = context["state"]
+        cancel_event = context["cancel_event"]
+        if publisher.log is None and log_dir:
+            publisher.log = LogManager(log_dir)
+        return publisher._publish_common(page, item, state, texto, url, cancel_event)
+
+    publisher = Publisher(
+        log_manager=LogManager(log_dir) if log_dir else None,
+        media_manager=_AttachmentResolver(),
+    )
+    item = {
+        "submission_id": submission_id, "group_url": url, "mode": "common",
+        "message": texto, "photos": photos, "video": video,
+    }
+    return publisher.publish_on_page(page, item)
 
 
 def window_location_match(actual: str, expected: str) -> bool:
