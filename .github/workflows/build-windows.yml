@@ -85,6 +85,7 @@ jobs:
           mkdir -p release
           cp dist/MacroDiv_Desktop.exe release/MacroDiv_Desktop.exe
           sha256sum dist/MacroDiv_Desktop.exe > release/MacroDiv_Desktop.exe.sha256
+          cat release/MacroDiv_Desktop.exe.sha256
           ls -lh release
 
       - name: Upload Windows artifact
@@ -113,3 +114,28 @@ jobs:
           gh release upload "$TAG" release/MacroDiv_Desktop.exe.sha256 --repo "$GITHUB_REPOSITORY" --clobber
           gh release upload "$TAG" release/MacroDiv_Desktop.exe --repo "$GITHUB_REPOSITORY" --clobber
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets
+
+      - name: Verify published download
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd MacroDiv_Desktop
+          TAG="desktop-${GITHUB_SHA::7}"
+          rm -rf release/verify-download
+          mkdir -p release/verify-download
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'MacroDiv_Desktop.exe*' --dir release/verify-download
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib
+
+          release = Path("release")
+          downloaded = release / "verify-download" / "MacroDiv_Desktop.exe"
+          checksum = release / "verify-download" / "MacroDiv_Desktop.exe.sha256"
+          expected = checksum.read_text(encoding="utf-8").split()[0]
+          actual = hashlib.sha256(downloaded.read_bytes()).hexdigest()
+          assert actual == expected, (actual, expected)
+          assert downloaded.read_bytes() == (release / "MacroDiv_Desktop.exe").read_bytes()
+          print(f"PUBLISHED_DOWNLOAD_VERIFIED_PASS: {actual}")
+          PY
