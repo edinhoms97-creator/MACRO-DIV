@@ -1,0 +1,4 @@
+# Runtime dependencies for Macro Divulgações Desktop.
+# The browser itself is the Chrome/Chromium installed on the user's computer.
+playwright>=1.40,<2.0
+pywebview>=5.0,<7.0

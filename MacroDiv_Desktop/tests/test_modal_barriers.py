@@ -1,0 +1,84 @@
+import unittest
+
+from macrodiv.automation import Publisher, PublishError
+
+
+class Element:
+    def __init__(self, kind='root', in_dialog=False, value='mensagem'):
+        self.kind = kind
+        self.in_dialog = in_dialog
+        self.value = value
+
+    def evaluate(self, expression, argument=None):
+        if 'isConnected' in expression:
+            return True
+        if 'closest' in expression:
+            return self.in_dialog
+        if 'editorValue' in expression:
+            return self.value
+        if 'busy' in expression:
+            return False
+        raise AssertionError(expression)
+
+    def is_visible(self):
+        return True
+
+    def is_enabled(self):
+        return True
+
+    def get_attribute(self, name):
+        return None
+
+
+class Page:
+    url = 'https://www.facebook.com/groups/123/'
+
+    def __init__(self, dialogs):
+        self.dialogs = dialogs
+
+    def evaluate(self, expression, argument=None):
+        if 'preflight' in expression:
+            return {'blocked': False}
+        if 'dialogState' in expression:
+            return {'count': self.dialogs}
+        raise AssertionError(expression)
+
+
+class ModalBarrierTests(unittest.TestCase):
+    def publisher(self, dialogs, in_dialog=False):
+        publisher = Publisher()
+        root = Element('root', in_dialog=in_dialog)
+        editor = Element('editor', in_dialog=in_dialog)
+        button = Element('button')
+        publisher._composer = lambda page: (root, editor)
+        publisher._identity = lambda root: {'authorUrl': 'https://www.facebook.com/perfil'}
+        publisher._same_identity = lambda *args: True
+        publisher._element = lambda *args: button
+        return publisher, Page(dialogs)
+
+    def validate(self, dialogs, in_dialog):
+        publisher, page = self.publisher(dialogs, in_dialog)
+        return publisher._validate_common(
+            page, {}, 'mensagem', page.url, {'authorUrl': 'https://www.facebook.com/perfil'},
+            {'preview_required': False}, allow_next=False,
+        )
+
+    def test_inline_composer_does_not_require_a_dialog(self):
+        context = self.validate(0, False)
+        self.assertEqual(context[-1].kind, 'button')
+
+    def test_inline_composer_rejects_an_unrelated_dialog(self):
+        with self.assertRaises(PublishError) as caught:
+            self.validate(1, False)
+        self.assertEqual(caught.exception.reason, 'secondary_dialog')
+
+    def test_one_dialog_is_allowed_but_zero_or_multiple_are_not(self):
+        self.assertEqual(self.validate(1, True)[-1].kind, 'button')
+        with self.assertRaises(PublishError):
+            self.validate(0, True)
+        with self.assertRaises(PublishError):
+            self.validate(2, True)
+
+
+if __name__ == '__main__':
+    unittest.main()
