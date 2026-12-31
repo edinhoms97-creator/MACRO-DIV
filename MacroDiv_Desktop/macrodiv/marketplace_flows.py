@@ -430,21 +430,12 @@ class MarketplaceFlowRunner:
         if not self._page_blocked(page):
             return page, False
         if context is not None:
+            # Only reattach to a tab that actually matches this destination.
+            # Never adopt an unrelated/personal tab from context.pages (attach
+            # mode shares the user's browser context).
             candidate = self._resolve_active_page(page, context, destination)
-            if not self._page_blocked(candidate):
+            if candidate is not page and not self._page_blocked(candidate):
                 return candidate, False
-            pages = getattr(context, "pages", None)
-            if callable(pages):
-                try:
-                    pages = pages()
-                except Exception:
-                    pages = []
-            for item in list(pages or []):
-                try:
-                    if not self._page_blocked(item):
-                        return item, False
-                except Exception:
-                    continue
         if destination:
             try:
                 fresh_context = context
@@ -452,16 +443,24 @@ class MarketplaceFlowRunner:
                     fresh_context = getattr(page, "context", None)
                 if fresh_context is not None and hasattr(fresh_context, "new_page"):
                     fresh = fresh_context.new_page()
-                    if fresh is not None and not self._page_blocked(fresh):
+                    # A brand-new tab always starts on about:blank, so the
+                    # navigation below is what makes it usable.
+                    if fresh is not None:
                         try:
                             fresh.bring_to_front()
                         except Exception:
                             pass
+                        navigated = True
                         try:
                             fresh.goto(destination, wait_until="domcontentloaded", timeout=30000)
                         except Exception:
+                            navigated = not self._page_blocked(fresh)
+                        if navigated and not self._page_blocked(fresh):
+                            return fresh, True
+                        try:
+                            fresh.close()
+                        except Exception:
                             pass
-                        return fresh, True
             except Exception:
                 pass
         return page, False
@@ -519,7 +518,10 @@ class MarketplaceFlowRunner:
                         return candidate
                 except Exception:
                     continue
-        return pages[0]
+        # Never guess: an unrelated tab (e.g. a personal tab in attach mode)
+        # must not be used to fill the form.  Keep the current tab instead;
+        # the caller decides between reopening and failing.
+        return page
 
     def _select_items(
         self,
@@ -903,8 +905,11 @@ class MarketplaceFlowRunner:
                     if self._click(option, 4000):
                         self._sleep_for(0.4)
                         return True
+                # Never press Escape: in a Facebook form/dialog it closes the
+                # dialog and drops the user back to about:blank.  A neutral
+                # click on the form background closes the dropdown instead.
                 try:
-                    page.keyboard.press("Escape")
+                    page.mouse.click(5, 5)
                 except Exception:
                     pass
             except Exception:

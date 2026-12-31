@@ -655,8 +655,18 @@ class DesktopAPI:
         context = service._require_context()
         page = None
         runner = None
+        # Tabs already open before this operation (personal tabs in attach
+        # mode) must never be closed here.
+        try:
+            baseline_pages = list(context.pages)
+        except Exception:
+            baseline_pages = []
         try:
             page = context.new_page()
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
             runner = MarketplaceFlowRunner(
                 log_manager=self.logs, cancel_event=stop_event,
                 media_resolver=self._resolve_sale_photo, on_event=self._marketplace_event,
@@ -672,23 +682,47 @@ class DesktopAPI:
                 method = runner.publicar_grupo_venda_item
                 args = (page, prepared["group_urls"], prepared["items"], prepared["rotation"])
             # Older runner doubles only accept the four positional arguments.
-            # Intervals are keyword-only in the runner, so never pass them
-            # positionally (that would collide with budget_seconds_per_item).
+            # Intervals/context are keyword-only in the runner, so never pass
+            # them positionally (that would collide with budget_seconds_per_item).
+            # The context is required for the runner to reattach to a live tab
+            # when the form tab is closed/about:blank.
             try:
                 parameters = inspect.signature(method).parameters
-                accepts_intervals = "interval_min" in parameters or any(
+                accepts_keywords = any(
                     parameter.kind is inspect.Parameter.VAR_KEYWORD
                     for parameter in parameters.values()
                 )
             except (TypeError, ValueError):
-                accepts_intervals = False
-            if accepts_intervals:
-                return method(*args, interval_min=low, interval_max=high)
+                parameters, accepts_keywords = {}, False
+            kwargs = {}
+            if accepts_keywords or "interval_min" in parameters:
+                kwargs.update(interval_min=low, interval_max=high)
+            if accepts_keywords or "context" in parameters:
+                kwargs["context"] = context
+            if kwargs:
+                return method(*args, **kwargs)
             return method(*args)
         finally:
+            # The runner may replace the original tab (about:blank/discarded
+            # tab recovery).  Close the original tab AND every tab created
+            # during this operation, so no orphan blank tab is left behind
+            # and the tab actually used is the one closed.
+            try:
+                current_pages = list(context.pages)
+            except Exception:
+                current_pages = []
+            targets = []
             if page is not None:
+                targets.append(page)
+            for candidate in current_pages:
+                if any(candidate is base for base in baseline_pages):
+                    continue
+                if any(candidate is target for target in targets):
+                    continue
+                targets.append(candidate)
+            for candidate in targets:
                 try:
-                    page.close()
+                    candidate.close()
                 except Exception:
                     # The operation result is already known; a cleanup failure
                     # must not turn a confirmed publication into a new attempt.

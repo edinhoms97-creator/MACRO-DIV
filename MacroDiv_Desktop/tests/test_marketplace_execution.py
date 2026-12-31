@@ -1,9 +1,15 @@
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from macrodiv.desktop import DesktopAPI
 from macrodiv.marketplace_flows import ItemAnuncio, MarketplaceFlowRunner
 from macrodiv.urls import MARKETPLACE_URL
+
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class FakeButton:
@@ -326,6 +332,109 @@ class MarketplaceExecutionTests(unittest.TestCase):
         results = self.runner.publicar_marketplace_item_lote(blank, [self.item], quantidade=1)
         self.assertEqual(results[0]["status"], "sucesso")
         self.assertEqual(blank.next_button.clicks, 1)
+
+
+    def test_fresh_tab_starting_on_about_blank_is_navigated_and_used(self):
+        class Context:
+            def __init__(self):
+                self.pages = []
+                self.new_page_calls = 0
+
+            def new_page(self):
+                self.new_page_calls += 1
+                fresh = ExecutionPage()
+                fresh.url = "about:blank"
+                self.pages.append(fresh)
+                return fresh
+
+        context = Context()
+        dead = ExecutionPage()
+        dead.url = "about:blank"
+        context.pages.append(dead)
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        page, recovered = runner._ensure_live_page(dead, context, MARKETPLACE_URL)
+        self.assertTrue(recovered)
+        self.assertIsNot(page, dead)
+        self.assertEqual(page.url, MARKETPLACE_URL)
+        self.assertEqual(page.goto_calls, [MARKETPLACE_URL])
+        self.assertEqual(context.new_page_calls, 1)
+
+    def test_unrelated_tab_is_never_adopted_as_the_form_tab(self):
+        class Context:
+            def __init__(self, pages):
+                self.pages = pages
+
+            def new_page(self):
+                raise AssertionError("must not open a tab without a destination")
+
+        personal = ExecutionPage()
+        personal.url = "https://www.facebook.com/friends"
+        dead = ExecutionPage()
+        dead.url = "about:blank"
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        resolved = runner._resolve_active_page(dead, Context([personal]))
+        self.assertIs(resolved, dead)
+        page, recovered = runner._ensure_live_page(dead, Context([personal]), None)
+        self.assertIs(page, dead)
+        self.assertFalse(recovered)
+
+    def test_desktop_execution_closes_replacement_tabs_but_keeps_personal_tabs(self):
+        class FakePage:
+            def __init__(self, url="about:blank"):
+                self.closed = False
+                self.url = url
+
+            def close(self):
+                self.closed = True
+
+            def bring_to_front(self):
+                return None
+
+        class FakeContext:
+            def __init__(self):
+                self.personal = FakePage("https://www.facebook.com/")
+                self.page = FakePage()
+                self.pages = [self.personal]
+
+            def new_page(self):
+                self.pages.append(self.page)
+                return self.page
+
+        class FakeService:
+            def __init__(self):
+                self.context = FakeContext()
+
+            def _require_context(self):
+                return self.context
+
+        class FakeRunner:
+            def __init__(self, **_kwargs):
+                pass
+
+            def publicar_marketplace_item_lote(self, page, items, quantity, rotation, **kwargs):
+                # The runner replaces the original tab during recovery.
+                self.original = page
+                self.context = kwargs.get("context")
+                self.replacement = FakePage("https://www.facebook.com/marketplace/create/item/")
+                self.context.pages.append(self.replacement)
+                created_replacement["page"] = self.replacement
+                return [{"status": "sucesso", "quantity": quantity, "rotation": rotation}]
+
+        created_replacement = {}
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=ROOT, defer_startup=True)
+            try:
+                service = FakeService()
+                with patch("macrodiv.desktop.MarketplaceFlowRunner", FakeRunner):
+                    result = api._execute_marketplace_flow(service, {
+                        "mode": "marketplace", "items": [], "quantity": 1, "rotation": "sequential",
+                    }, threading.Event())
+                self.assertEqual(result[0]["status"], "sucesso")
+                self.assertTrue(service.context.page.closed)
+                self.assertFalse(service.context.personal.closed)
+                self.assertTrue(created_replacement["page"].closed)
+            finally:
+                api.close()
 
 
 if __name__ == "__main__":
