@@ -1677,23 +1677,23 @@ class MarketplaceFlowTests(unittest.TestCase):
         runner._first_visible = lambda _scope, _selectors: trigger
         self.assertTrue(runner._validated_category_select(page, Scope(), ("Categoria",), "Diversos"))
         saved = (Path(self.temporary.name) / "marketplace_strategy.json").read_text(encoding="utf-8")
-        self.assertIn('"categoria": "popover_scroll"', saved)
-        self.assertEqual(runner.load_default_category_strategy(), "popover_scroll")
+        self.assertIn('"categoria": "real_container_scroll"', saved)
+        self.assertEqual(runner.load_default_category_strategy(), "real_container_scroll")
         # The winning strategy is saved, so the next run starts with it.
         runner2 = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
-        self.assertEqual(runner2.load_default_category_strategy(), "popover_scroll")
+        self.assertEqual(runner2.load_default_category_strategy(), "real_container_scroll")
         # A residual listbox is closed with a neutral click before reopening.
         self.assertEqual(page.mouse.events[0], ("click", 5, 5))
         self.assertIn(("click", 260, 536), page.mouse.events)
 
     def test_category_uses_the_persisted_strategy_first(self):
         runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
-        self.assertEqual(runner.CATEGORY_STRATEGIES[0], "popover_scroll")
-        runner.save_default_category_strategy("wheel_scroll")
-        self.assertEqual(runner.load_default_category_strategy(), "wheel_scroll")
+        self.assertEqual(runner.CATEGORY_STRATEGIES[0], "real_container_scroll")
+        runner.save_default_category_strategy("forced_coord_click")
+        self.assertEqual(runner.load_default_category_strategy(), "forced_coord_click")
         # The other default strategy file content stays untouched.
         saved = (Path(self.temporary.name) / "marketplace_strategy.json").read_text(encoding="utf-8")
-        self.assertIn('"categoria": "wheel_scroll"', saved)
+        self.assertIn('"categoria": "forced_coord_click"', saved)
 
 
 if __name__ == "__main__":

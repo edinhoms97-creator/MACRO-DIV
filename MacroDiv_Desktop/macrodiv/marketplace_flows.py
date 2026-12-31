@@ -1567,7 +1567,7 @@ class MarketplaceFlowRunner:
     _CATEGORY_ALIASES = ("diversos", "outros", "miscellaneous")
     # Category strategies tried in order; the first one that confirms the
     # value is saved as the default for the next runs.
-    CATEGORY_STRATEGIES = ("popover_scroll", "wheel_scroll", "keyboard_down")
+    CATEGORY_STRATEGIES = ("real_container_scroll", "pagedown_end_sweep", "forced_coord_click", "reopen_verify")
     STRATEGY_FILE = "marketplace_strategy.json"
 
     def load_default_category_strategy(self) -> str:
@@ -1676,7 +1676,32 @@ class MarketplaceFlowRunner:
                 const rank = (el) => (el.matches('label[role="combobox"]') ? 0 : el.tagName === 'LABEL' ? 1 : 2);
                 return rank(a) - rank(b);
             })[0] || null;
-        const scrollable = (el) => !!el && el.scrollHeight > el.clientHeight + 4;
+        // The real scroller: overflow must actually exist.  A 293px wrapper
+        // whose scrollHeight equals its clientHeight (the observed bug) is
+        // NOT a scroller and is never trusted.
+        const scrollable = (el) => !!el && el.scrollHeight > el.clientHeight + 10;
+        const candidatesDump = () => {
+            const nodes = [...document.querySelectorAll('div, ul, ol, section, main, aside, [role="listbox"], [role="menu"], [role="dialog"]')];
+            const dump = [];
+            for (const el of nodes) {
+                if (!el || !el.getBoundingClientRect) continue;
+                if (isOuterColumn(el)) continue;
+                const rect = rectOf(el);
+                if (!(rect.width > 0 && rect.height > 0)) continue;
+                const overflow = window.getComputedStyle(el).overflowY;
+                if (el.scrollHeight > el.clientHeight + 2 || /(auto|scroll)/.test(overflow)) {
+                    dump.push({
+                        scrollTop: el.scrollTop, scrollHeight: el.scrollHeight,
+                        clientHeight: el.clientHeight, overflow: overflow,
+                        top: Math.round(rect.top), left: Math.round(rect.left),
+                        width: Math.round(rect.width), height: Math.round(rect.height),
+                        text: String(el.innerText || el.textContent || '').slice(0, 120),
+                        role: (el.getAttribute && el.getAttribute('role')) || el.tagName.toLowerCase(),
+                    });
+                }
+            }
+            return dump;
+        };
         const bigViewport = (node) => {
             const rect = rectOf(node);
             return rect.height > window.innerHeight * 0.85 && rect.width > window.innerWidth * 0.6;
@@ -1698,6 +1723,18 @@ class MarketplaceFlowRunner:
         const popoverCandidates = () => [...document.querySelectorAll(
             '[role="listbox"], [role="menu"], [role="dialog"], [data-testid="popover"]'
         )].filter((port) => visible(port) && !isOuterColumn(port));
+        const portalRoots = () => {
+            // Portals are usually direct children of body: any visible
+            // descendant of body that is not inside the trigger column.
+            const roots = [];
+            for (const child of [...document.body.children]) {
+                if (child === document.documentElement) continue;
+                if (!visible(child)) continue;
+                if (isOuterColumn(child)) continue;
+                roots.push(child);
+            }
+            return roots;
+        };
         const menuContainer = () => {
             const options = [...document.querySelectorAll(
                 '[role="option"], [role="menuitem"], [role="listbox"] [role="button"]'
@@ -1714,6 +1751,13 @@ class MarketplaceFlowRunner:
             const ports = popoverCandidates();
             const scrollablePort = ports.find((port) => scrollable(port));
             if (scrollablePort) return scrollablePort;
+            // Descend into body-level portals and popovers looking for a REAL
+            // overflow (scrollHeight > clientHeight + 10).
+            for (const root of [...portalRoots(), ...ports]) {
+                const descendants = [...root.querySelectorAll('div, ul, ol, [role="listbox"], [role="menu"]')];
+                const real = descendants.find((el) => visible(el) && scrollable(el) && !isOuterColumn(el));
+                if (real) return real;
+            }
             if (ports.length) return ports[0];
             return null;
         };
@@ -1751,7 +1795,7 @@ class MarketplaceFlowRunner:
             };
         }
         if (!menu) {
-            return { found: false, menu: null, options: 0 };
+            return { found: false, menu: null, options: 0, candidates: candidatesDump() };
         }
         const rect = rectOf(menu);
         const center = {
@@ -1763,16 +1807,17 @@ class MarketplaceFlowRunner:
         };
         const step = Number(scrollStep || 0);
         if (step <= 0) {
-            return { found: false, menu: center, options: 0 };
+            return { found: false, menu: center, options: 0, candidates: candidatesDump() };
         }
+        center.realOverflow = menu.scrollHeight > menu.clientHeight + 10;
         const before = menu.scrollTop;
         menu.scrollTop = before + step;
         center.scrollTop = menu.scrollTop;
         center.scrolled = menu.scrollTop !== before;
         if (!center.scrolled) {
-            return { found: false, atEnd: true, menu: center, options: 0 };
+            return { found: false, atEnd: true, menu: center, options: 0, candidates: candidatesDump() };
         }
-        return { found: false, scrolled: 'menu', menu: center, options: 0 };
+        return { found: false, scrolled: 'menu', menu: center, options: 0, candidates: candidatesDump() };
     }
     """
 
@@ -1829,15 +1874,27 @@ class MarketplaceFlowRunner:
         scope: Any,
         labels: Sequence[str],
         option_text: str,
-        budget: int = 5,
+        budget: int = 8,
     ) -> bool:
-        """Category selection with persisted strategies.
+        """Category selection with a larger cascade budget and live DOM reads.
 
-        Tries the saved strategy first, then the remaining variants.  The
-        first one that confirms the target on the trigger is saved as the
-        default (``marketplace_strategy.json`` -> ``categoria``) and the flow
-        continues to the next steps.  The sweep runs ONLY inside the popover
-        (never the outer column) and every click is confirmed on the trigger.
+        Four strategies are tried in order, the persisted winner first:
+
+        a) ``real_container_scroll`` - find the REAL scroller (descendants and
+           body-level portals with ``scrollHeight > clientHeight + 10``), not
+           the 293px wrapper without overflow, then incremental ``scrollTop``
+           to the end plus ``mouse.wheel`` at the scroller center.
+        b) ``pagedown_end_sweep`` - move the mouse to the popover center and
+           walk with ``PageDown`` / ``End`` / ``ArrowDown``.
+        c) ``forced_coord_click`` - physical click (move + down + up, with a
+           pointer/plain click fallback) on the visible bounding box of the
+           target option.
+        d) ``reopen_verify`` - success only when the combobox stops showing
+           ``Ferramentas``/``Categoria`` and shows the target; an applied-close
+           is reopened and retried.
+
+        The winning strategy is saved as the default.  On total failure the
+        Downloads log dumps every scrollable candidate and the reason.
         """
         if not str(option_text or "").strip():
             return True
@@ -1847,11 +1904,20 @@ class MarketplaceFlowRunner:
         wanted = self._choice_key(option_text)
         aliases = self._category_aliases(option_text)
         label_list = [str(label) for label in (labels or ("Categoria",))]
-        diagnostic: Dict[str, Any] = {"attempts": [], "trigger": "", "menu": None}
+        diagnostic: Dict[str, Any] = {
+            "attempts": [], "trigger": "", "menu": None, "candidates": [],
+        }
         js_unsupported = False
+        budget = max(1, int(budget))
+        current_strategy = ""
 
         def mouse_of() -> Any:
             return getattr(page, "mouse", None)
+
+        def keyboard_of() -> Any:
+            keyboard = getattr(page, "keyboard", None)
+            press = getattr(keyboard, "press", None) if keyboard is not None else None
+            return press if callable(press) else None
 
         def close_open_menu() -> None:
             """Close a residual open listbox with a neutral click (never Escape)."""
@@ -1873,10 +1939,26 @@ class MarketplaceFlowRunner:
                 except Exception:
                     return None
 
+        def record_candidates(result: Any) -> None:
+            if not isinstance(result, dict):
+                return
+            candidates = result.get("candidates")
+            if isinstance(candidates, list) and candidates:
+                diagnostic["candidates"] = candidates
+            menu = result.get("menu")
+            if isinstance(menu, dict):
+                diagnostic["menu"] = menu
+
         def trigger_text() -> str:
             text = self._read_trigger_text(page, scope, label_list)
             diagnostic["trigger"] = str(text or "")
             return str(text or "")
+
+        def trigger_confirms() -> bool:
+            return self._trigger_category_matches(self._choice_key(trigger_text()), wanted)
+
+        def wait_trigger(seconds: float = 1.6) -> bool:
+            return bool(self._poll_until(trigger_confirms, seconds, 0.2))
 
         def prepare_combobox(attempt_index: int) -> bool:
             """Scroll the field into view (left column) and open a clean menu."""
@@ -1892,8 +1974,6 @@ class MarketplaceFlowRunner:
             except Exception:
                 box = None
             if box is not None and not isinstance(box, dict):
-                # The page returned something that is not our scroll report
-                # (mock/legacy page): delegate to the locator engine.
                 js_unsupported = True
                 return False
             if not isinstance(box, dict) or not box.get("ok"):
@@ -1904,7 +1984,6 @@ class MarketplaceFlowRunner:
                 diagnostic["trigger"] = str(self._text_of(trigger) or "")
                 if self._trigger_category_matches(shown, wanted):
                     return True
-                # Residual listbox from the previous attempt: close it first.
                 probe = evaluate_option(0, False)
                 if isinstance(probe, dict) and (probe.get("menu") is not None or probe.get("found")):
                     close_open_menu()
@@ -1916,11 +1995,9 @@ class MarketplaceFlowRunner:
             diagnostic["trigger"] = str(box.get("text") or "")
             if self._trigger_category_matches(shown, wanted):
                 return True
-            # Close a listbox left open (residual selection) before reopening.
             probe = evaluate_option(0, False)
             if isinstance(probe, dict) and (probe.get("menu") is not None or probe.get("found")):
                 close_open_menu()
-            # Click the trigger box coordinates (validated evidence path).
             if self._mouse_click_at(page, box.get("x"), box.get("y"), box):
                 self._sleep_for(0.6)
                 return True
@@ -1930,8 +2007,54 @@ class MarketplaceFlowRunner:
             self._sleep_for(0.6)
             return True
 
-        def confirm_click(hit: Dict[str, Any]) -> bool:
-            """Click the option coordinates and confirm the trigger changed."""
+        def apply_option(hit: Dict[str, Any]) -> bool:
+            """Click the option coordinates (shallow or physical) and confirm."""
+            if current_strategy == "forced_coord_click":
+                mouse = mouse_of()
+                if mouse is not None:
+                    x = float(hit.get("x"))
+                    y = float(hit.get("y"))
+                    try:
+                        mouse.move(x, y)
+                    except Exception:
+                        pass
+                    clicked = False
+                    if hasattr(mouse, "down") and hasattr(mouse, "up"):
+                        try:
+                            mouse.down()
+                            self._sleep_for(0.08)
+                            mouse.up()
+                            clicked = True
+                        except Exception:
+                            clicked = False
+                    if not clicked:
+                        try:
+                            mouse.click(x, y)
+                            clicked = True
+                        except Exception:
+                            clicked = False
+                    if clicked:
+                        # Pointer/text fallback when the physical click is ignored.
+                        if not wait_trigger(1.0):
+                            try:
+                                page.evaluate(
+                                    """(pt) => {
+                                        const el = document.elementFromPoint(pt[0], pt[1]);
+                                        if (!el) return false;
+                                        for (const name of ['pointerdown', 'pointerup', 'click']) {
+                                            el.dispatchEvent(new MouseEvent(name, {
+                                                bubbles: true, cancelable: true,
+                                                clientX: pt[0], clientY: pt[1],
+                                            }));
+                                        }
+                                        return true;
+                                    }""",
+                                    [float(hit.get("x")), float(hit.get("y"))],
+                                )
+                            except Exception:
+                                pass
+                            return wait_trigger(1.2)
+                        return True
             applied = self._mouse_click_at(page, hit.get("x"), hit.get("y"))
             if not applied:
                 target = self._first_visible(page, (
@@ -1943,107 +2066,162 @@ class MarketplaceFlowRunner:
                     applied = True
             if not applied:
                 return False
-            # The rerender needs a beat before the trigger text is final.
-            confirmed = self._poll_until(
-                lambda: self._trigger_category_matches(
-                    self._choice_key(trigger_text()), wanted,
-                ),
-                1.4, 0.2,
-            )
-            return bool(confirmed)
+            return wait_trigger(1.6)
 
-        def sweep_popover(strategy: str, attempt_index: int) -> Dict[str, Any] | None:
-            """Sweep the inner popover and return the matching option (or None)."""
-            if not prepare_combobox(attempt_index):
-                return None
+        # ------------------------------------------------------------ strategies
+        def real_container_scroll(attempt_index: int) -> bool:
+            """(a) scrollTop incremental to the end + wheel at the real scroller."""
             nonlocal js_unsupported
-            last_result: Any = None
+            if not prepare_combobox(attempt_index):
+                return False
+            mouse = mouse_of()
             reset = True
-            for scan in range(20):
+            for _scan in range(30):
                 result = evaluate_option(360, reset)
-                last_result = result
                 if result is not None and not isinstance(result, dict):
                     js_unsupported = True
-                    return None  # mock/legacy page: use the locator engine
+                    return False
+                record_candidates(result)
                 if isinstance(result, dict) and result.get("found"):
-                    return result
+                    hit = result
+                    if apply_option(hit):
+                        diagnostic["attempts"].append({"strategy": current_strategy, "option": hit.get("text")})
+                        return True
+                    return False
                 menu = result.get("menu") if isinstance(result, dict) else None
-                if isinstance(menu, dict):
-                    diagnostic["menu"] = menu
-                else:
-                    if scan == 0:
-                        # The menu may still be mounting: reopen once.
-                        if not prepare_combobox(attempt_index):
-                            return None
-                        continue
-                    diagnostic["attempts"].append({"strategy": strategy, "reason": "menu_not_open"})
-                    return None
-                # Anchor the wheel at the center of the inner popover.
-                mouse = mouse_of()
+                if not isinstance(menu, dict):
+                    return False
                 if mouse is not None and menu.get("x") is not None:
                     try:
                         mouse.move(float(menu.get("x")), float(menu.get("y")))
-                        if strategy == "wheel_scroll":
-                            mouse.wheel(0, 240)
+                        mouse.wheel(0, 240)
                     except Exception:
                         pass
                 reset = False
                 if isinstance(result, dict) and result.get("atEnd"):
+                    # Last viewport already scanned; one more look for a newly
+                    # mounted row before giving up on this strategy.
+                    final = evaluate_option(360, False)
+                    record_candidates(final)
+                    if isinstance(final, dict) and final.get("found"):
+                        if apply_option(final):
+                            diagnostic["attempts"].append({"strategy": current_strategy, "option": final.get("text")})
+                            return True
                     break
-                # Let the virtualised rows mount before scanning again.
-                self._sleep_for(0.35 if strategy == "popover_scroll" else 0.25)
-            if strategy == "wheel_scroll" and last_result is None:
-                return None
-            return None
+                self._sleep_for(0.35)
+            diagnostic["attempts"].append({"strategy": current_strategy, "reason": "not_found"})
+            return False
 
-        def try_strategy(strategy: str, attempt_index: int) -> bool:
-            if strategy == "keyboard_down":
-                trigger = self._first_visible(scope, self._choice_trigger_selectors(tuple(label_list)))
-                if trigger is None:
-                    return False
-                shown_before = self._choice_key(self._text_of(trigger))
-                trigger_text()
-                if self._trigger_category_matches(shown_before, wanted):
-                    return True
-                if not self._direct_click_trigger(page, trigger, force=attempt_index >= 1):
-                    return False
-                self._sleep_for(0.6)
-                # Open the listbox and walk the rows with ArrowDown + Enter.
-                steps = max(1, min(12, int(self._choice_index_hint or 4)))
-                try:
-                    keyboard = getattr(page, "keyboard", None)
-                    press = getattr(keyboard, "press", None) if keyboard is not None else None
-                    if not callable(press):
-                        return False
-                    for _step in range(steps):
-                        press("ArrowDown")
-                        self._sleep_for(0.15)
-                    press("Enter")
-                    self._sleep_for(0.5)
-                except Exception:
-                    return False
-                return bool(self._poll_until(
-                    lambda: self._trigger_category_matches(self._choice_key(trigger_text()), wanted),
-                    1.4, 0.2,
-                ))
-            hit = sweep_popover(strategy, attempt_index)
-            if not hit:
+        def pagedown_end_sweep(attempt_index: int) -> bool:
+            """(b) mouse at the popover center + PageDown / End / ArrowDown."""
+            if not prepare_combobox(attempt_index):
                 return False
-            diagnostic["attempts"].append({
-                "strategy": strategy, "option": hit.get("text"),
-                "x": hit.get("x"), "y": hit.get("y"),
-            })
-            return confirm_click(hit)
+            probe = evaluate_option(0, False)
+            record_candidates(probe)
+            menu = probe.get("menu") if isinstance(probe, dict) else None
+            mouse = mouse_of()
+            if mouse is not None and isinstance(menu, dict) and menu.get("x") is not None:
+                try:
+                    mouse.move(float(menu.get("x")), float(menu.get("y")))
+                except Exception:
+                    pass
+            press = keyboard_of()
+            for key in ("PageDown", "PageDown", "PageDown", "End", "ArrowDown", "ArrowDown"):
+                if press is not None:
+                    try:
+                        press(key)
+                    except Exception:
+                        pass
+                else:
+                    # No keyboard object: move the pointer and wheel instead.
+                    if mouse is not None and isinstance(menu, dict) and menu.get("x") is not None:
+                        try:
+                            mouse.move(float(menu.get("x")), float(menu.get("y")))
+                            mouse.wheel(0, 500)
+                        except Exception:
+                            pass
+                self._sleep_for(0.35)
+                result = evaluate_option(0, False)
+                record_candidates(result)
+                if isinstance(result, dict) and result.get("found"):
+                    if apply_option(result):
+                        diagnostic["attempts"].append({"strategy": current_strategy, "option": result.get("text")})
+                        return True
+                    return False
+            diagnostic["attempts"].append({"strategy": current_strategy, "reason": "not_found"})
+            return False
 
+        def forced_coord_click(attempt_index: int) -> bool:
+            """(c) physical click on the visible bounding box of the target."""
+            if not prepare_combobox(attempt_index):
+                return False
+            # Walk a little and look for the option with its own coordinates.
+            for scan in range(12):
+                result = evaluate_option(240, scan == 0)
+                record_candidates(result)
+                if isinstance(result, dict) and result.get("found"):
+                    if apply_option(result):
+                        diagnostic["attempts"].append({"strategy": current_strategy, "option": result.get("text")})
+                        return True
+                    return False
+                if isinstance(result, dict) and result.get("atEnd"):
+                    break
+                self._sleep_for(0.3)
+            diagnostic["attempts"].append({"strategy": current_strategy, "reason": "not_found"})
+            return False
+
+        def reopen_verify(attempt_index: int) -> bool:
+            """(d) only success when the combobox shows the target after reopening."""
+            if trigger_confirms():
+                return True
+            close_open_menu()
+            if not prepare_combobox(attempt_index):
+                return False
+            for scan in range(24):
+                result = evaluate_option(360, scan == 0)
+                if result is not None and not isinstance(result, dict):
+                    return False
+                record_candidates(result)
+                if isinstance(result, dict) and result.get("found"):
+                    hit = result
+                    if apply_option(hit):
+                        diagnostic["attempts"].append({"strategy": current_strategy, "option": hit.get("text")})
+                        return True
+                    # Closed without applying: reopen and repeat.
+                    self._sleep_for(0.4)
+                    if trigger_confirms():
+                        return True
+                    close_open_menu()
+                    if not prepare_combobox(attempt_index):
+                        return False
+                    continue
+                menu = result.get("menu") if isinstance(result, dict) else None
+                if not isinstance(menu, dict):
+                    if not prepare_combobox(attempt_index):
+                        return False
+                    continue
+                if isinstance(result, dict) and result.get("atEnd"):
+                    break
+                self._sleep_for(0.3)
+            diagnostic["attempts"].append({"strategy": current_strategy, "reason": "not_found"})
+            return False
+
+        strategies = {
+            "real_container_scroll": real_container_scroll,
+            "pagedown_end_sweep": pagedown_end_sweep,
+            "forced_coord_click": forced_coord_click,
+            "reopen_verify": reopen_verify,
+        }
         preferred = self.load_default_category_strategy()
         order = [preferred] + [name for name in self.CATEGORY_STRATEGIES if name != preferred]
         for strategy in order:
-            for attempt in range(max(1, int(budget))):
+            current_strategy = strategy
+            for attempt in range(budget):
                 if js_unsupported:
                     return None  # type: ignore[return-value]
                 if self._aborted():
                     break
-                if try_strategy(strategy, attempt):
+                if strategies[strategy](attempt):
                     self.save_default_category_strategy(strategy)
                     self._last_choice_variant = "click_mouse_click"
                     self._log_choice_variant(
@@ -2056,7 +2234,6 @@ class MarketplaceFlowRunner:
                     return True
                 if js_unsupported:
                     return None  # type: ignore[return-value]
-                # Close the listbox for the next clean reopen (never Escape).
                 close_open_menu()
                 self._sleep_for(0.4)
             diagnostic["attempts"].append({"strategy": strategy, "reason": "failed"})
