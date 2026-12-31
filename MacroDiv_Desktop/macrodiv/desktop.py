@@ -762,13 +762,18 @@ class DesktopAPI:
             for row in entries
         )
         failed = bool(entries) and str(entries[-1].get("status") or "").lower() == "falha"
+        # The form tab is always kept on screen after a failed item (the user
+        # can retry from it), but the automatic "limpeza" record belongs only
+        # to interruptions/unknown outcomes: an intermediate field failure
+        # (sale_field_missing, item_form_not_ready, ...) must not be reported
+        # as a cleanup of the whole flow.
         keep_open = bool(failure is not None or stopped or uncertain or in_flight or failed)
-        if keep_open:
+        cleanup_required = bool(failure is not None or stopped or uncertain or in_flight)
+        if cleanup_required:
             reason = (
                 "operacao_interrompida" if stopped
                 else "excecao_no_fluxo" if failure is not None
-                else "confirmacao_pendente" if uncertain or in_flight
-                else "fluxo_incompleto"
+                else "confirmacao_pendente"
             )
             active_url = ""
             for candidate in targets:
@@ -779,9 +784,15 @@ class DesktopAPI:
                 except Exception:
                     active_url = ""
                 break
+            # The record carries the real position/strategy of the last entry
+            # instead of the default attempt=1, so the log no longer shows every
+            # tab event as the first attempt of the batch.
+            last_entry = entries[-1] if entries else {}
             try:
                 self.logs.record(
                     "marketplace_tabs", "limpeza",
+                    attempt=last_entry.get("item", len(entries) or 1),
+                    strategy=last_entry.get("strategy"),
                     reason=reason, error=str(failure) if failure is not None else None,
                     url=active_url or None, tabs_kept=len(targets),
                     detail="A guia do formulário foi mantida aberta; nenhuma limpeza da aba ativa foi feita.",

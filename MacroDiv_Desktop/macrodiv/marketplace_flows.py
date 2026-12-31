@@ -490,7 +490,9 @@ class MarketplaceFlowRunner:
         )
         found: list[Any] = []
         seen_keys: set[str] = set()
-        scopes = [item for item in (scope, page) if item is not None]
+        # The floating listbox/portal is rendered at the end of <body>, outside
+        # the dialog scope, so the page is scanned BEFORE the narrow scope.
+        scopes = [item for item in (page, scope) if item is not None]
         for container in scopes:
             for selector in selectors:
                 try:
@@ -511,6 +513,32 @@ class MarketplaceFlowRunner:
                         found.append(option)
                     except Exception:
                         continue
+        if not found:
+            # Last resort for portals that React mounts under a bare div with no
+            # ARIA role at all: re-map them through DOM indices on every cycle.
+            for selector in (
+                '[role="listbox"] li',
+                'div[role="listbox"] div[role="option"]',
+                'div[aria-label*="sugest" i] li',
+                'div[aria-label*="option" i] li',
+            ):
+                try:
+                    locator = page.locator(selector)
+                    count = min(self._count(locator), 20)
+                except Exception:
+                    continue
+                for index in range(count):
+                    try:
+                        option = locator.nth(index)
+                        if not option.is_visible():
+                            continue
+                        if not self._choice_key(self._text_of(option)):
+                            continue
+                        found.append(option)
+                    except Exception:
+                        continue
+                if found:
+                    break
         return found
 
     def _page_is_closed(self, page: Any) -> bool:
@@ -1191,12 +1219,131 @@ class MarketplaceFlowRunner:
                 pass
         return bool(shown and (shown == wanted or wanted in shown or shown in wanted))
 
+    def _direct_click_trigger(self, page: Any, trigger: Any) -> bool:
+        """Bring the tab to front, scroll the trigger into view and click it.
+
+        Native click first; only when Playwright refuses (element covered by an
+        overlay, detached node) a forced click is used.  No Escape, ever.
+        """
+        if trigger is None:
+            return False
+        try:
+            bring = getattr(page, "bring_to_front", None)
+            if callable(bring):
+                bring()
+        except Exception:
+            pass
+        scrolled = False
+        try:
+            scroll = getattr(trigger, "scroll_into_view_if_needed", None)
+            if callable(scroll):
+                scroll(timeout=3000)
+                scrolled = True
+        except Exception:
+            scrolled = False
+        if not scrolled:
+            try:
+                page.evaluate("(element) => element.scrollIntoView({block: 'center'})", trigger)
+            except Exception:
+                pass
+        try:
+            trigger.click(timeout=4000)
+            return True
+        except Exception:
+            pass
+        try:
+            trigger.click(timeout=4000, force=True)
+            return True
+        except Exception:
+            return False
+
+    def _marketplace_select_choice(
+        self,
+        page: Any,
+        scope: Any,
+        labels: Sequence[str],
+        option_text: str,
+    ) -> bool:
+        """Categoria/Condicao on the Marketplace tab: direct click + confirmation.
+
+        No blocking retry rule: the trigger is clicked natively (forced only if
+        Playwright refuses), the listbox/portal is re-mapped in short cycles up
+        to 3 s, the matching option is clicked and the value is confirmed on the
+        trigger before advancing.  Escape is never pressed.
+        """
+        if not str(option_text or "").strip():
+            return True
+        wanted = self._choice_key(option_text)
+        for label in labels:
+            try:
+                native = scope.locator(f'select[aria-label*="{label}" i], label:has-text("{label}") select')
+                for index in range(min(self._count(native), 10)):
+                    select = native.nth(index)
+                    if not select.is_visible():
+                        continue
+                    try:
+                        select.select_option(label=option_text, timeout=3000)
+                        if self._native_select_matches(select, wanted):
+                            return True
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        for label in labels:
+            try:
+                trigger = self._first_visible(scope, (
+                    f'[role="combobox"][aria-label*="{label}" i]',
+                    f'label:has-text("{label}") [role="combobox"]',
+                    f'div[role="button"]:has-text("{label}")',
+                    f'button:has-text("{label}")',
+                    f'[role="button"][aria-label*="{label}" i]',
+                ))
+                if trigger is None:
+                    continue
+                shown_before = self._choice_key(self._text_of(trigger))
+                if self._trigger_matches(trigger, wanted):
+                    return True
+                if not self._direct_click_trigger(page, trigger):
+                    continue
+                candidates = self._poll_until(
+                    lambda: self._combobox_options_ready(page, scope, (label,)),
+                    3.0, 0.3,
+                ) or []
+                exact = [option for text, option in candidates if text == wanted]
+                if not exact and wanted in ("novo", "new"):
+                    exact = [option for text, option in candidates if text.startswith(wanted)]
+                partial = [
+                    option for text, option in candidates
+                    if text != wanted and (wanted in text or text in wanted)
+                ]
+                for option in exact + partial:
+                    if self._direct_click_trigger(page, option):
+                        self._sleep_for(0.4)
+                        if self._choice_applied(trigger, wanted, shown_before):
+                            return True
+                        if not self._trigger_text_available(trigger):
+                            return True
+                        continue
+                # Never press Escape: a neutral click on the form background
+                # closes the floating listbox without closing the modal.
+                try:
+                    page.mouse.click(5, 5)
+                except Exception:
+                    pass
+            except Exception:
+                continue
+        return False
+
     def _select_combobox_option(self, page: Any, scope: Any, labels: Sequence[str], option_text: str) -> bool:
         if not str(option_text or "").strip():
             return True
         wanted = self._choice_key(option_text)
         # Try the promoted strategy first, then the remaining variations, so
         # one broken UI path does not stop Category/Condition.
+        if str(getattr(self, "_choice_mode", "") or "") == "marketplace":
+            # Marketplace tab: direct click on the trigger + confirmation, no
+            # blocking retry rule and no Escape.
+            return self._marketplace_select_choice(page, scope, labels, option_text)
         preferred = self._current_strategy
         order = [preferred] + [name for name in self.STRATEGIES if name != preferred]
         for strategy_name in order:
@@ -1259,12 +1406,12 @@ class MarketplaceFlowRunner:
                 if trigger is None:
                     continue
                 shown_before = self._choice_key(self._text_of(trigger))
-                if not self._click(trigger, 4000):
+                if not self._direct_click_trigger(page, trigger):
                     continue
                 # Reactive polling (max 3 s, early exit): re-map the options on
                 # every cycle instead of reading them once after a fixed wait.
                 candidates = self._poll_until(
-                    lambda: self._combobox_options_ready(page, scope),
+                    lambda: self._combobox_options_ready(page, scope, (label,)),
                     3.0, 0.3,
                 ) or []
                 # Prefer the preferred label before a partial match so "Novo"
@@ -1279,7 +1426,7 @@ class MarketplaceFlowRunner:
                     if text != wanted and (wanted in text or text in wanted)
                 ]
                 for option in exact + partial:
-                    if self._click(option, 4000):
+                    if self._direct_click_trigger(page, option):
                         self._sleep_for(0.4)
                         if self._choice_applied(trigger, wanted, shown_before):
                             return True
@@ -1299,8 +1446,18 @@ class MarketplaceFlowRunner:
                 continue
         return False
 
-    def _combobox_options_ready(self, page: Any, scope: Any = None) -> list[Any]:
-        """Return visible (text, option) pairs once at least one is rendered."""
+    def _combobox_options_ready(
+        self,
+        page: Any,
+        scope: Any = None,
+        labels: Sequence[str] | None = None,
+    ) -> list[Any]:
+        """Return visible (text, option) pairs once at least one is rendered.
+
+        ``labels`` are the field labels ("Categoria"/"Condicao"): options of
+        another combobox in the same dialog are skipped when they declare a
+        different aria-label.
+        """
         options = self._visible_options(page, scope)
         if not options:
             return []
@@ -1309,7 +1466,21 @@ class MarketplaceFlowRunner:
         again = self._visible_options(page, scope)
         if not again:
             return []
-        return [(self._choice_key(self._text_of(option)), option) for option in again[:50]]
+        wanted_labels = tuple(self._choice_key(label) for label in (labels or ()) if label)
+        pairs = []
+        for option in again[:50]:
+            text = self._choice_key(self._text_of(option))
+            if not text:
+                continue
+            if wanted_labels:
+                try:
+                    aria = self._choice_key(option.get_attribute("aria-label") or "")
+                except Exception:
+                    aria = ""
+                if aria and not any(label in aria for label in wanted_labels):
+                    continue
+            pairs.append((text, option))
+        return pairs
 
     def _choice_applied(self, trigger: Any, wanted: str, shown_before: str) -> bool:
         """Confirm the dropdown trigger shows the selected option."""
@@ -1419,8 +1590,11 @@ class MarketplaceFlowRunner:
                                     2.0, 0.3,
                                 )
                         if not visible_options:
+                            # Do not abort: another candidate/layout may still
+                            # answer.  The reason is kept so the item result
+                            # explains the failure.
                             self._location_error = "O autocomplete de localização não exibiu opções após 3 segundos."
-                            return False
+                            continue
                         page = self._resolve_active_page(page, context, destination)
                         if self._page_is_closed(page):
                             self._location_error = "A aba do formulário foi fechada durante o autocomplete de localização."
@@ -1603,6 +1777,8 @@ class MarketplaceFlowRunner:
                 '[role="button"]:has-text("Mais detalhes")',
                 'button:has-text("Mais detalhes")',
                 'summary:has-text("Mais detalhes")',
+                'div[role="button"]:has-text("Mais detalhes")',
+                '[aria-expanded="false"]:has-text("Mais detalhes")',
                 '[role="button"]:has-text("More details")',
                 '[role="button"]:has-text("Ver mais")',
             ))
@@ -1711,8 +1887,8 @@ class MarketplaceFlowRunner:
         if page is not original_page and scope is original_page:
             scope = page
         self._selected_options = {}
-        fotos_ok = False
-        for attempt in range(2):
+        fotos_ok = bool((options or {}).get("skip_upload", False))
+        for attempt in range(0 if fotos_ok else 2):
             if self._aborted():
                 break
             try:
@@ -1753,6 +1929,8 @@ class MarketplaceFlowRunner:
         # Category and Condition: both confirmed before Location, in the DOM
         # order.  Category is optional when the modal does not render it.
         category_required = True if options is None else bool(options.get("category_required", True))
+        previous_choice_mode = getattr(self, "_choice_mode", "")
+        self._choice_mode = "marketplace" if category_required else ""
         choice_fields = []
         if category_required or self._first_visible(scope, self._choice_trigger_selectors(("Categoria", "Category"))) is not None:
             choice_fields.append(("cat", ("Categoria", "Category"), item.categoria))
@@ -1789,6 +1967,7 @@ class MarketplaceFlowRunner:
                     self._selected_options["condicao"] = value
         category_ok = bool(selected.get("cat")) if "cat" in selected else (not category_required)
         condition_ok = bool(selected.get("cond"))
+        self._choice_mode = previous_choice_mode
         self._location_error = None
         try:
             if _accepts_extra_context(self._fill_location_autocomplete):
@@ -2054,6 +2233,29 @@ class MarketplaceFlowRunner:
                     self._checkpoint(submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL, "local_ok")
                 missing = self._missing_fields(checks, item, "marketplace")
                 if missing:
+                    # Marketplace tab: no blocking retry rule and no batch
+                    # abort.  The fields that failed are re-asked once with a
+                    # fresh scroll/remap (never a page.reload) before the item
+                    # is reported as failed and the batch moves on.
+                    self._log(self._base_record(submission_id, "etapa", index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL) | {
+                        "error": None, "reason": "campos_retentativa",
+                        "retry": 1, "missing": list(missing),
+                        "checks": {key: bool(value) for key, value in checks.items()},
+                    })
+                    self._smooth_scroll(page, page, steps=3)
+                    self._expand_details(page)
+                    self._sleep_for(0.6)
+                    page = self._resolve_active_page(page, context, MARKETPLACE_URL)
+                    if self._page_blocked(page):
+                        page, _ = self._ensure_live_page(page, context, MARKETPLACE_URL)
+                    retry_checks = self._fill_item_fields(
+                        page, page, item, options={"skip_upload": bool(checks.get("fotos_ok"))},
+                    )
+                    for key, value in retry_checks.items():
+                        if value:
+                            checks[key] = True
+                    missing = self._missing_fields(checks, item, "marketplace")
+                if missing:
                     reason, error = self._field_failure(missing)
                     self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
                                  status="falha", reason=reason, error=error,
@@ -2229,8 +2431,14 @@ class MarketplaceFlowRunner:
     _GROUP_SALE_TYPE_SELECTORS = (
         '[role="dialog"] [role="button"]:has-text("Item para venda")',
         '[role="dialog"] button:has-text("Item para venda")',
+        '[role="dialog"] [role="radio"]:has-text("Item para venda")',
+        '[role="dialog"] [role="checkbox"]:has-text("Item para venda")',
+        '[role="dialog"] label:has-text("Item para venda")',
+        '[role="dialog"] a:has-text("Item para venda")',
         '[role="button"]:has-text("Item para venda")',
         'button:has-text("Item para venda")',
+        '[role="radio"]:has-text("Item para venda")',
+        'label:has-text("Item para venda")',
     )
 
     _GROUP_SALE_TYPE_TEXTS = (
@@ -2281,22 +2489,50 @@ class MarketplaceFlowRunner:
             return True
         return "fotos" in text and ("titulo" in text or "preco" in text)
 
-    def _wait_group_item_form(self, page: Any, seconds: float = 8.0, require_change: bool = False) -> bool:
-        """Wait for the real 'Item para venda' form to be visible and active.
+    _GROUP_FORM_FIELD_SELECTORS = (
+        'label:has-text("Título")',
+        'label:has-text("Título do item")',
+        'label:has-text("Preço")',
+        'label:has-text("Condição")',
+        'input[type="file"]',
+        '[role="button"]:has-text("Mais detalhes")',
+        'button:has-text("Mais detalhes")',
+        'div[role="button"]:has-text("Adicionar fotos")',
+    )
 
-        The chooser modal is not the form: only the presence of the photo
-        input/counter or the Título/Preço/Condição fields counts as ready.
-        With ``require_change`` the result is accepted only after the buttons
-        of the chooser leave the screen (used to notice the modal closing).
+    def _group_form_fields_visible(self, scope: Any) -> bool:
+        """True when the active scope really renders the item form fields."""
+        for selector in self._GROUP_FORM_FIELD_SELECTORS:
+            if self._first_visible(scope, (selector,)) is not None:
+                return True
+        return False
+
+    def _wait_group_item_form(self, page: Any, seconds: float = 8.0, require_change: bool = False) -> bool:
+        """Wait for the real 'Item para venda' form inside the active dialog.
+
+        The chooser modal is not the form: only the photo input/counter or the
+        Titulo/Preco/Condicao fields inside the ACTIVE dialog count as ready.
+        The dialog is re-mapped on every cycle, so a modal that mounts late (or
+        that replaced the chooser) is picked up instead of checking the removed
+        node.  With ``require_change`` the chooser options must be gone from
+        that same scope; the words "Item para venda" inside the form header no
+        longer block the check.
         """
         def condition() -> bool:
-            if not self._group_item_form_visible(page):
+            dialog = self._item_form_dialog(page)
+            scope = dialog if dialog is not None else page
+            chooser_visible = self._first_visible(scope, self._GROUP_SALE_TYPE_SELECTORS) is not None
+            if require_change and chooser_visible:
                 return False
-            if require_change and self._first_visible(page, self._GROUP_SALE_TYPE_SELECTORS) is not None:
+            if self._group_form_fields_visible(scope):
+                return True
+            if chooser_visible:
                 return False
-            return True
+            # Fallback for layouts whose fields are not matched by selectors
+            # (the chooser options must be gone before it is trusted).
+            return self._group_item_form_visible(page)
 
-        return self._wait_until(condition, seconds, interval=0.6)
+        return self._wait_until(condition, seconds, interval=0.4)
 
     def _scroll_group_page(self, page: Any, steps: int = 2) -> None:
         """Bounded scroll so below-the-fold openers become visible.
@@ -2554,6 +2790,9 @@ class MarketplaceFlowRunner:
                     sale_type = self._first_visible(page, (
                         '[role="dialog"] [role="button"]:has-text("Item para venda")',
                         '[role="dialog"] button:has-text("Item para venda")',
+                        '[role="dialog"] [role="radio"]:has-text("Item para venda")',
+                        '[role="dialog"] [role="checkbox"]:has-text("Item para venda")',
+                        '[role="dialog"] label:has-text("Item para venda")',
                         '[role="button"]:has-text("Item para venda")',
                     ))
                     if sale_type is None:
@@ -2587,9 +2826,12 @@ class MarketplaceFlowRunner:
                                 sale_type = self._first_visible(page, (
                                     '[role="dialog"] [role="button"]:has-text("Item para venda")',
                                     '[role="dialog"] button:has-text("Item para venda")',
+                                    '[role="dialog"] [role="radio"]:has-text("Item para venda")',
+                                    '[role="dialog"] [role="checkbox"]:has-text("Item para venda")',
+                                    '[role="dialog"] label:has-text("Item para venda")',
                                     '[role="button"]:has-text("Item para venda")',
                                 ))
-                            if sale_type is not None and self._click(sale_type, 6000):
+                            if sale_type is not None and self._direct_click_trigger(page, sale_type):
                                 selected = True
                                 break
                             self._scroll_group_page(page)
@@ -2605,11 +2847,26 @@ class MarketplaceFlowRunner:
                         self._group_sale_unsupported(results, submission_id, index, destination, page,
                                                      "O grupo não apresentou Item para venda/Criar novo classificado.")
                         continue
-                    # Only continue once the real item form is visible and active.
+                    # Only continue once the real item form is visible and
+                    # active inside the dialog.  The dialog is re-mapped on
+                    # every cycle; when it still is not ready the chooser
+                    # option is clicked once more before giving up.
                     form_ready = self._wait_group_item_form(page, 10.0, require_change=True)
                     if not form_ready:
+                        page = self._resume_form_page(page, context, destination)
+                        retry_scope = self._item_form_dialog(page) or page
+                        retry_type = self._first_visible(retry_scope, self._GROUP_SALE_TYPE_SELECTORS)
+                        if retry_type is not None and self._direct_click_trigger(page, retry_type):
+                            form_ready = self._wait_group_item_form(page, 8.0, require_change=True)
+                    if not form_ready:
+                        form_ready = self._wait_group_item_form(page, 6.0, require_change=False)
+                    if not form_ready:
                         self._log(self._base_record(submission_id, "etapa", index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination) | {
-                            "error": "O formulário Item para venda não ficou ativo.", "reason": "item_form_not_ready",
+                            "error": "O formulário Item para venda não ficou ativo.",
+                            "reason": "item_form_not_ready",
+                            "diagnosis": self._diagnose_group_stall(
+                                page, self._item_form_dialog(page) or page, {}, item,
+                            ),
                         })
                         self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
                                      status="falha", reason="composer_open_timeout_error", error="O formulário Item para venda não ficou visível após o modal de tipo.")
@@ -2658,7 +2915,10 @@ class MarketplaceFlowRunner:
                         dialog = new_dialog
                         form_scope = dialog
                     self._sleep_for(1.0)
-                    retry_checks = self._fill_item_fields(page, form_scope, item, options={"category_required": False})
+                    retry_checks = self._fill_item_fields(
+                        page, form_scope, item,
+                        options={"category_required": False, "skip_upload": bool(checks.get("fotos_ok"))},
+                    )
                     for key, value in retry_checks.items():
                         if value:
                             checks[key] = True

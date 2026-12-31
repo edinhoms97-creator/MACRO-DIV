@@ -241,6 +241,32 @@ class MarketplaceExecutionTests(unittest.TestCase):
         log = (Path(self.temporary.name) / "envios.jsonl").read_text(encoding="utf-8")
         self.assertIn('"reason": "posted_group_sale_item"', log)
 
+    def test_marketplace_field_failure_retries_the_form_and_never_reloads(self):
+        form_calls = []
+        original_fill = ExecutionRunner._fill_item_fields
+
+        def flaky_fill(self, page, scope, item, **kwargs):
+            form_calls.append(dict(kwargs.get("options") or {}))
+            checks = original_fill(self, page, scope, item, **kwargs)
+            if len(form_calls) == 1:
+                checks["cat_ok"] = False
+                checks["cond_ok"] = False
+            return checks
+
+        self.runner._fill_item_fields = flaky_fill.__get__(self.runner, ExecutionRunner)
+        results = self.runner.publicar_marketplace_item_lote(self.page, [self.item], quantidade=1)
+        self.assertEqual(results[0]["status"], "sucesso")
+        self.assertEqual(results[0]["reason"], "posted_marketplace_item")
+        # Two fill passes: the failed one and the retry with the same photos.
+        self.assertEqual(len(form_calls), 2)
+        self.assertEqual(form_calls[1].get("skip_upload"), True)
+        # The retry takes the direct Category/Condition path (marketplace mode)
+        # and never reloads the page.
+        self.assertEqual(self.page.goto_calls, [MARKETPLACE_URL])
+        log = (Path(self.temporary.name) / "envios.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"reason": "campos_retentativa"', log)
+        self.assertNotIn('"reason": "sale_field_missing"', log)
+
     def test_location_failure_is_logged_and_next_item_continues(self):
         class LocationFailureRunner(ExecutionRunner):
             def _fill_item_fields(self, page, scope, item, **kwargs):
@@ -557,10 +583,16 @@ class MarketplaceExecutionTests(unittest.TestCase):
                         "mode": "marketplace", "items": [], "quantity": 1, "rotation": "sequential",
                     }, threading.Event())
                 # A failure after the form was filled keeps the tab alive so
-                # the user can retry, and the reason is recorded first.
+                # the user can retry, but an intermediate field failure
+                # (advance_timeout, sale_field_missing, item_form_not_ready)
+                # is no longer reported as a cleanup of the whole flow.
                 self.assertFalse(service.context.page.closed)
-                log = Path(api.logs.jsonl_path).read_text(encoding="utf-8")
-                self.assertIn('"reason": "fluxo_incompleto"', log)
+                log_path = Path(api.logs.jsonl_path)
+                log = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+                # Intermediate field failures no longer trigger the automatic
+                # "limpeza" (fluxo_incompleto) record.
+                self.assertNotIn('"reason": "fluxo_incompleto"', log)
+                self.assertNotIn('"event": "limpeza"', log)
             finally:
                 api.close()
 

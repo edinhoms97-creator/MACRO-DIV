@@ -959,6 +959,117 @@ class MarketplaceFlowTests(unittest.TestCase):
         self.assertEqual(runner._diagnose_group_stall(blank, BlankPage(), {}, self.item()), "dialog_scope_mismatch")
         self.assertEqual(runner._diagnose_group_stall(page, BlankPage(), {}, self.item()), "dialog_scope_mismatch")
 
+    def test_direct_trigger_click_uses_native_then_forced_only_on_failure(self):
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        calls = []
+
+        class Page:
+            def __init__(self):
+                self.front = 0
+
+            def bring_to_front(self):
+                self.front += 1
+
+        class Trigger:
+            def __init__(self, fail_native):
+                self.fail_native = fail_native
+                self.scrolled = 0
+                self.clicks = []
+
+            def scroll_into_view_if_needed(self, **_kwargs):
+                self.scrolled += 1
+
+            def click(self, **kwargs):
+                self.clicks.append(bool(kwargs.get("force")))
+                calls.append(kwargs)
+                if self.fail_native and not kwargs.get("force"):
+                    raise RuntimeError("covered by overlay")
+
+        page = Page()
+        native = Trigger(fail_native=False)
+        self.assertTrue(runner._direct_click_trigger(page, native))
+        self.assertEqual(native.scrolled, 1)
+        self.assertEqual(native.clicks, [False])
+        self.assertEqual(page.front, 1)
+
+        # Overlay covering the trigger: native click fails, forced click lands.
+        forced = Trigger(fail_native=True)
+        self.assertTrue(runner._direct_click_trigger(page, forced))
+        self.assertEqual(forced.clicks, [False, True])
+
+    def test_marketplace_choice_clicks_the_trigger_and_confirms_the_value(self):
+        class Clock:
+            def __init__(self):
+                self.value = 0.0
+
+            def monotonic(self):
+                return self.value
+
+            def sleep(self, seconds):
+                self.value += seconds
+
+        class Trigger:
+            def __init__(self):
+                self.text = "Categoria"
+                self.clicks = 0
+
+            def scroll_into_view_if_needed(self, **_kwargs):
+                return None
+
+            def click(self, **_kwargs):
+                self.clicks += 1
+
+            def inner_text(self):
+                return self.text
+
+        class Option:
+            def __init__(self, text, trigger):
+                self.text = text
+                self.trigger = trigger
+                self.clicks = 0
+
+            def is_visible(self):
+                return True
+
+            def inner_text(self):
+                return self.text
+
+            def click(self, **_kwargs):
+                self.clicks += 1
+                self.trigger.text = self.text
+
+        class Options:
+            def __init__(self, items):
+                self.items = items
+
+            def count(self):
+                return len(self.items)
+
+            def nth(self, index):
+                return self.items[index]
+
+        trigger = Trigger()
+        option = Option("Diversos", trigger)
+        page = type("Page", (), {})()
+        page.locator = lambda _selector: Options([option])
+        page.mouse = type("Mouse", (), {"click": lambda self, *_a: None})()
+        page.bring_to_front = lambda: None
+
+        class Scope:
+            def locator(self, _selector):
+                return EmptyLocator()
+
+        clock = Clock()
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=clock.sleep, clock=clock.monotonic)
+        runner._first_visible = lambda _scope, _selectors: trigger
+        self.assertTrue(runner._marketplace_select_choice(page, Scope(), ("Categoria",), "Diversos"))
+        self.assertEqual(trigger.clicks, 1)
+        self.assertEqual(option.clicks, 1)
+        self.assertEqual(trigger.text, "Diversos")
+        # Early exit: the reactive polling does not burn the whole 3 s cap.
+        self.assertLess(clock.value, 3.0)
+
+
 
 if __name__ == "__main__":
     unittest.main()
