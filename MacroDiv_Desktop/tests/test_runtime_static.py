@@ -24,6 +24,17 @@ class RuntimeContractTests(unittest.TestCase):
             self.assertIn(f'<script src="{name}"></script>', html)
         self.assertNotIn('type="module"', html)
 
+    def test_brand_banner_is_extended_and_fully_contained(self):
+        css = (ROOT / 'ui' / 'styles.css').read_text(encoding='utf-8')
+        match = re.search(r'\.brand img\s*\{([^}]*)\}', css)
+        self.assertIsNotNone(match)
+        declarations = match.group(1)
+        for expected in ('width: 100%', 'height: auto', 'aspect-ratio: 2 / 1', 'object-fit: contain'):
+            self.assertIn(expected, declarations)
+        self.assertNotIn('height: 42px', declarations)
+        html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')
+        self.assertIn('alt="Banner Macro Divulgações"', html)
+
     def test_dom_exports_sale_and_common_guards(self):
         source = (ROOT / 'macrodiv' / 'page' / 'dom.js').read_text(encoding='utf-8')
         for name in ('findComposer', 'findSaleRoot', 'findPublish', 'dialogState', 'mediaCounts', 'preflight'):

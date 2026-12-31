@@ -29,8 +29,9 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .hidden { display: none !important; }
 .app-shell { display: grid; grid-template-columns: 238px minmax(0, 1fr); min-height: 100vh; }
 .sidebar { position: sticky; top: 0; height: 100vh; padding: 26px 18px 20px; background: var(--sidebar); color: #fff; display: flex; flex-direction: column; }
-.brand { display: flex; align-items: center; gap: 11px; padding: 0 7px 28px; }
-.brand img { width: 42px; height: 42px; object-fit: contain; border-radius: 10px; background: #fff; }
+.brand { display: grid; gap: 10px; padding: 0 7px 28px; }
+.brand img { display: block; width: 100%; height: auto; aspect-ratio: 2 / 1; object-fit: contain; object-position: center; border-radius: 8px; background: #000; }
+.brand > div { min-width: 0; }
 .brand strong { display: block; font-size: 14px; line-height: 1.25; }
 .brand span { display: block; color: #aeb9d0; font-size: 11px; margin-top: 4px; }
 .nav { display: grid; gap: 7px; }
