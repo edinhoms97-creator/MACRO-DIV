@@ -57,6 +57,7 @@ class DesktopAPI:
         self._marketplace_thread: threading.Thread | None = None
         self._marketplace_stop_event: threading.Event | None = None
         self._marketplace_runner: MarketplaceFlowRunner | None = None
+        self._marketplace_done_items: set[int] = set()
         # pywebview recursively introspects public js_api attributes. Keep only
         # the explicit DesktopAPI methods exposed; never traverse Path or the
         # internal browser/queue/repository object graphs.
@@ -556,6 +557,7 @@ class DesktopAPI:
                     "error": None, "results": [], "mode": prepared["mode"],
                     "operation_id": prepared["operation_id"], "started_at": utc_now(),
                 }
+                self._marketplace_done_items = set()
                 self._marketplace_thread = threading.Thread(
                     target=self._marketplace_worker, args=(prepared, stop_event),
                     name="macrodiv-marketplace-sale", daemon=True,
@@ -600,6 +602,54 @@ class DesktopAPI:
             })
             self._marketplace_operation["results"] = results[-100:]
             self._marketplace_operation["last_event"] = record.get("reason")
+            item = record.get("item")
+            if isinstance(item, int) and item not in self._marketplace_done_items:
+                self._marketplace_done_items.add(item)
+
+    def _pending_sale_results(self, prepared: dict[str, Any], error: str) -> list[dict[str, Any]]:
+        """Items of the batch that never produced a result.
+
+        The runner logs one result per item; on a worker-level failure the
+        remaining items were never started and must not be reported as
+        ``incerto`` (no click happened).  They are logged as
+        ``retentativa_pendente`` so the user can retry only what is left,
+        while ``click_attempted`` stays False so nothing looks uncertain.
+        """
+        mode = prepared.get("mode")
+        strategy = "marketplace_item_batch" if mode == "marketplace" else "group_sale_item"
+        if mode == "marketplace":
+            try:
+                total = min(len(prepared.get("items") or []), int(prepared.get("quantity", 1)))
+            except (TypeError, ValueError):
+                total = len(prepared.get("items") or [])
+            destinations = [MARKETPLACE_URL] * max(0, total)
+        else:
+            destinations = list(prepared.get("group_urls") or [])
+        pending = []
+        for index, destination in enumerate(destinations, start=1):
+            if index in self._marketplace_done_items:
+                continue
+            record = {
+                "submission_id": prepared.get("operation_id"),
+                "attempt": index, "strategy": strategy,
+                "url": destination, "grupo_url": destination,
+                "status": "retentativa_pendente", "reason": "item_pending_retry",
+                "error": error, "click_attempted": False, "click_known": True,
+                "item": index,
+            }
+            try:
+                self.logs.record(
+                    prepared["operation_id"], "resultado",
+                    **{key: value for key, value in record.items() if key != "submission_id"},
+                )
+            except Exception:
+                pass
+            pending.append({
+                "submission_id": prepared.get("operation_id"),
+                "status": "retentativa_pendente", "reason": "item_pending_retry",
+                "error": error, "url": destination, "click_attempted": False,
+            })
+        return pending
 
     def _execute_marketplace_flow(self, service: BrowserService, prepared: dict[str, Any], stop_event: threading.Event):
         context = service._require_context()
@@ -670,11 +720,19 @@ class DesktopAPI:
                 )
             except Exception:
                 pass
+            pending = []
+            try:
+                pending = self._pending_sale_results(prepared, str(exc))
+            except Exception:
+                pending = []
             with self._marketplace_lock:
                 self._marketplace_operation.update({
                     "running": False, "message": "O fluxo de venda foi interrompido sem confirmação.",
                     "error": str(exc), "finished_at": utc_now(),
                 })
+                if pending:
+                    results = list(self._marketplace_operation.get("results") or []) + pending
+                    self._marketplace_operation["results"] = results[-100:]
         finally:
             with self._marketplace_lock:
                 self._marketplace_stop_event = None

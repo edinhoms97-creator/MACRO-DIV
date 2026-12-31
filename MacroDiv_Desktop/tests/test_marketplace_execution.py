@@ -255,5 +255,78 @@ class MarketplaceExecutionTests(unittest.TestCase):
         self.assertEqual(len(self.page.goto_calls), 1)
 
 
+    def test_advance_waits_until_button_is_enabled_before_clicking(self):
+        results = []
+        original_enabled = self.runner._is_final_button_enabled
+
+        def enabled_after_three_reads(locator):
+            if locator is self.page.next_button:
+                results.append(len(results))
+                return len(results) >= 3
+            return original_enabled(locator)
+
+        self.runner._is_final_button_enabled = staticmethod(enabled_after_three_reads)
+        out = self.runner.publicar_marketplace_item_lote(self.page, [self.item], quantidade=1)
+        self.assertEqual(out[0]["status"], "sucesso")
+        # The grey button was polled before the single successful click.
+        self.assertGreaterEqual(len(results), 3)
+        self.assertEqual(self.page.next_button.clicks, 1)
+
+    def test_blank_tab_is_replaced_before_filling_marketplace_form(self):
+        class Context:
+            def __init__(self, blank, live):
+                self.pages = [blank, live]
+                self.new_pages = 0
+
+            def new_page(self):
+                self.new_pages += 1
+                return live
+
+        blank = ExecutionPage()
+        blank.url = "about:blank"
+        blank.stage = "form"
+        live = ExecutionPage()
+        live.goto(MARKETPLACE_URL)
+        live.stage = "form"
+        live.url = MARKETPLACE_URL
+        live.goto_calls.clear()
+        context = Context(blank, live)
+
+        class ScopeAwareRunner(ExecutionRunner):
+            def _first_visible(self, scope, selectors):
+                # The fake follows the page actually passed by the runner.
+                self.page = scope if isinstance(scope, ExecutionPage) else self.page
+                return super()._first_visible(scope, selectors)
+
+            def _page_text(self, page):
+                return page.inner_text("body")
+
+        runner = ScopeAwareRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        runner.page = blank
+        results = runner.publicar_marketplace_item_lote(
+            blank, [self.item], quantidade=1, context=context,
+            interval_min=0, interval_max=0,
+        )
+        self.assertEqual(results[0]["status"], "sucesso")
+        self.assertEqual(live.post_button.clicks, 1)
+        self.assertEqual(blank.post_button.clicks, 0)
+        self.assertEqual(live.goto_calls, [MARKETPLACE_URL])
+
+    def test_about_blank_tab_is_not_treated_as_live(self):
+        blank = ExecutionPage()
+        blank.url = "about:blank"
+        self.assertTrue(self.runner._page_blocked(blank))
+        self.runner.page = blank
+        self.runner._fill_item_fields = lambda page, scope, item, **_kwargs: {
+            name: True for name in (
+                "fotos_ok", "titulo_ok", "preco_ok", "cat_ok", "cond_ok", "desc_ok",
+                "disp_ok", "loc_ok", "public_ok", "pickup_ok", "delivery_ok",
+            )
+        }
+        results = self.runner.publicar_marketplace_item_lote(blank, [self.item], quantidade=1)
+        self.assertEqual(results[0]["status"], "sucesso")
+        self.assertEqual(blank.next_button.clicks, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

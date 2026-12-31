@@ -528,5 +528,76 @@ class MarketplaceFlowTests(unittest.TestCase):
         self.assertFalse(MarketplaceFlowRunner._is_direct_group_page("https://www.facebook.com/groups/999/", destination))
 
 
+    def test_worker_failure_marks_only_unstarted_items_as_pending_retry(self):
+        class FakeService:
+            class _Context:
+                def __init__(self):
+                    self.page = type("P", (), {"close": lambda self: None})()
+
+                def new_page(self):
+                    return self.page
+
+            def __init__(self):
+                self.context = self._Context()
+
+            def _require_context(self):
+                return self.context
+
+        class ExplodingRunner:
+            def __init__(self, **kwargs):
+                self.on_event = kwargs.get("on_event")
+
+            def publicar_marketplace_item_lote(self, page, items, quantity, rotation):
+                self.on_event({
+                    "event": "resultado", "submission_id": "sub-1", "status": "sucesso",
+                    "reason": "posted_marketplace_item", "click_attempted": True, "item": 1,
+                })
+                raise RuntimeError("runner crashed on item 2")
+
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=ROOT, defer_startup=True)
+            try:
+                prepared = api._prepare_marketplace_operation({
+                    "mode": "marketplace", "quantity": 3, "rotation": "sequential",
+                    "items": [
+                        {"titulo": "A", "preco": "1", "condicao": "good", "categoria": "C",
+                         "descricao": "D", "disponibilidade": "Anunciar como item único",
+                         "localizacao": "São Paulo, SP", "fotos": []},
+                        {"titulo": "B", "preco": "2", "condicao": "good", "categoria": "C",
+                         "descricao": "D", "disponibilidade": "Anunciar como item único",
+                         "localizacao": "São Paulo, SP", "fotos": []},
+                        {"titulo": "C", "preco": "3", "condicao": "good", "categoria": "C",
+                         "descricao": "D", "disponibilidade": "Anunciar como item único",
+                         "localizacao": "São Paulo, SP", "fotos": []},
+                    ],
+                })
+                api._marketplace_operation = {
+                    "running": True, "message": "", "error": None, "results": [],
+                    "mode": "marketplace", "operation_id": prepared["operation_id"],
+                }
+                api._marketplace_done_items = set()
+
+                class FakeBrowser:
+                    def call(self, callback):
+                        return callback(service)
+
+                service = FakeService()
+                with patch("macrodiv.desktop.MarketplaceFlowRunner", ExplodingRunner), \
+                        patch.object(api, "_ensure_browser", return_value=FakeBrowser()):
+                    api._marketplace_worker(prepared, threading.Event())
+                results = api._marketplace_operation["results"]
+                self.assertEqual(results[0]["reason"], "posted_marketplace_item")
+                pending = [row for row in results if row["reason"] == "item_pending_retry"]
+                self.assertEqual(len(pending), 2)
+                self.assertTrue(all(row["status"] == "retentativa_pendente" for row in pending))
+                self.assertTrue(all(row["click_attempted"] is False for row in pending))
+                log = Path(api.logs.jsonl_path).read_text(encoding="utf-8")
+                self.assertIn('"reason": "runner_exception"', log)
+                self.assertIn('"reason": "item_pending_retry"', log)
+                self.assertIn('"status": "incerto"', log)
+            finally:
+                api.close()
+
+
 if __name__ == "__main__":
     unittest.main()
