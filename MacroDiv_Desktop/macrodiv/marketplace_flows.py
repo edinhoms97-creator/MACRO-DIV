@@ -277,6 +277,12 @@ class MarketplaceFlowRunner:
         # Distinct UI strategies tried for dropdowns/details; the one that
         # completes a publication is promoted and saved as the default.
         self._current_strategy: str = "combobox_direct"
+        # Diagnostic: which variant confirmed the last dropdown field
+        # ("role_option" or "keyboard_fallback") and the batch position.
+        self._last_choice_variant: str | None = None
+        self._current_index: int = 1
+        # Fields selected on the current form (values + confirming variant).
+        self._selected_options: Dict[str, Any] = {}
 
     STRATEGY_FILE = "marketplace_strategy.json"
     STRATEGIES = ("combobox_direct", "scroll_retry", "details_fallback")
@@ -1115,6 +1121,10 @@ class MarketplaceFlowRunner:
                 f'label:has-text("{label}") [role="combobox"]',
                 f'div[role="button"]:has-text("{label}")',
                 f'button:has-text("{label}")',
+                # Label-as-trigger variants (some Facebook builds render the
+                # field as a <label> wrapper with aria-label, not a combobox).
+                f'label[aria-label*="{label}" i]',
+                f'label:has-text("{label}")',
                 f'select[aria-label*="{label}" i]',
                 f'label:has-text("{label}") select',
             ))
@@ -1219,11 +1229,13 @@ class MarketplaceFlowRunner:
                 pass
         return bool(shown and (shown == wanted or wanted in shown or shown in wanted))
 
-    def _direct_click_trigger(self, page: Any, trigger: Any) -> bool:
+    def _direct_click_trigger(self, page: Any, trigger: Any, force: bool = False) -> bool:
         """Bring the tab to front, scroll the trigger into view and click it.
 
         Native click first; only when Playwright refuses (element covered by an
-        overlay, detached node) a forced click is used.  No Escape, ever.
+        overlay, detached node) a forced click is used.  With ``force=True``
+        the forced click is used straight away (marketplace retry pass).  No
+        Escape, ever.
         """
         if trigger is None:
             return False
@@ -1246,16 +1258,100 @@ class MarketplaceFlowRunner:
                 page.evaluate("(element) => element.scrollIntoView({block: 'center'})", trigger)
             except Exception:
                 pass
-        try:
-            trigger.click(timeout=4000)
-            return True
-        except Exception:
-            pass
+        if not force:
+            try:
+                trigger.click(timeout=4000)
+                return True
+            except Exception:
+                pass
         try:
             trigger.click(timeout=4000, force=True)
             return True
         except Exception:
             return False
+
+    @staticmethod
+    def _field_key(labels: Sequence[str]) -> str:
+        """Stable field name for the diagnostic log (categoria/condicao/...)."""
+        joined = " ".join(str(label or "").lower() for label in labels or ())
+        if "categoria" in joined or "category" in joined:
+            return "categoria"
+        if any(word in joined for word in ("condição", "condicao", "estado", "condition", "state")):
+            return "condicao"
+        if "disponibilidade" in joined or "availability" in joined:
+            return "disponibilidade"
+        first = next((str(label) for label in labels or () if str(label).strip()), "campo")
+        return normalize_text(first).replace(" ", "_") or "campo"
+
+    def _log_choice_variant(
+        self,
+        field_key: str,
+        variant: str,
+        labels: Sequence[str],
+        option_text: str,
+        extra: Dict[str, Any] | None = None,
+    ) -> Dict[str, Any]:
+        """Record which variant confirmed the field (role_option x keyboard)."""
+        record = self._base_record(
+            _new_id(), "campo", int(getattr(self, "_current_index", 1) or 1),
+            self._current_strategy, str(getattr(self, "_flow_destination", "") or ""),
+            str(getattr(self, "_flow_destination", "") or ""),
+        )
+        # ``campo`` is a diagnostic event: it never replaces the ``etapa``
+        # checkpoint of the flow step.
+        record.update({
+            "error": None, "reason": f"{field_key}_{variant}",
+            "campo": field_key, "variante": variant, "opcao": str(option_text),
+            "labels": [str(label) for label in labels or ()],
+        })
+        if extra:
+            record.update(extra)
+        return self._log(record)
+
+    def _keyboard_fallback_choice(
+        self,
+        page: Any,
+        trigger: Any,
+        options: Sequence[tuple[str, Any]],
+        wanted: str,
+        shown_before: str,
+    ) -> bool:
+        """ArrowDown + Enter fallback when no role=option is rendered.
+
+        The listbox may exist visually without ARIA options, so the keyboard is
+        used on the already-focused trigger and the value is confirmed on the
+        trigger before the flow advances.  Escape is never pressed.
+        """
+        texts = [text for text, _option in options or () if text]
+        target = 0
+        for index, text in enumerate(texts):
+            if text == wanted:
+                target = index
+                break
+        else:
+            for index, text in enumerate(texts):
+                if wanted in text or text in wanted:
+                    target = index
+                    break
+        press = None
+        keyboard = getattr(page, "keyboard", None)
+        if keyboard is not None:
+            press = getattr(keyboard, "press", None)
+        if not callable(press):
+            return False
+        try:
+            for _step in range(target + 1):
+                press("ArrowDown")
+                self._sleep_for(0.12)
+            press("Enter")
+        except Exception:
+            return False
+        self._sleep_for(0.4)
+        if self._choice_applied(trigger, wanted, shown_before):
+            return True
+        if not self._trigger_text_available(trigger):
+            return True
+        return bool(self._poll_until(lambda: self._trigger_matches(trigger, wanted), 1.5, 0.25))
 
     def _marketplace_select_choice(
         self,
@@ -1274,6 +1370,8 @@ class MarketplaceFlowRunner:
         if not str(option_text or "").strip():
             return True
         wanted = self._choice_key(option_text)
+        field_key = self._field_key(labels)
+        self._last_choice_variant = None
         for label in labels:
             try:
                 native = scope.locator(f'select[aria-label*="{label}" i], label:has-text("{label}") select')
@@ -1284,6 +1382,8 @@ class MarketplaceFlowRunner:
                     try:
                         select.select_option(label=option_text, timeout=3000)
                         if self._native_select_matches(select, wanted):
+                            self._last_choice_variant = "native_select"
+                            self._log_choice_variant(field_key, "native_select", labels, option_text)
                             return True
                     except Exception:
                         pass
@@ -1297,11 +1397,17 @@ class MarketplaceFlowRunner:
                     f'div[role="button"]:has-text("{label}")',
                     f'button:has-text("{label}")',
                     f'[role="button"][aria-label*="{label}" i]',
+                    # Label-as-trigger variants.
+                    f'label[aria-label*="{label}" i]',
+                    f'label:has-text("{label}")',
                 ))
                 if trigger is None:
                     continue
                 shown_before = self._choice_key(self._text_of(trigger))
                 if self._trigger_matches(trigger, wanted):
+                    self._last_choice_variant = "role_option"
+                    self._log_choice_variant(field_key, "role_option", labels, option_text,
+                                             {"already": True})
                     return True
                 if not self._direct_click_trigger(page, trigger):
                     continue
@@ -1309,6 +1415,26 @@ class MarketplaceFlowRunner:
                     lambda: self._combobox_options_ready(page, scope, (label,)),
                     3.0, 0.3,
                 ) or []
+                if not candidates:
+                    # The listbox did not render role=option inside the cap:
+                    # try one forced click/re-map and, if it still is empty,
+                    # confirm through the keyboard fallback (ArrowDown + Enter).
+                    self._direct_click_trigger(page, trigger, force=True)
+                    candidates = self._poll_until(
+                        lambda: self._combobox_options_ready(page, scope, (label,)),
+                        1.5, 0.3,
+                    ) or []
+                    if not candidates:
+                        self._log_choice_variant(field_key, "keyboard_fallback", labels,
+                                                 option_text, {"options": 0})
+                        if self._keyboard_fallback_choice(page, trigger, (), wanted, shown_before):
+                            self._last_choice_variant = "keyboard_fallback"
+                            return True
+                        try:
+                            page.mouse.click(5, 5)
+                        except Exception:
+                            pass
+                        continue
                 exact = [option for text, option in candidates if text == wanted]
                 if not exact and wanted in ("novo", "new"):
                     exact = [option for text, option in candidates if text.startswith(wanted)]
@@ -1320,10 +1446,29 @@ class MarketplaceFlowRunner:
                     if self._direct_click_trigger(page, option):
                         self._sleep_for(0.4)
                         if self._choice_applied(trigger, wanted, shown_before):
+                            self._last_choice_variant = "role_option"
+                            self._log_choice_variant(
+                                field_key, "role_option", labels, option_text,
+                                {"options": len(candidates), "exact": bool(exact)},
+                            )
                             return True
                         if not self._trigger_text_available(trigger):
+                            self._last_choice_variant = "role_option"
+                            self._log_choice_variant(
+                                field_key, "role_option", labels, option_text,
+                                {"options": len(candidates), "confirmed": False},
+                            )
                             return True
                         continue
+                # Options existed but no click confirmed the value: last chance
+                # with the keyboard fallback before giving up this label.
+                if self._keyboard_fallback_choice(page, trigger, candidates, wanted, shown_before):
+                    self._last_choice_variant = "keyboard_fallback"
+                    self._log_choice_variant(
+                        field_key, "keyboard_fallback", labels, option_text,
+                        {"options": len(candidates), "after_click": True},
+                    )
+                    return True
                 # Never press Escape: a neutral click on the form background
                 # closes the floating listbox without closing the modal.
                 try:
@@ -1425,16 +1570,42 @@ class MarketplaceFlowRunner:
                     option for text, option in candidates
                     if text != wanted and (wanted in text or text in wanted)
                 ]
+                field_key = self._field_key(labels)
+                if not candidates:
+                    # No role=option rendered inside the cap: keyboard fallback
+                    # on the focused trigger, confirmed on the trigger itself.
+                    self._log_choice_variant(field_key, "keyboard_fallback", labels,
+                                             option_text, {"options": 0})
+                    if self._keyboard_fallback_choice(page, trigger, (), wanted, shown_before):
+                        self._last_choice_variant = "keyboard_fallback"
+                        return True
+                    try:
+                        page.mouse.click(5, 5)
+                    except Exception:
+                        pass
+                    continue
                 for option in exact + partial:
                     if self._direct_click_trigger(page, option):
                         self._sleep_for(0.4)
                         if self._choice_applied(trigger, wanted, shown_before):
+                            self._last_choice_variant = "role_option"
+                            self._log_choice_variant(
+                                field_key, "role_option", labels, option_text,
+                                {"options": len(candidates), "exact": bool(exact)},
+                            )
                             return True
                         if not self._trigger_text_available(trigger):
                             return True
                         # Clicked but the control did not show the value: try
                         # the next candidate instead of advancing blindly.
                         continue
+                if self._keyboard_fallback_choice(page, trigger, candidates, wanted, shown_before):
+                    self._last_choice_variant = "keyboard_fallback"
+                    self._log_choice_variant(
+                        field_key, "keyboard_fallback", labels, option_text,
+                        {"options": len(candidates), "after_click": True},
+                    )
+                    return True
                 # Never press Escape: in a Facebook form/dialog it closes the
                 # dialog and drops the user back to about:blank.  A neutral
                 # click on the form background closes the dropdown instead.
@@ -1944,6 +2115,7 @@ class MarketplaceFlowRunner:
                     break
                 ok = self._select_combobox_option(page, scope, labels, value)
                 if ok:
+                    self._selected_options[f"variante_{key}"] = self._last_choice_variant
                     break
                 self._expand_details(scope)
                 self._smooth_scroll(page, scope, steps=2)
@@ -1960,6 +2132,7 @@ class MarketplaceFlowRunner:
             self._expand_details(scope)
             self._smooth_scroll(page, scope, steps=2)
             if self._select_combobox_option(page, scope, labels, value):
+                self._selected_options[f"variante_{key}"] = self._last_choice_variant
                 selected[key] = True
                 if key == "cat":
                     self._selected_options["categoria"] = value
@@ -2146,6 +2319,7 @@ class MarketplaceFlowRunner:
             try:
                 # No rigid 120 s budget: this is a wide safety net for reloads.
                 deadline = self._flow_deadline(budget_seconds_per_item)
+                self._current_index = index
                 self._log(self._base_record(submission_id, "inicio", index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL) | {
                     "error": None, "reason": "preparando",
                     "modal": {"open": False, "closed": True, "count": 0, "reason": "marketplace_page"},
@@ -2259,9 +2433,10 @@ class MarketplaceFlowRunner:
                     reason, error = self._field_failure(missing)
                     self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
                                  status="falha", reason=reason, error=error,
-                                 baseline=checks)
+                                 baseline={**checks, "variantes": dict(self._selected_options)})
                     continue
-                self._checkpoint(submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL, "campos_ok")
+                self._checkpoint(submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL, "campos_ok",
+                                 variantes=dict(self._selected_options))
                 # Marketplace audience is not a group-sale destination. Do not
                 # inherit legacy extra-group selections in this dedicated flow.
                 advance_selectors = (
@@ -2666,6 +2841,7 @@ class MarketplaceFlowRunner:
             item = self._select_items(items, 1, modo_rotacao)[0]
             submission_id = _new_id()
             deadline = self._flow_deadline(budget_seconds_per_group)
+            self._current_index = index
             self._log(self._base_record(submission_id, "inicio", index, "group_sale_item", destination, destination) | {
                 "error": None, "reason": "preparando",
                 "modal": {"open": False, "closed": True, "count": 0, "reason": "not_observed"},

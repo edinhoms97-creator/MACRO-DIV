@@ -1070,6 +1070,144 @@ class MarketplaceFlowTests(unittest.TestCase):
         self.assertLess(clock.value, 3.0)
 
 
+    def test_keyboard_fallback_confirms_condition_and_logs_the_variant(self):
+        class Clock:
+            def __init__(self):
+                self.value = 0.0
+
+            def monotonic(self):
+                return self.value
+
+            def sleep(self, seconds):
+                self.value += seconds
+
+        class Trigger:
+            def __init__(self):
+                self.text = "Condição"
+                self.clicks = 0
+
+            def scroll_into_view_if_needed(self, **_kwargs):
+                return None
+
+            def click(self, **_kwargs):
+                self.clicks += 1
+
+            def inner_text(self):
+                return self.text
+
+        class Keyboard:
+            def __init__(self, trigger):
+                self.trigger = trigger
+                self.pressed = []
+
+            def press(self, key):
+                self.pressed.append(key)
+                if key == "Enter":
+                    self.trigger.text = "Usado - boas condicoes"
+
+        trigger = Trigger()
+        keyboard = Keyboard(trigger)
+        page = type("Page", (), {})()
+        # No role=option anywhere: the listbox never renders ARIA options.
+        page.locator = lambda _selector: type("Empty", (), {
+            "count": lambda self: 0, "nth": lambda self, _i: self,
+            "first": property(lambda self: self), "is_visible": lambda self: False,
+        })()
+        page.keyboard = keyboard
+        page.bring_to_front = lambda: None
+        page.mouse = type("Mouse", (), {"click": lambda self, *_a: None})()
+
+        class Scope:
+            def locator(self, _selector):
+                return EmptyLocator()
+
+        clock = Clock()
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=clock.sleep, clock=clock.monotonic)
+        runner._first_visible = lambda _scope, _selectors: trigger
+        self.assertTrue(runner._marketplace_select_choice(
+            page, Scope(), ("Condição",), "Usado — boas condições",
+        ))
+        self.assertIn("ArrowDown", keyboard.pressed)
+        self.assertIn("Enter", keyboard.pressed)
+        self.assertNotIn("Escape", keyboard.pressed)
+        self.assertEqual(trigger.text, "Usado - boas condicoes")
+        # The reactive polling stops at the 3 s cap before the fallback runs.
+        self.assertGreaterEqual(clock.value, 3.0)
+        log = (Path(self.temporary.name) / "envios.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"event": "campo"', log)
+        self.assertIn('"reason": "condicao_keyboard_fallback"', log)
+        self.assertIn('"variante": "keyboard_fallback"', log)
+        self.assertIn('"campo": "condicao"', log)
+        txt = (Path(self.temporary.name) / "envios.txt").read_text(encoding="utf-8")
+        self.assertIn("reason=condicao_keyboard_fallback", txt)
+
+    def test_role_option_confirmation_is_logged_for_categoria(self):
+        class Trigger:
+            def __init__(self):
+                self.text = "Categoria"
+
+            def scroll_into_view_if_needed(self, **_kwargs):
+                return None
+
+            def click(self, **_kwargs):
+                return None
+
+            def inner_text(self):
+                return self.text
+
+        class Option:
+            def __init__(self, text, trigger):
+                self.text = text
+                self.trigger = trigger
+
+            def is_visible(self):
+                return True
+
+            def inner_text(self):
+                return self.text
+
+            def click(self, **_kwargs):
+                self.trigger.text = self.text
+
+        class Options:
+            def __init__(self, items):
+                self.items = items
+
+            def count(self):
+                return len(self.items)
+
+            def nth(self, index):
+                return self.items[index]
+
+        trigger = Trigger()
+        option = Option("Diversos", trigger)
+        page = type("Page", (), {})()
+        page.locator = lambda _selector: Options([option])
+        page.bring_to_front = lambda: None
+        page.mouse = type("Mouse", (), {"click": lambda self, *_a: None})()
+
+        class Scope:
+            def locator(self, _selector):
+                return EmptyLocator()
+
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        runner._first_visible = lambda _scope, _selectors: trigger
+        self.assertTrue(runner._marketplace_select_choice(page, Scope(), ("Categoria",), "Diversos"))
+        log = (Path(self.temporary.name) / "envios.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"reason": "categoria_role_option"', log)
+        self.assertIn('"variante": "role_option"', log)
+        self.assertIn('"campo": "categoria"', log)
+
+    def test_label_triggers_are_accepted_alternatives_for_categoria_and_condicao(self):
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        selectors = runner._choice_trigger_selectors(("Categoria",))
+        self.assertIn('label:has-text("Categoria")', selectors)
+        self.assertIn('label[aria-label*="Categoria" i]', selectors)
+        self.assertNotIn("Escape", " ".join(selectors))
+        selectors = runner._choice_trigger_selectors(("Condição", "Estado", "Condition"))
+        self.assertIn('label:has-text("Condição")', selectors)
+        self.assertIn('label[aria-label*="Condição" i]', selectors)
+
 
 if __name__ == "__main__":
     unittest.main()
