@@ -334,7 +334,33 @@ class MarketplaceExecutionTests(unittest.TestCase):
         self.assertEqual(blank.next_button.clicks, 1)
 
 
-    def test_fresh_tab_starting_on_about_blank_is_navigated_and_used(self):
+    def test_about_blank_tab_is_navigated_in_place_without_duplicate(self):
+        class Context:
+            def __init__(self):
+                self.pages = []
+                self.new_page_calls = 0
+
+            def new_page(self):
+                self.new_page_calls += 1
+                fresh = ExecutionPage()
+                fresh.url = "about:blank"
+                self.pages.append(fresh)
+                return fresh
+
+        context = Context()
+        parked = ExecutionPage()
+        parked.url = "about:blank"
+        context.pages.append(parked)
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        page, recovered = runner._ensure_live_page(parked, context, MARKETPLACE_URL)
+        self.assertTrue(recovered)
+        # The open about:blank tab is reused (navigated), never duplicated.
+        self.assertIs(page, parked)
+        self.assertEqual(parked.url, MARKETPLACE_URL)
+        self.assertEqual(parked.goto_calls, [MARKETPLACE_URL])
+        self.assertEqual(context.new_page_calls, 0)
+
+    def test_closed_tab_gets_a_fresh_tab_navigated_before_use(self):
         class Context:
             def __init__(self):
                 self.pages = []
@@ -350,14 +376,16 @@ class MarketplaceExecutionTests(unittest.TestCase):
         context = Context()
         dead = ExecutionPage()
         dead.url = "about:blank"
+        dead.is_closed = lambda: True
         context.pages.append(dead)
         runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
         page, recovered = runner._ensure_live_page(dead, context, MARKETPLACE_URL)
         self.assertTrue(recovered)
         self.assertIsNot(page, dead)
+        self.assertEqual(context.new_page_calls, 1)
+        # The replacement tab is navigated before being handed to the caller.
         self.assertEqual(page.url, MARKETPLACE_URL)
         self.assertEqual(page.goto_calls, [MARKETPLACE_URL])
-        self.assertEqual(context.new_page_calls, 1)
 
     def test_unrelated_tab_is_never_adopted_as_the_form_tab(self):
         class Context:
@@ -433,6 +461,133 @@ class MarketplaceExecutionTests(unittest.TestCase):
                 self.assertTrue(service.context.page.closed)
                 self.assertFalse(service.context.personal.closed)
                 self.assertTrue(created_replacement["page"].closed)
+            finally:
+                api.close()
+
+
+    def test_advance_retries_after_scroll_instead_of_closing_the_tab(self):
+        page = self.page
+        original_click = page.next_button.click
+        attempts = []
+
+        def flaky_click(**_kwargs):
+            attempts.append(len(attempts) + 1)
+            # The first click is ignored by Facebook (tab stays on the form).
+            if len(attempts) >= 2:
+                original_click(**_kwargs)
+
+        page.next_button.click = flaky_click
+        results = self.runner.publicar_marketplace_item_lote(page, [self.item], quantidade=1)
+        self.assertEqual(results[0]["status"], "sucesso")
+        self.assertEqual(results[0]["reason"], "posted_marketplace_item")
+        self.assertEqual(len(attempts), 2)
+        self.assertFalse(page.next_button.clicks == 0)
+        log = (Path(self.temporary.name) / "envios.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"reason": "avancar_ok"', log)
+
+    def test_failed_advance_keeps_the_form_tab_open_and_logs_the_reason(self):
+        class FakePage:
+            def __init__(self):
+                self.closed = False
+                self.url = MARKETPLACE_URL
+
+            def close(self):
+                self.closed = True
+
+            def bring_to_front(self):
+                return None
+
+        class FakeContext:
+            def __init__(self):
+                self.page = FakePage()
+                self.pages = []
+
+            def new_page(self):
+                self.pages.append(self.page)
+                return self.page
+
+        class FakeService:
+            def __init__(self):
+                self.context = FakeContext()
+
+            def _require_context(self):
+                return self.context
+
+        class FailingRunner:
+            def __init__(self, **_kwargs):
+                pass
+
+            def publicar_marketplace_item_lote(self, page, items, quantity, rotation, **kwargs):
+                return [{
+                    "status": "falha", "reason": "advance_timeout",
+                    "error": "Não avançou para a etapa Anunciar nos seus grupos.",
+                    "click_attempted": False, "click_known": True,
+                }]
+
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=ROOT, defer_startup=True)
+            try:
+                service = FakeService()
+                with patch("macrodiv.desktop.MarketplaceFlowRunner", FailingRunner):
+                    api._execute_marketplace_flow(service, {
+                        "mode": "marketplace", "items": [], "quantity": 1, "rotation": "sequential",
+                    }, threading.Event())
+                # A failure after the form was filled keeps the tab alive so
+                # the user can retry, and the reason is recorded first.
+                self.assertFalse(service.context.page.closed)
+                log = Path(api.logs.jsonl_path).read_text(encoding="utf-8")
+                self.assertIn('"reason": "fluxo_incompleto"', log)
+            finally:
+                api.close()
+
+    def test_worker_exception_keeps_the_tab_open_for_inspection(self):
+        class FakePage:
+            def __init__(self):
+                self.closed = False
+                self.url = "https://www.facebook.com/marketplace/create/item/"
+
+            def close(self):
+                self.closed = True
+
+            def bring_to_front(self):
+                return None
+
+        class FakeContext:
+            def __init__(self):
+                self.page = FakePage()
+                self.pages = []
+
+            def new_page(self):
+                self.pages.append(self.page)
+                return self.page
+
+        class FakeService:
+            def __init__(self):
+                self.context = FakeContext()
+
+            def _require_context(self):
+                return self.context
+
+        class ExplodingRunner:
+            def __init__(self, **_kwargs):
+                pass
+
+            def publicar_marketplace_item_lote(self, page, items, quantity, rotation, **kwargs):
+                raise RuntimeError("playwright crash after location")
+
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=ROOT, defer_startup=True)
+            try:
+                service = FakeService()
+                with patch("macrodiv.desktop.MarketplaceFlowRunner", ExplodingRunner):
+                    with self.assertRaises(RuntimeError):
+                        api._execute_marketplace_flow(service, {
+                            "mode": "marketplace", "items": [], "quantity": 1, "rotation": "sequential",
+                        }, threading.Event())
+                # The tab is NOT closed when the flow raised mid-way.
+                self.assertFalse(service.context.page.closed)
+                log = Path(api.logs.jsonl_path).read_text(encoding="utf-8")
+                self.assertIn('"reason": "excecao_no_fluxo"', log)
             finally:
                 api.close()
 

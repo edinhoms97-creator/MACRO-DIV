@@ -655,6 +655,8 @@ class DesktopAPI:
         context = service._require_context()
         page = None
         runner = None
+        results = None
+        failure = None
         # Tabs already open before this operation (personal tabs in attach
         # mode) must never be closed here.
         try:
@@ -700,36 +702,112 @@ class DesktopAPI:
             if accepts_keywords or "context" in parameters:
                 kwargs["context"] = context
             if kwargs:
-                return method(*args, **kwargs)
-            return method(*args)
+                results = method(*args, **kwargs)
+            else:
+                results = method(*args)
+            return results
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
-            # The runner may replace the original tab (about:blank/discarded
-            # tab recovery).  Close the original tab AND every tab created
-            # during this operation, so no orphan blank tab is left behind
-            # and the tab actually used is the one closed.
+            # Only close tabs when the flow really finished.  On an exception
+            # or a stop request the tab is kept active (and the reason is
+            # logged) so a publication in transition is not killed mid-flight.
             try:
-                current_pages = list(context.pages)
+                self._finish_marketplace_tabs(
+                    context, baseline_pages, page, results, failure, stop_event.is_set(),
+                )
             except Exception:
-                current_pages = []
-            targets = []
-            if page is not None:
-                targets.append(page)
-            for candidate in current_pages:
-                if any(candidate is base for base in baseline_pages):
-                    continue
-                if any(candidate is target for target in targets):
-                    continue
-                targets.append(candidate)
-            for candidate in targets:
-                try:
-                    candidate.close()
-                except Exception:
-                    # The operation result is already known; a cleanup failure
-                    # must not turn a confirmed publication into a new attempt.
-                    pass
+                pass
             with self._marketplace_lock:
                 if runner is not None and self._marketplace_runner is runner:
                     self._marketplace_runner = None
+
+    def _finish_marketplace_tabs(
+        self,
+        context: Any,
+        baseline_pages: list[Any],
+        page: Any,
+        results: Any,
+        failure: BaseException | None,
+        stopped: bool,
+    ) -> None:
+        """Decide whether the operation tabs can be closed, then close them.
+
+        Tabs created for the operation are closed only when the flow ended on
+        its own (every item confirmed, or an explicit failure result with no
+        in-flight click).  An exception or a stop request leaves the active tab
+        open so the user can see the form; the reason is recorded first.
+        """
+        try:
+            current_pages = list(context.pages)
+        except Exception:
+            current_pages = []
+        targets = []
+        if page is not None:
+            targets.append(page)
+        for candidate in current_pages:
+            if any(candidate is base for base in baseline_pages):
+                continue
+            if any(candidate is target for target in targets):
+                continue
+            targets.append(candidate)
+        if not targets:
+            return
+        rows = list(results or []) if isinstance(results, (list, tuple)) else []
+        entries = [row for row in rows if isinstance(row, dict)]
+        uncertain = any(str(row.get("status") or "").lower() == "incerto" for row in entries)
+        in_flight = any(
+            row.get("click_attempted") and str(row.get("status") or "").lower() != "sucesso"
+            for row in entries
+        )
+        failed = bool(entries) and str(entries[-1].get("status") or "").lower() == "falha"
+        keep_open = bool(failure is not None or stopped or uncertain or in_flight or failed)
+        if keep_open:
+            reason = (
+                "operacao_interrompida" if stopped
+                else "excecao_no_fluxo" if failure is not None
+                else "confirmacao_pendente" if uncertain or in_flight
+                else "fluxo_incompleto"
+            )
+            active_url = ""
+            for candidate in targets:
+                if self._blank_tab(candidate):
+                    continue
+                try:
+                    active_url = str(getattr(candidate, "url", "") or "")
+                except Exception:
+                    active_url = ""
+                break
+            try:
+                self.logs.record(
+                    "marketplace_tabs", "limpeza",
+                    reason=reason, error=str(failure) if failure is not None else None,
+                    url=active_url or None, tabs_kept=len(targets),
+                    detail="A guia do formulário foi mantida aberta; nenhuma limpeza da aba ativa foi feita.",
+                )
+            except Exception:
+                pass
+        # Close only the tabs that are safe to close: everything when the flow
+        # finished cleanly, or only the blank/leftover tabs when the form tab
+        # must stay on screen.
+        for candidate in targets:
+            if keep_open and not self._blank_tab(candidate):
+                continue
+            try:
+                candidate.close()
+            except Exception:
+                # The operation result is already known; a cleanup failure
+                # must not turn a confirmed publication into a new attempt.
+                pass
+
+    @staticmethod
+    def _blank_tab(page: Any) -> bool:
+        try:
+            url = str(getattr(page, "url", "") or "").strip()
+        except Exception:
+            url = ""
+        return url.startswith(("about:", "chrome://newtab"))
 
     def _marketplace_worker(self, prepared: dict[str, Any], stop_event: threading.Event) -> None:
         try:

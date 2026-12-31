@@ -423,9 +423,11 @@ class MarketplaceFlowRunner:
         """Return a live page and whether it still is the requested one.
 
         When the tab is closed/about:blank, reattach to a matching live tab in
-        ``context.pages``; if none exists, open a fresh tab and navigate to the
-        destination.  ``recovered`` is True only in that last case, so the
-        caller knows the form must be filled from scratch.
+        ``context.pages``; if none exists, reuse the tab that is already open
+        (navigating it) or open a fresh tab and navigate to the destination.
+        ``recovered`` is True when the tab had to be navigated, so the caller
+        knows the form must be filled from scratch.  Never open a duplicate
+        blank tab next to an open ``about:blank`` one.
         """
         if not self._page_blocked(page):
             return page, False
@@ -437,6 +439,15 @@ class MarketplaceFlowRunner:
             if candidate is not page and not self._page_blocked(candidate):
                 return candidate, False
         if destination:
+            # The tab may still be open but parked on about:blank.  Navigate it
+            # in place: opening a second tab would leave this one blank.
+            if page is not None and not self._page_is_closed(page):
+                try:
+                    page.goto(destination, wait_until="domcontentloaded", timeout=30000)
+                except Exception:
+                    pass
+                if not self._page_blocked(page):
+                    return page, True
             try:
                 fresh_context = context
                 if fresh_context is None:
@@ -521,6 +532,42 @@ class MarketplaceFlowRunner:
         # Never guess: an unrelated tab (e.g. a personal tab in attach mode)
         # must not be used to fill the form.  Keep the current tab instead;
         # the caller decides between reopening and failing.
+        return page
+
+    def _resume_form_page(
+        self,
+        page: Any,
+        context: Any = None,
+        destination: str | None = None,
+    ) -> Any:
+        """Keep the form tab alive between step retries.
+
+        A click on "Avançar" can leave the tab parked on about:blank for a
+        moment (or closed).  Navigate the same tab back to the destination
+        instead of failing and closing the whole operation.
+        """
+        if context is None:
+            context = self._flow_context
+        if destination is None:
+            destination = self._flow_destination
+        if not self._page_blocked(page):
+            return page
+        if context is None:
+            return page
+        candidate = self._resolve_active_page(page, context, destination)
+        if candidate is not page and not self._page_blocked(candidate):
+            return candidate
+        if destination:
+            try:
+                if not self._page_is_closed(page):
+                    page.goto(destination, wait_until="domcontentloaded", timeout=30000)
+                    if not self._page_blocked(page):
+                        return page
+            except Exception:
+                pass
+            page, _recovered = self._ensure_live_page(page, context, destination)
+            if not self._page_blocked(page):
+                return page
         return page
 
     def _select_items(
@@ -1408,39 +1455,61 @@ class MarketplaceFlowRunner:
                 # The "Avançar" button stays grey until every required field is
                 # committed.  Scroll, wait for it to become enabled and only
                 # click when it really is enabled; never click twice in a row
-                # when the step did not change.
+                # when the step did not change.  A click that does not change
+                # the step is retried after a new scroll instead of aborting.
                 advanced = False
-                advance_missing = False
-                advance_click_failed = False
+                advance_rounds = 0
+                advance_clicks = 0
+                last_advance_error = ""
                 for _round in range(8):
                     if self._aborted():
                         break
+                    advance_rounds += 1
                     self._smooth_scroll(page, page, steps=3)
+                    resume_page = self._resume_form_page(page, context, MARKETPLACE_URL)
+                    if resume_page is not page:
+                        page = resume_page
+                        self._log(self._base_record(submission_id, "etapa", index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL) | {
+                            "error": None, "reason": "advance_tab_resumed",
+                        })
                     next_button = self._first_visible(page, advance_selectors)
                     if next_button is None:
                         next_button = self._wait_for_visible(page, advance_selectors, 6.0, deadline)
                     if next_button is None:
-                        advance_missing = True
-                        break
+                        last_advance_error = "O botão Avançar não foi encontrado."
+                        self._sleep_for(1.0)
+                        continue
                     if not self._is_final_button_enabled(next_button):
                         # Grey button: wait for the pending field to settle.
+                        last_advance_error = "O botão Avançar está desabilitado; aguardando os campos."
                         self._sleep_for(0.8)
                         continue
+                    advance_clicks += 1
                     if not self._click(next_button, 8000):
-                        advance_click_failed = True
-                        break
+                        last_advance_error = "O clique em Avançar não pôde ser concluído."
+                        self._sleep_for(1.0)
+                        continue
                     advanced = self._wait_until(on_audience_step, 4.0)
                     if advanced:
                         break
-                    advance_click_failed = True
+                    last_advance_error = "O clique em Avançar não mudou de etapa."
                     self._sleep_for(1.2)
                 if not advanced:
-                    if advance_missing and not advance_click_failed:
-                        reason, error = "advance_button_missing", "O botão Avançar não foi encontrado."
+                    if advance_rounds and not advance_clicks:
+                        reason = "advance_button_missing"
+                        error = "O botão Avançar não foi encontrado ou permaneceu desabilitado."
                     else:
-                        reason, error = "advance_timeout", "Não avançou para a etapa Anunciar nos seus grupos."
+                        reason = "advance_timeout"
+                        error = "Não avançou para a etapa Anunciar nos seus grupos."
+                    self._log(self._base_record(submission_id, "etapa", index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL) | {
+                        "error": last_advance_error or error, "reason": "advance_retries_exhausted",
+                        "rounds": advance_rounds, "clicks": advance_clicks,
+                    })
                     self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
                                  status="falha", reason=reason, error=error, baseline=checks)
+                    # Keep the tab on screen: the user can retry from the form.
+                    if not self._aborted():
+                        self._sleep_for(2.0)
                     continue
                 self._checkpoint(submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL, "avancar_ok")
 
@@ -1828,27 +1897,47 @@ class MarketplaceFlowRunner:
                 advance = self._first_visible(dialog, advance_selectors)
                 if advance is not None:
                     advanced = False
+                    advance_rounds = 0
+                    advance_clicks = 0
+                    last_advance_error = ""
                     for _round in range(6):
                         if self._aborted():
                             break
+                        advance_rounds += 1
                         self._smooth_scroll(page, dialog or page, steps=2)
+                        page = self._resume_form_page(page, context, destination)
+                        dialog = self._visible_dialog(page) or dialog
                         advance = self._first_visible(dialog, advance_selectors)
                         if advance is None:
                             advance = self._first_visible(page, advance_selectors)
                         if advance is None:
-                            break
+                            last_advance_error = "O botão Avançar do grupo não está visível."
+                            self._sleep_for(1.0)
+                            continue
                         if not self._is_final_button_enabled(advance):
+                            last_advance_error = "O botão Avançar do grupo está desabilitado."
                             self._sleep_for(0.8)
                             continue
+                        advance_clicks += 1
                         if not self._click(advance, 8000):
-                            break
+                            last_advance_error = "O clique em Avançar do grupo não pôde ser concluído."
+                            self._sleep_for(1.0)
+                            continue
                         if self._wait_until(group_review_ready, 4.0):
                             advanced = True
-                        dialog = self._visible_dialog(page) or dialog
-                        break
+                            break
+                        last_advance_error = "O clique em Avançar do grupo não abriu a etapa final."
+                        self._sleep_for(1.2)
                     if not advanced:
+                        self._log(self._base_record(submission_id, "etapa", index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination) | {
+                            "error": last_advance_error or "Não foi possível acionar Avançar no grupo.",
+                            "reason": "advance_retries_exhausted",
+                            "rounds": advance_rounds, "clicks": advance_clicks,
+                        })
                         self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
                                      status="falha", reason="advance_timeout", error="Não foi possível acionar Avançar no grupo.", baseline=checks)
+                        if not self._aborted():
+                            self._sleep_for(2.0)
                         continue
                     self._checkpoint(submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination, "avancar_ok")
                 final_button = self._first_visible(dialog, (
