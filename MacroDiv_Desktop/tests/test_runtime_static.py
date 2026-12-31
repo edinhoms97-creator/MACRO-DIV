@@ -25,14 +25,16 @@ class RuntimeContractTests(unittest.TestCase):
             self.assertIn(f'<script src="{name}"></script>', html)
         self.assertNotIn('type="module"', html)
 
-    def test_brand_uses_official_macro_asset_and_desktop_api_url(self):
+    def test_brand_uses_extended_macro_asset_and_desktop_api_url(self):
         css = (ROOT / 'ui' / 'compat.css').read_text(encoding='utf-8')
         match = re.search(r'#brand-image\s*\{([^}]*)\}', css)
         self.assertIsNotNone(match)
         declarations = match.group(1)
-        for expected in ('width: 100%', 'height: auto', 'aspect-ratio: 1 / 1', 'object-fit: contain'):
+        for expected in ('width: 100%', 'height: auto', 'aspect-ratio: 2 / 1', 'object-fit: contain'):
             self.assertIn(expected, declarations)
+        self.assertNotIn('aspect-ratio: 1 / 1', declarations)
         self.assertNotIn('object-fit: cover', declarations)
+        self.assertIn('flex-direction: column', css)
         html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')
         self.assertIn('id="brand-image" src="assets/Macro.jpg"', html)
         self.assertIn('alt="MACRODIV"', html)
@@ -40,11 +42,11 @@ class RuntimeContractTests(unittest.TestCase):
         self.assertIn('<link rel="stylesheet" href="compat.css" />', html)
         self.assertEqual(
             {path.name for path in (ROOT / 'ui' / 'assets').iterdir() if path.is_file()},
-            {'Macro.jpg', 'app-icon.ico', 'icon-16.png', 'icon-32.png', 'icon-48.png', 'icon-128.png', 'pix-doacao.png'},
+            {'Macro.jpg', 'app-icon.ico', 'icon-16.png', 'icon-32.png', 'icon-48.png', 'icon-128.png', 'pix-doacao.png', 'pix-11913028882.png'},
         )
         self.assertEqual(
             hashlib.sha256((ROOT / 'ui' / 'assets' / 'Macro.jpg').read_bytes()).hexdigest(),
-            'a827dd93fcf1c4d8227d156266ca7561af86c25f44d7c1fa00810f13d2823a6d',
+            'b4f00308cb6ac0cb1b14140b78d62f56db5086c3565564270bd3442c8e0ab420',
         )
 
     def test_logs_screen_has_no_download_controls_or_handlers(self):
@@ -94,6 +96,23 @@ class RuntimeContractTests(unittest.TestCase):
             self.assertIn('src=', script_attributes)
         for demo in ('119130288882', 'C:\\MacroPerfil', '42 grupos ativos', '142 grupos', '2.410 grupos', '24/10/2024', 'Promoção especial desta semana'):
             self.assertNotIn(demo, html)
+
+    def test_support_popup_and_preview_action_layout_are_present(self):
+        html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')
+        message = 'se esse aplicativo te ajuda no dia a dia nas divulgaçoes, copie o pix e contribua. os valores arrecadados ajudam nas melhorias e atualização do app.'
+        self.assertIn(message, html)
+        for element_id in ('support-popup', 'support-popup-qr', 'btn-copy-pix-popup', 'pix-copy-feedback', 'btn-support-continue'):
+            self.assertIn(f'id="{element_id}"', html)
+        self.assertIn('src="assets/pix-11913028882.png"', html)
+        self.assertIn('11913028882', html)
+        footer = re.search(r'<div class="fb-preview-footer".*?</div>', html, re.S)
+        self.assertIsNotNone(footer)
+        for label in ('Curtir', 'Comentar', 'Compartilhar'):
+            self.assertIn(label, footer.group(0))
+        self.assertNotIn('<span>·</span>', footer.group(0))
+        css = (ROOT / 'ui' / 'compat.css').read_text(encoding='utf-8')
+        self.assertIn('grid-template-columns: repeat(3, minmax(0, 1fr))', css)
+        self.assertIn('align-items: center', css)
 
     def test_packaging_and_runtime_resolve_the_new_brand_asset(self):
         import main

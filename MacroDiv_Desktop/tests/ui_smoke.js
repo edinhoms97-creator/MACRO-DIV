@@ -11,6 +11,8 @@ class ClassList {
     if (force) this.values.add(name); else this.values.delete(name);
     return force;
   }
+  add(...names) { names.forEach(name => this.values.add(name)); }
+  remove(...names) { names.forEach(name => this.values.delete(name)); }
 }
 class Element {
   constructor(id = '') {
@@ -61,6 +63,8 @@ const api = {
   }),
   filter_groups: async items => ({ ok: true, items }),
   get_log_entries: async () => ({ ok: true, items: [], txt: '', jsonl: '' }),
+  get_preview_media: async reference => ({ ok: true, preview: { kind: 'image', name: reference.name, src: 'data:image/png;base64,AA==' } }),
+  get_link_thumbnail: async () => ({ ok: true, thumbnail: null }),
 };
 const context = {
   console, document, URL, Set, Map, Date, Math, JSON, String, Number, Boolean, Array, Object, Promise, Error, TypeError,
@@ -80,6 +84,18 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   }
   if (typeof context.MacroDivUI.screens.logs.downloadLog !== 'undefined') throw Error('log download handler still exposed');
   if (typeof context.MacroDivUI.screens.logs.exportReport !== 'function') throw Error('queue report export was removed');
+  if (elements['support-popup'].hidden !== false) throw Error('initial support popup was not shown');
+  context.MacroDivUI.state.draftMedia = { photos: [{ id: 'preview-test', name: 'foto.png', kind: 'image' }], video: null };
+  context.MacroDivUI.screens.publish.updatePreview();
+  await new Promise(resolve => setImmediate(resolve));
+  if (!elements['fb-preview-media'].innerHTML.includes('<img')) throw Error('attachment was not rendered in preview');
+  let copied = '';
+  context.navigator.clipboard = { writeText: async value => { copied = value; } };
+  await context.MacroDivUI.screens.settings.copyPixKey();
+  if (copied !== '11913028882' || !elements['btn-copy-pix-popup'].textContent.includes('copiado')) throw Error('PIX copy feedback missing');
+  elements['btn-support-continue'].listeners.click[0]();
+  if (elements['support-popup'].hidden !== true) throw Error('Continue did not close popup');
   console.log('UI_BOOT_PASS');
   console.log('UI_LOG_DOWNLOAD_REMOVED_PASS');
+  console.log('UI_PREVIEW_POPUP_PASS');
 })().catch(error => { console.error(error); process.exitCode = 1; });

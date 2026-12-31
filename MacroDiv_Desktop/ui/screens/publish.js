@@ -8,6 +8,9 @@
   const exportReport = (...args) => UI.screens.logs.exportReport(...args);
   const on = (id, event, fn) => { const element = $(id); if (element) element.addEventListener(event, fn); };
   const activeIndex = () => Math.max(0, Math.min(5, Number(state.activeMessage || 0)));
+  let previewRequest = 0;
+  let previewTimer = null;
+  let previewSignature = '';
 
   function ensureExtra(index) {
     while (state.extraVariations.length < index) state.extraVariations.push({ id: `variation-${Date.now()}-${Math.random().toString(16).slice(2)}`, text: '', photos: [], video: null });
@@ -261,14 +264,99 @@
     finally { input.value = ''; }
   }
 
+  function previewLink(text) {
+    const match = String(text || '').match(/https?:\/\/[^\s<>"']+/i);
+    if (!match) return '';
+    const candidate = match[0].replace(/[.,;:!?\]\)}]+$/g, '');
+    try {
+      const url = new URL(candidate);
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : '';
+    } catch (_) { return ''; }
+  }
+
+  function previewFallback(container, message) {
+    container.innerHTML = `<div class="fb-preview-fallback">${escapeHtml(message)}</div>`;
+  }
+
+  function renderPreviewMedia(container, preview, request) {
+    const name = preview?.name || 'Mídia da mensagem';
+    if (!preview?.src) {
+      previewFallback(container, preview?.kind === 'video' ? `Vídeo anexado: ${name}` : 'Não foi possível carregar a imagem.');
+      return;
+    }
+    if (preview.kind === 'video') {
+      container.innerHTML = `<video class="fb-preview-video" src="${escapeHtml(preview.src)}" controls preload="metadata" aria-label="${escapeHtml(name)}"></video>`;
+    } else {
+      container.innerHTML = `<img class="fb-preview-image" src="${escapeHtml(preview.src)}" alt="${escapeHtml(name)}" />`;
+    }
+    const element = container.querySelector(preview.kind === 'video' ? 'video' : 'img');
+    if (element) element.addEventListener('error', () => {
+      if (request === previewRequest) previewFallback(container, 'Não foi possível carregar a mídia.');
+    });
+  }
+
+  async function loadAttachmentPreview(reference, request, label) {
+    try {
+      const result = unwrap(await invoke('get_preview_media', reference));
+      if (request !== previewRequest) return;
+      const preview = result.preview;
+      if (preview?.src) renderPreviewMedia($('fb-preview-media'), preview, request);
+      else previewFallback($('fb-preview-media'), preview?.kind === 'video' ? `Vídeo anexado: ${preview.name || label}` : label);
+    } catch (_) {
+      if (request === previewRequest) previewFallback($('fb-preview-media'), 'Não foi possível carregar o anexo.');
+    }
+  }
+
+  async function loadLinkPreview(link, request) {
+    try {
+      const result = unwrap(await invoke('get_link_thumbnail', link));
+      if (request !== previewRequest) return;
+      if (result.thumbnail?.src) renderPreviewMedia($('fb-preview-media'), result.thumbnail, request);
+      else previewFallback($('fb-preview-media'), 'Prévia do link indisponível.');
+    } catch (_) {
+      if (request === previewRequest) previewFallback($('fb-preview-media'), 'Prévia do link indisponível.');
+    }
+  }
+
+  function updateFacebookMedia(text, media) {
+    const container = $('fb-preview-media');
+    const photos = media?.photos || [], attachment = photos[0] || media?.video || null;
+    const link = attachment ? '' : previewLink(text);
+    if (!attachment && !link) {
+      previewSignature = '';
+      previewRequest += 1;
+      clearTimeout(previewTimer);
+      container.classList.add('hidden');
+      container.innerHTML = '';
+      return;
+    }
+    const signature = attachment
+      ? `attachment:${attachment.id || `${attachment.kind || 'media'}:${attachment.name || ''}`}`
+      : `link:${link}`;
+    if (signature === previewSignature) return;
+    previewSignature = signature;
+    const request = ++previewRequest;
+    clearTimeout(previewTimer);
+    container.classList.remove('hidden');
+    const label = mediaNames(media) || (link ? 'prévia do link' : 'anexo');
+    if (attachment) {
+      previewFallback(container, `Carregando ${label}…`);
+      void loadAttachmentPreview(attachment, request, label);
+    } else {
+      previewFallback(container, 'Buscando prévia do link…');
+      previewTimer = setTimeout(() => {
+        if (request === previewRequest) void loadLinkPreview(link, request);
+      }, 350);
+    }
+  }
+
   function updatePreview() {
-    const text = $('pub-message-text').value, media = currentMedia(), names = mediaNames(media);
+    const text = $('pub-message-text').value, media = currentMedia();
     $('pub-char-counter').textContent = `${text.length} caracteres`;
     $('fb-preview-body').textContent = text || 'Sua mensagem aparecerá aqui.';
     $('fb-preview-body').classList.toggle('placeholder', !text);
-    $('fb-preview-media').classList.toggle('hidden', !names);
-    $('fb-preview-media').innerHTML = names ? `<span class="media-chip">${escapeHtml(names)}</span>` : '';
     updateSelectedSummary(); syncMessageTabs();
+    updateFacebookMedia(text, media);
   }
 
   function queuePayload() {

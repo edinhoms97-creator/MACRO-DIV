@@ -242,12 +242,10 @@
                       <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
                     </div>
                   </div>
-                  <div class="fb-preview-footer">
-                    <span>Curtir</span>
-                    <span>·</span>
-                    <span>Comentar</span>
-                    <span>·</span>
-                    <span>Compartilhar</span>
+                  <div class="fb-preview-footer" aria-label="Ações da publicação">
+                    <span class="fb-preview-action fb-preview-action--like">Curtir</span>
+                    <span class="fb-preview-action fb-preview-action--comment">Comentar</span>
+                    <span class="fb-preview-action fb-preview-action--share">Compartilhar</span>
                   </div>
                 </div>
               </div>
@@ -760,6 +758,23 @@
             <span id="statusbar-meta">Sem servidor HTTP · file://</span>
           </div>
         </footer>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pop-up inicial de apoio -->
+  <div id="support-popup" class="modal-backdrop support-popup-backdrop" hidden>
+    <div class="modal support-popup" role="dialog" aria-modal="true" aria-labelledby="support-popup-title">
+      <div class="support-popup-content">
+        <h2 id="support-popup-title" class="support-popup-title">Apoie o MACRODIV</h2>
+        <div class="support-popup-qr-wrapper">
+          <img id="support-popup-qr" src="assets/pix-11913028882.png" alt="QR Code da chave PIX" class="support-popup-qr" />
+        </div>
+        <p id="support-popup-message" class="support-popup-message">se esse aplicativo te ajuda no dia a dia nas divulgaçoes, copie o pix e contribua. os valores arrecadados ajudam nas melhorias e atualização do app.</p>
+        <span class="support-popup-key">11913028882</span>
+        <button type="button" id="btn-copy-pix-popup" class="btn support-popup-copy">Copiar chave PIX</button>
+        <span id="pix-copy-feedback" class="support-popup-feedback" role="status" aria-live="polite"></span>
+        <button type="button" id="btn-support-continue" class="btn support-popup-continue">Continuar</button>
       </div>
     </div>
   </div>

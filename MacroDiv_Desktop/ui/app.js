@@ -43,6 +43,7 @@
 
   async function init() {
     bindEvents();
+    UI.screens.settings.showSupportPopup();
     await UI.applyBrandAsset();
     UI.screens.publish.toggleConnectionFields(); UI.screens.publish.toggleMode();
     let loaded = false;

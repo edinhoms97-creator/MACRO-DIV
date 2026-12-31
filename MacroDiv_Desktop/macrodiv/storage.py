@@ -11,6 +11,7 @@ from typing import Any
 
 
 DEFAULT_CHROME_PATH = r"C:\playwright-browsers\chromium-1260\chrome-win64\chrome.exe"
+DEFAULT_PROFILE_DIR = r"C:\Users\PC Dell\Downloads\DIV"
 
 
 def default_data_dir() -> Path:
@@ -92,7 +93,7 @@ class LocalRepository:
         "settings.json": {
             "delay_min": 45, "delay_max": 105, "include_media": True,
             "cdp_url": "http://127.0.0.1:9222", "cdp_port": 9222,
-            "profile_dir": "", "chrome_path": DEFAULT_CHROME_PATH, "background": False,
+            "profile_dir": DEFAULT_PROFILE_DIR, "chrome_path": DEFAULT_CHROME_PATH, "background": False,
         },
         "draft.json": {
             "mode": "common", "message": "", "variations": [],

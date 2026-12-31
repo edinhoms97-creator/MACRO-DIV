@@ -16,8 +16,9 @@ from .groups import GroupManager, filter_groups, normalize_group_criteria
 from .logs import LogManager
 from .media import MediaManager
 from .presets import build_message_bundle, parse_message_bundle, unique_id
+from .preview import attachment_preview, link_thumbnail
 from .queue import QueueManager, build_queue_entries
-from .storage import AppPaths, DEFAULT_CHROME_PATH, LocalRepository
+from .storage import AppPaths, DEFAULT_CHROME_PATH, DEFAULT_PROFILE_DIR, LocalRepository
 from .urls import group_url, normalize_mode, text_key
 from .variations import MAX_VARIATIONS, validate_variations
 
@@ -91,6 +92,9 @@ class DesktopAPI:
                 changed = True
         if not str(settings.get("chrome_path") or "").strip():
             settings["chrome_path"] = DEFAULT_CHROME_PATH
+            changed = True
+        if not str(settings.get("profile_dir") or "").strip():
+            settings["profile_dir"] = DEFAULT_PROFILE_DIR
             changed = True
         if changed:
             self.repository.set("settings.json", settings)
@@ -168,11 +172,11 @@ class DesktopAPI:
             if mode == "cookies":
                 if not self._saved_playwright_cookies():
                     return self._error(RuntimeError("Salve um JSON de cookies antes de usar Sessão via Cookies JSON."))
-                # A cookie session still needs a Chromium context. Use an
-                # app-owned local profile when the user did not choose one.
+                # A cookie session still needs a Chromium context. Use the
+                # configured local profile when the user did not choose one.
                 supplied["launch"] = True
                 selected_profile = str(supplied.get("profile_dir") or current.get("profile_dir") or "").strip()
-                supplied["profile_dir"] = selected_profile or str(self.paths.data_dir / "browser-profiles" / "cookies")
+                supplied["profile_dir"] = selected_profile or DEFAULT_PROFILE_DIR
             else:
                 supplied["launch"] = mode == "launch"
             supplied["mode"] = mode
@@ -229,6 +233,8 @@ class DesktopAPI:
                     allowed[key] = str(settings[key])
                     if key == "chrome_path" and not allowed[key].strip():
                         allowed[key] = DEFAULT_CHROME_PATH
+                    if key == "profile_dir" and not allowed[key].strip():
+                        allowed[key] = DEFAULT_PROFILE_DIR
             if "cdp_port" in settings:
                 allowed["cdp_port"] = int(settings["cdp_port"])
                 if not 1 <= allowed["cdp_port"] <= 65535:
@@ -291,6 +297,21 @@ class DesktopAPI:
             return {"ok": True, "media": self.media.public_metadata(metadata)}
         except Exception as exc:
             return self._error(exc)
+
+    def get_preview_media(self, reference: dict[str, Any]) -> dict[str, Any]:
+        """Return only the optional preview data needed by the local card."""
+        try:
+            return {"ok": True, "preview": attachment_preview(self.media, reference)}
+        except Exception:
+            # Do not expose a resolved media path through a preview error.
+            return self._error(ValueError("Não foi possível carregar a prévia do anexo."))
+
+    def get_link_thumbnail(self, url: str) -> dict[str, Any]:
+        """Best-effort link thumbnail; failures become a clean UI fallback."""
+        try:
+            return {"ok": True, "thumbnail": link_thumbnail(url)}
+        except Exception:
+            return self._error(ValueError("Não foi possível carregar a prévia do link."))
 
     def choose_media_file(self):
         try:

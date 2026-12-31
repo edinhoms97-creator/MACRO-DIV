@@ -14,7 +14,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from .readiness import PAGE_READY_MODES, PageLoadTimeout, goto_with_reload, wait_for_page_ready
-from .storage import DEFAULT_CHROME_PATH
+from .storage import DEFAULT_CHROME_PATH, DEFAULT_PROFILE_DIR
 from .urls import MARKETPLACE_URL, group_base_url, same_group, same_marketplace_create
 
 
@@ -156,9 +156,7 @@ class BrowserService:
             service._mode = "attach"
             service._cdp_url = cdp_url
         else:
-            profile_value = str(config.get("profile_dir") or "").strip()
-            if not profile_value:
-                raise ValueError("Informe a pasta do perfil persistente do Chromium.")
+            profile_value = str(config.get("profile_dir") or "").strip() or DEFAULT_PROFILE_DIR
             profile = Path(profile_value).expanduser()
             profile.mkdir(parents=True, exist_ok=True)
             port = int(config.get("cdp_port") or 9222)

@@ -5,6 +5,7 @@
   const { state, $, invoke, unwrap, escapeHtml, formatDate, status, toast } = UI;
   const refresh = (...args) => UI.refresh(...args);
   const on = (id, event, fn) => { const element = $(id); if (element) element.addEventListener(event, fn); };
+  const PIX_KEY = '11913028882';
 
   async function saveSettings() {
     try {
@@ -100,11 +101,42 @@
     document.body.append(link); link.click(); link.remove();
   }
 
+  function showSupportPopup() {
+    const popup = $('support-popup');
+    if (popup) popup.hidden = false;
+  }
+
+  function closeSupportPopup() {
+    const popup = $('support-popup');
+    if (popup) popup.hidden = true;
+  }
+
+  async function copyPixKey() {
+    const button = $('btn-copy-pix-popup'), feedback = $('pix-copy-feedback');
+    if (!button) return;
+    button.disabled = true;
+    button.textContent = 'Copiando…';
+    if (feedback) { feedback.textContent = ''; feedback.classList.remove('error'); }
+    try {
+      await UI.copyText(PIX_KEY);
+      button.textContent = 'PIX copiado ✓';
+      button.classList.add('is-copied');
+      if (feedback) feedback.textContent = `Chave PIX ${PIX_KEY} copiada.`;
+    } catch (_) {
+      button.textContent = 'Copiar chave PIX';
+      button.classList.remove('is-copied');
+      if (feedback) { feedback.textContent = 'Não foi possível copiar. Selecione a chave e copie manualmente.'; feedback.classList.add('error'); }
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   function bind() {
     on('cookies-file-input', 'change', readCookieFile); on('btn-load-cookies-json', 'click', () => $('cookies-file-input').click());
     on('btn-save-cookies', 'click', () => saveCookiePayload(false)); on('btn-apply-cookies', 'click', () => saveCookiePayload(true));
     on('btn-refresh-cookies', 'click', refreshCookies); on('btn-save-prefs', 'click', saveSettings); on('btn-clear-temp', 'click', resetData);
     on('btn-copy-cdp', 'click', copyCdp); on('btn-open-mp', 'click', openSupport);
+    on('btn-copy-pix-popup', 'click', copyPixKey); on('btn-support-continue', 'click', closeSupportPopup);
     document.querySelectorAll('[data-pref-step]').forEach(button => button.addEventListener('click', () => {
       const input = document.getElementById(button.dataset.prefStep === 'min' ? 'range-min-interval' : 'range-max-interval'); if (!input) return;
       input.value = String(Math.max(Number(input.min || 5), Math.min(Number(input.max || 86400), Number(input.value) + Number(button.dataset.delta || 0))));
@@ -115,5 +147,6 @@
   UI.screens.settings = {
     bind, saveSettings, resetData, readCookieFile, saveCookiePayload,
     refreshCookies, renderCookieSummary, cookieExpiration, copyCdp, openSupport,
+    showSupportPopup, closeSupportPopup, copyPixKey,
   };
 })();

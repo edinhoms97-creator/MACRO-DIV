@@ -2,9 +2,21 @@
 from __future__ import annotations
 
 import atexit
+import os
 import sys
 import threading
 from pathlib import Path
+
+from macrodiv.storage import DEFAULT_PROFILE_DIR
+
+
+def ensure_default_profile_dir() -> None:
+    """Create the fixed Windows profile folder when the app is opened."""
+    if os.name != "nt":
+        return
+    profile = Path(DEFAULT_PROFILE_DIR)
+    if not profile.exists():
+        profile.mkdir(parents=True, exist_ok=True)
 
 
 def resource_path(relative: str) -> Path:
@@ -31,6 +43,7 @@ def brand_asset_path() -> Path:
 def main() -> None:
     # Fail early if a future package omits the brand instead of showing the old UI.
     brand_asset_path()
+    ensure_default_profile_dir()
     try:
         import webview
     except ImportError as exc:

@@ -13,6 +13,14 @@ from macrodiv.storage import AppPaths, LocalRepository
 
 
 class DesktopEntrypointTests(unittest.TestCase):
+    def test_default_profile_folder_is_created_on_windows_boot(self):
+        profile = Mock()
+        profile.exists.return_value = False
+        with patch('main.os.name', 'nt'), patch('main.Path', return_value=profile) as path:
+            main.ensure_default_profile_dir()
+        path.assert_called_once_with(main.DEFAULT_PROFILE_DIR)
+        profile.mkdir.assert_called_once_with(parents=True, exist_ok=True)
+
     def test_window_uses_file_uri_and_disables_http_server(self):
         fake_webview = types.ModuleType('webview')
         captured = {}

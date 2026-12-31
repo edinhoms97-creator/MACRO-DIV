@@ -8,13 +8,21 @@ from macrodiv.cookies import normalize_cookies, playwright_cookies
 from macrodiv.desktop import DesktopAPI
 from macrodiv.groups import filter_groups
 from macrodiv.queue import QueueManager
-from macrodiv.storage import DEFAULT_CHROME_PATH
+from macrodiv.storage import DEFAULT_CHROME_PATH, DEFAULT_PROFILE_DIR
 from macrodiv.urls import group_search_fallback_urls, group_search_url
 
 
 class RequestedRegressionTests(unittest.TestCase):
     def test_default_chrome_path_is_explicit(self):
         self.assertEqual(DEFAULT_CHROME_PATH, r"C:\playwright-browsers\chromium-1260\chrome-win64\chrome.exe")
+
+    def test_default_profile_path_is_explicit_and_fills_empty_settings(self):
+        self.assertEqual(DEFAULT_PROFILE_DIR, r"C:\Users\PC Dell\Downloads\DIV")
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, defer_startup=True)
+            api.repository.set('settings.json', {**api.repository.get('settings.json'), 'profile_dir': ''})
+            self.assertEqual(api.get_boot_state()['settings']['profile_dir'], DEFAULT_PROFILE_DIR)
+            api.close()
 
     def test_raw_chrome_cookie_export_is_accepted(self):
         raw = [{
