@@ -1,0 +1,15 @@
+const assert = require('assert');
+const rules = require('../macrodiv/page/verification.js');
+const II = require('../macrodiv/page/shared.js');
+assert.strictEqual(II.sameGroupUrl('https://www.facebook.com/marketplace/item/123/', II.MARKETPLACE_URL), true);
+assert.strictEqual(II.sameGroupUrl('https://www.facebook.com/groups/1/', II.MARKETPLACE_URL), false);
+assert.strictEqual(II.sameGroupUrl('https://example.com/marketplace/item/123/', II.MARKETPLACE_URL), false);
+const baseline = { complete: true, links: [], matchingCount: 0, freshMatchingCount: 0 };
+const current = { complete: true, matchingCount: 1, freshMatchingCount: 1 };
+const card = { authorMatch: false, textMatch: true, timeMatch: true, postUrl: 'https://www.facebook.com/groups/1/posts/123' };
+const common = { armed: true, editorOpen: false, sameGroup: true, identityReady: false, baseline, current, card };
+assert.strictEqual(rules.decide({ ...common, requireIdentity: true }).ok, false);
+assert.strictEqual(rules.decide({ ...common, requireIdentity: true }).reason, 'identity_missing');
+assert.strictEqual(rules.decide({ ...common, requireIdentity: false }).ok, true);
+assert.strictEqual(rules.decide({ ...common, requireIdentity: false, card: { ...card, textMatch: false } }).reason, 'text_mismatch');
+console.log('VERIFICATION_RULES_PASS');

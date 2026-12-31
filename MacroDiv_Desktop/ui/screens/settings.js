@@ -1,0 +1,119 @@
+/* Settings, cookies/session and support screen. No publishing rules live here. */
+(() => {
+  'use strict';
+  const UI = window.MacroDivUI;
+  const { state, $, invoke, unwrap, escapeHtml, formatDate, status, toast } = UI;
+  const refresh = (...args) => UI.refresh(...args);
+  const on = (id, event, fn) => { const element = $(id); if (element) element.addEventListener(event, fn); };
+
+  async function saveSettings() {
+    try {
+      const delayMin = Number($('range-min-interval').value), delayMax = Number($('range-max-interval').value);
+      if (delayMin > delayMax) throw new Error('O intervalo mínimo não pode ser maior que o máximo.');
+      const result = unwrap(await invoke('save_settings', {
+        delay_min: delayMin, delay_max: delayMax,
+        include_media: $('pref-include-media').checked, background: $('pref-run-background').checked,
+        cdp_url: $('conn-cdp-url').value, cdp_port: Number($('conn-cdp-port').value),
+        profile_dir: $('conn-profile-dir').value, chrome_path: $('conn-chrome-exe').value,
+      }));
+      state.settings = result.settings;
+      $('range-min-interval').value = result.settings.delay_min; $('range-max-interval').value = result.settings.delay_max;
+      $('toggle-include-attachments').checked = result.settings.include_media !== false;
+      $('pref-include-media').checked = $('toggle-include-attachments').checked;
+      UI.screens.publish.syncIntervalLabels(); UI.screens.publish.updateCdpCommand();
+      status('settingsStatus', 'Configurações salvas.', 'success');
+    } catch (error) { status('settingsStatus', error.message, 'error'); }
+  }
+
+  async function resetData() {
+    try {
+      const uncertain = (state.queue?.items || []).some(item => item.status === 'incerto' || item.status === 'running');
+      if (!window.confirm('Limpar somente dados temporários e a fila? Perfil, CDP/URL/porta, executável, cookies e preferências serão preservados.')) return;
+      if (uncertain && !window.confirm('A fila contém resultados incertos. Confirme a remoção desses resultados?')) return;
+      clearTimeout(UI.timers.save);
+      const wasDirty = state.dirty;
+      const result = unwrap(await invoke('reset_data', true, uncertain, uncertain));
+      if (result.draft) {
+        state.draft = result.draft;
+        state.selected.clear();
+      }
+      $('textarea-manual-links').value = ''; state.dirty = wasDirty;
+      await refresh(false); UI.screens.publish.updateSelectedSummary();
+      if (wasDirty) UI.screens.publish.scheduleSave();
+      status('settingsStatus', 'Dados temporários limpos; configuração, cookies, logs e texto editado foram preservados.', 'success');
+      toast('Limpeza concluída sem alterar a conexão nem o texto editado.', 'success'); return result;
+    } catch (error) { status('settingsStatus', error.message, 'error'); toast(error.message, 'error'); }
+  }
+
+  function readCookieFile(event) {
+    const file = event.target.files[0]; if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => { $('textarea-cookies-json').value = String(reader.result || ''); status('cookieStatus', `Arquivo ${file.name} carregado. Revise e clique em Aplicar / Salvar.`); };
+    reader.onerror = () => status('cookieStatus', 'Não foi possível ler o arquivo JSON.', 'error');
+    reader.readAsText(file);
+  }
+  async function saveCookiePayload(apply) {
+    try {
+      const raw = $('textarea-cookies-json').value;
+      if (!raw.trim()) throw new Error('Cole ou carregue um JSON de cookies. Use [] apenas se quiser limpar a lista salva.');
+      const result = unwrap(await invoke(apply ? 'apply_cookies' : 'save_cookies', raw));
+      const message = apply
+        ? (result.applied ? `${result.count} cookie(s) aplicados ao Chromium. Recarregue o Facebook.` : 'Cookies salvos. Conecte o Chromium para aplicá-los.')
+        : `${result.summary.count} cookie(s) salvos.`;
+      status('cookieStatus', message, 'success'); toast(message, 'success'); await refreshCookies();
+    } catch (error) { status('cookieStatus', error.message, 'error'); }
+  }
+  async function refreshCookies() {
+    try {
+      const result = unwrap(await invoke('get_cookies'));
+      state.cookieItems = result.cookies || []; state.cookies = result.summary || { count: 0, session: 0, domains: [] };
+      renderCookieSummary(state.cookies, state.cookieItems);
+    } catch (error) { status('cookieStatus', error.message, 'error'); }
+  }
+  function cookieExpiration(cookie) {
+    if (cookie.session) return 'Sessão';
+    const value = cookie.expires ?? cookie.expirationDate ?? cookie.expiration_date;
+    if (value == null || value === '') return 'Sessão';
+    if (typeof value === 'number' || /^\d+(\.\d+)?$/.test(String(value))) {
+      const number = Number(value); if (Number.isFinite(number) && number > 0) return formatDate(new Date(number < 100000000000 ? number * 1000 : number));
+    }
+    return formatDate(value);
+  }
+  function renderCookieSummary(summary, items = state.cookieItems || []) {
+    summary = summary || { count: 0, session: 0, domains: [] };
+    $('chip-cookies-count').textContent = `${summary.count || 0} cookies`;
+    $('cookie-session-count').textContent = `${summary.session || 0} de sessão`;
+    $('cookie-domains').textContent = (summary.domains || []).join(', ') || 'nenhum domínio';
+    const tbody = $('tbody-cookies'); if (!tbody) return;
+    tbody.replaceChildren();
+    if (!items.length) { tbody.innerHTML = '<tr><td colspan="4" class="empty">Nenhum cookie salvo.</td></tr>'; return; }
+    items.forEach(cookie => {
+      const row = document.createElement('tr');
+      row.innerHTML = `<td class="mono-cell">${escapeHtml(cookie.name || '—')}</td><td class="mono-cell text-secondary">${escapeHtml(cookie.domain || '—')}</td><td class="text-secondary">${escapeHtml(cookieExpiration(cookie))}</td><td><span class="status-inline status-inline--active"><span class="status-dot"></span>${cookie.session ? 'Sessão' : 'Salvo'}</span></td>`;
+      tbody.append(row);
+    });
+  }
+
+  async function copyCdp() { await UI.copyText($('cdp-command-block').textContent); }
+  async function openSupport() {
+    const link = document.createElement('a'); link.href = 'https://link.mercadopago.com.br/sistemsmart'; link.target = '_blank'; link.rel = 'noopener';
+    document.body.append(link); link.click(); link.remove();
+  }
+
+  function bind() {
+    on('cookies-file-input', 'change', readCookieFile); on('btn-load-cookies-json', 'click', () => $('cookies-file-input').click());
+    on('btn-save-cookies', 'click', () => saveCookiePayload(false)); on('btn-apply-cookies', 'click', () => saveCookiePayload(true));
+    on('btn-refresh-cookies', 'click', refreshCookies); on('btn-save-prefs', 'click', saveSettings); on('btn-clear-temp', 'click', resetData);
+    on('btn-copy-cdp', 'click', copyCdp); on('btn-open-mp', 'click', openSupport);
+    document.querySelectorAll('[data-pref-step]').forEach(button => button.addEventListener('click', () => {
+      const input = document.getElementById(button.dataset.prefStep === 'min' ? 'range-min-interval' : 'range-max-interval'); if (!input) return;
+      input.value = String(Math.max(Number(input.min || 5), Math.min(Number(input.max || 86400), Number(input.value) + Number(button.dataset.delta || 0))));
+      UI.screens.publish.syncIntervalLabels(); UI.screens.publish.scheduleSettingsSave();
+    }));
+  }
+
+  UI.screens.settings = {
+    bind, saveSettings, resetData, readCookieFile, saveCookiePayload,
+    refreshCookies, renderCookieSummary, cookieExpiration, copyCdp, openSupport,
+  };
+})();

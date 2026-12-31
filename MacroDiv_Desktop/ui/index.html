@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Macro Divulgações Desktop</title>
+  <link rel="icon" href="assets/icon-32.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- Top Window Bar -->
+    <header id="titlebar" class="titlebar">
+      <div class="titlebar-left">
+        <span class="titlebar-title">MACRO DIVULGAÇÕES DESKTOP</span>
+        <div id="connection-pill" class="status-pill status-pill--neutral">
+          <span class="status-dot"></span>
+          <span>Chromium não conectado</span>
+        </div>
+      </div>
+      <div class="window-controls" aria-label="Controles da janela">
+        <button type="button" class="win-btn" id="btn-win-minimize" title="Minimizar" aria-label="Minimizar">
+          <svg width="12" height="12" viewBox="0 0 12 12"><line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.3"/></svg>
+        </button>
+        <button type="button" class="win-btn" id="btn-win-maximize" title="Maximizar" aria-label="Maximizar">
+          <svg width="12" height="12" viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
+        </button>
+        <button type="button" class="win-btn win-btn--close" id="btn-win-close" title="Fechar" aria-label="Fechar">
+          <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Body -->
+    <div class="app-body">
+      <!-- Fixed Left Sidebar -->
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-brand brand">
+          <div class="brand-logo">
+            <img src="assets/logo.png" alt="Banner Macro Divulgações" class="brand-image" />
+          </div>
+          <div class="brand-text">
+            <span class="brand-name">Macro Divulgações</span>
+            <span class="brand-sub">Desktop Suite</span>
+          </div>
+        </div>
+
+        <nav class="sidebar-nav" aria-label="Navegação principal">
+          <button type="button" class="nav-item is-active" data-view="publicacoes" id="nav-publicacoes">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 11l18-5v12L3 13v-2z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/>
+            </svg>
+            <span>Publicações</span>
+          </button>
+
+          <button type="button" class="nav-item" data-view="meus-grupos" id="nav-meus-grupos">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+            </svg>
+            <span>Meus grupos</span>
+          </button>
+
+          <button type="button" class="nav-item" data-view="cookies" id="nav-cookies">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>
+            </svg>
+            <span>Cookies</span>
+          </button>
+
+          <button type="button" class="nav-item" data-view="logs" id="nav-logs">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>
+            </svg>
+            <span>Logs e relatórios</span>
+          </button>
+
+          <button type="button" class="nav-item" data-view="configuracoes" id="nav-configuracoes">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+            <span>Configurações</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="sidebar-status">
+            <span id="sidebar-connection-dot" class="status-dot"></span>
+            <span id="sidebar-conn-text">Status: Desconectado</span>
+          </div>
+          <div class="sidebar-version">Execução local</div>
+        </div>
+      </aside>
+
+      <!-- Main Workspace -->
+      <div class="workspace-wrapper">
+        <main id="main-content" class="main-content">
+
+          <!-- ============================================================
+               TELA 1: PUBLICAÇÕES
+          ============================================================ -->
+          <section id="view-publicacoes" class="view is-active" data-view-section="publicacoes">
+            <div class="page-header">
+              <h1 class="page-title">Publicações</h1>
+              <p class="page-subtitle">Prepare o conteúdo, escolha os destinos e acompanhe cada envio.</p>
+            </div>
+            <!-- Card: Conexão com o Facebook -->
+            <div class="card" id="card-fb-connection">
+              <div class="card-header card-header--between">
+                <h2 class="card-title">Conexão com o Facebook</h2>
+                <span id="browserMode" class="badge badge--neutral">CDP</span>
+              </div>
+              <div class="form-row form-row--connection">
+                <div class="field field--md">
+                  <label class="field-label" for="conn-mode">Modo</label>
+                  <select id="conn-mode" class="input select">
+                    <option value="launch" selected>Perfil persistente (Automático)</option>
+                    <option value="attach">CDP Remoto (Porta 9222)</option>
+                    <option value="cookies">Sessão via Cookies JSON</option>
+                  </select>
+                </div>
+                <div class="field field--grow" id="cdpUrlField">
+                  <label class="field-label" for="conn-cdp-url">URL do CDP</label>
+                  <input id="conn-cdp-url" type="text" class="input" value="http://127.0.0.1:9222" spellcheck="false" />
+                </div>
+                <div class="field field--xs" id="cdpPortField">
+                  <label class="field-label" for="conn-cdp-port">Porta CDP</label>
+                  <input id="conn-cdp-port" type="number" class="input" value="9222" />
+                </div>
+                <div class="field field--grow" id="profileField">
+                  <label class="field-label" for="conn-profile-dir">Pasta do perfil</label>
+                  <input id="conn-profile-dir" type="text" class="input" placeholder="C:\Users\Seu\AppData\Local\Google\Chrome\User Data" />
+                </div>
+                <div class="field field--sm" id="chromePathField">
+                  <label class="field-label" for="conn-chrome-exe">Executável do Chrome</label>
+                  <input id="conn-chrome-exe" type="text" class="input" placeholder="C:\Program Files\Google\Chrome\Application\chrome.exe" />
+                </div>
+                <div class="field field--actions">
+                  <button type="button" id="btn-fb-connect" class="btn btn--primary">Conectar / iniciar</button>
+                  <button type="button" id="btn-fb-disconnect" class="btn btn--secondary">Desconectar</button>
+                </div>
+              </div>
+              <p id="connectionHelp" class="helper-text">Use o Chrome já autenticado ou inicie um perfil persistente. O Desktop não abre uma ponte HTTP.</p>
+              <p id="browserOperation" class="inline-status" role="status"></p>
+            </div>
+
+            <!-- Grid 2 Colunas: Conteúdo + Prévia -->
+            <div class="grid-2col grid-2col--pub">
+              <!-- Esquerda: Conteúdo da publicação -->
+              <div class="card" id="card-pub-content">
+                <div class="card-header">
+                  <h2 class="card-title">Conteúdo da publicação</h2>
+                </div>
+
+                <div class="field pub-mode-field">
+                  <label class="field-label" for="pub-post-mode">Destino da publicação</label>
+                  <select id="pub-post-mode" class="input select">
+                    <option value="common">Grupos e Discussão</option>
+                    <option value="sale">Grupo de Vendas · item</option>
+                    <option value="marketplace">Marketplace · item</option>
+                  </select>
+                </div>
+                <div class="pub-controls-top">
+                  <div class="field">
+                    <span class="field-label">Tipo de publicação</span>
+                    <div class="segmented" id="seg-post-type" role="group" aria-label="Tipo de publicação">
+                      <button type="button" class="seg-btn is-active" data-type="texto">Texto</button>
+                      <button type="button" class="seg-btn" data-type="midia">Foto/Vídeo</button>
+                      <button type="button" class="seg-btn" data-type="link">Link</button>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <span class="field-label">Modo de rotação</span>
+                    <div class="segmented" id="seg-rotation-mode" role="group" aria-label="Modo de rotação">
+                      <button type="button" class="seg-btn is-active" data-rotation="sequential">Sequencial (1 a 6)</button>
+                      <button type="button" class="seg-btn" data-rotation="random">Aleatório</button>
+                      <button type="button" class="seg-btn" data-rotation="off">Desativado</button>
+                    </div>
+                  </div>
+                </div>
+                <p id="modeHint" class="helper-text">A venda nunca será usada como fallback para uma publicação comum.</p>
+
+                <!-- Abas Mensagem 1 a 6 -->
+                <div class="msg-tabs" id="msg-tabs" role="tablist">
+                  <button type="button" class="msg-tab is-active" data-msg-index="0">Mensagem 1</button>
+                  <button type="button" class="msg-tab" data-msg-index="1">Mensagem 2</button>
+                  <button type="button" class="msg-tab" data-msg-index="2">Mensagem 3</button>
+                  <button type="button" class="msg-tab" data-msg-index="3">Mensagem 4</button>
+                  <button type="button" class="msg-tab" data-msg-index="4">Mensagem 5</button>
+                  <button type="button" class="msg-tab" data-msg-index="5">Mensagem 6</button>
+                </div>
+
+                <div class="textarea-wrapper">
+                  <textarea id="pub-message-text" class="textarea" rows="4" maxlength="10000" placeholder="Digite o texto da publicação..."></textarea>
+                  <span id="pub-char-counter" class="char-counter">0 caracteres</span>
+                </div>
+
+                <div class="pub-actions-row">
+                  <button type="button" id="btn-add-message" class="btn btn--secondary btn--sm">+ Adicionar mensagem</button>
+                  <button type="button" id="btn-json-templates" class="btn btn--secondary btn--sm">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+                    Salvar JSON
+                  </button>
+                  <button type="button" id="btn-load-json-templates" class="btn btn--secondary btn--sm">Carregar JSON</button>
+                  <input type="file" id="importMessages" accept=".json,application/json" hidden />
+                </div>
+                <p id="messageBundleStatus" class="helper-text" role="status"></p>
+
+                <div class="toggle-row">
+                  <label class="toggle-label" for="toggle-include-attachments">Incluir anexos</label>
+                  <label class="switch">
+                    <input type="checkbox" id="toggle-include-attachments" checked />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+
+                <div id="pub-dropzone" class="dropzone" tabindex="0">
+                  <input type="file" id="pub-file-input" accept="image/png,image/jpeg,image/webp,video/mp4,video/quicktime,video/x-m4v,.png,.jpg,.jpeg,.webp,.mp4,.mov,.m4v" multiple hidden />
+                  <span id="dropzone-text">Arraste fotos ou vídeos aqui ou clique para selecionar</span>
+                </div>
+                <div id="draftMediaPreview" class="media-preview hidden"></div>
+              </div>
+
+              <!-- Direita: Prévia -->
+              <div class="card" id="card-pub-preview">
+                <div class="card-header">
+                  <h2 class="card-title">Prévia</h2>
+                </div>
+                <div class="fb-preview">
+                  <div class="fb-preview-header">
+                    <div class="fb-avatar">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                    </div>
+                    <div>
+                      <div class="fb-author">Macro Divulgações</div>
+                      <div class="fb-meta" id="previewDestination">Selecione um grupo</div>
+                    </div>
+                  </div>
+                  <div id="fb-preview-body" class="fb-preview-body placeholder">Sua mensagem aparecerá aqui.</div>
+                  <div id="fb-preview-media" class="fb-preview-media hidden">
+                    <div class="fb-media-placeholder">
+                      <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+                    </div>
+                  </div>
+                  <div class="fb-preview-footer">
+                    <span>Curtir</span>
+                    <span>·</span>
+                    <span>Comentar</span>
+                    <span>·</span>
+                    <span>Compartilhar</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card hidden" id="listingCard">
+              <div class="card-header"><h2 class="card-title">Dados do anúncio</h2></div>
+              <div class="form-grid">
+                <label class="field wide">Título<input id="saleTitle" maxlength="100" placeholder="Ex.: Bicicleta aro 29" /></label>
+                <label class="field">Preço<input id="salePrice" inputmode="decimal" placeholder="850,00" /></label>
+                <label class="field">Estado<select id="saleCondition" class="input select"><option value="good">Usado — boas condições</option><option value="new">Novo</option><option value="like_new">Usado — como novo</option><option value="fair">Usado — razonable</option></select></label>
+                <label class="field wide">Categoria<input id="saleCategory" list="categorySuggestions" placeholder="Ex.: Bicicletas" /><datalist id="categorySuggestions"><option value="Bicicletas"></option><option value="Ferramentas"></option><option value="Móveis"></option><option value="Diversos"></option></datalist></label>
+                <label class="field wide">Localização<input id="saleLocation" list="citySuggestions" placeholder="Digite a cidade e selecione a UF" /><datalist id="citySuggestions"></datalist></label>
+              </div>
+              <fieldset class="preferences"><legend>Preferências de encontro</legend><label><input type="checkbox" id="salePublic" /> Encontro público</label><label><input type="checkbox" id="salePickup" /> Retirada</label><label><input type="checkbox" id="saleDelivery" /> Entrega</label></fieldset>
+            </div>
+
+            <!-- Card: Destinos e ritmo -->
+            <div class="card" id="card-destinos-ritmo">
+              <div class="card-header">
+                <h2 class="card-title">Destinos e ritmo</h2>
+              </div>
+              <div class="form-row form-row--rhythm">
+                <div class="field field--grow">
+                  <label class="field-label" for="dest-group-list">Escolher / meus grupos</label>
+                  <select id="dest-group-list" class="input select">
+                    <option value="selected" selected>Somente grupos selecionados</option>
+                    <option value="all">Todos os grupos carregados</option>
+                  </select>
+                </div>
+
+                <div class="field field--slider">
+                  <label class="field-label" for="range-min-interval">Intervalo mínimo (segundos)</label>
+                  <div class="slider-control">
+                    <button type="button" class="step-btn" data-target="min-interval" data-delta="-5">−</button>
+                    <input type="range" id="range-min-interval" class="range-input" min="5" max="300" value="45" />
+                    <button type="button" class="step-btn" data-target="min-interval" data-delta="5">+</button>
+                    <span id="val-min-interval" class="slider-value">45s</span>
+                  </div>
+                </div>
+
+                <div class="field field--slider">
+                  <label class="field-label" for="range-max-interval">Intervalo máximo (segundos)</label>
+                  <div class="slider-control">
+                    <button type="button" class="step-btn" data-target="max-interval" data-delta="-5">−</button>
+                    <input type="range" id="range-max-interval" class="range-input" min="10" max="600" value="105" />
+                    <button type="button" class="step-btn" data-target="max-interval" data-delta="5">+</button>
+                    <span id="val-max-interval" class="slider-value">105s</span>
+                  </div>
+                </div>
+
+                <div class="field field--actions">
+                  <button type="button" id="btn-start-queue" class="btn btn--primary">▶ Iniciar fila</button>
+                  <button type="button" id="btn-add-queue" class="btn btn--secondary">Adicionar à fila</button>
+                </div>
+              </div>
+              <p id="selectedSummary" class="helper-text">Nenhum grupo selecionado</p>
+            </div>
+
+            <!-- Card: Fila atual -->
+            <div class="card" id="card-fila-atual">
+              <div class="card-header card-header--between">
+                <div class="card-header-left">
+                  <h2 class="card-title">Fila atual</h2>
+                  <p id="queueRunLabel" class="helper-text">Nenhuma execução</p>
+                  <span id="queueState" class="badge badge--neutral">Pronto</span>
+                  <div class="badge-group">
+                    <span class="badge badge--neutral">Total: <strong id="queue-total">0</strong></span>
+                    <span class="badge badge--success">Sucesso: <strong id="queue-success">0</strong></span>
+                    <span class="badge badge--danger">Falha: <strong id="queue-fail">0</strong></span>
+                    <span class="badge badge--warning">Incerto: <strong id="queue-uncertain">0</strong></span>
+                  </div>
+                </div>
+                <div class="segmented segmented--sm" id="queue-filter-tabs">
+                  <button type="button" class="seg-btn is-active" data-qfilter="all">Todos</button>
+                  <button type="button" class="seg-btn" data-qfilter="pending">Pendente</button>
+                  <button type="button" class="seg-btn" data-qfilter="sent">Enviado</button>
+                  <button type="button" class="seg-btn" data-qfilter="fail">Falha</button>
+                </div>
+              </div>
+
+              <div class="queue-tools">
+                <select id="queueStatusFilter" class="input select select--compact" aria-label="Filtrar status da fila"><option value="all">Todos os status</option><option value="attention">Erros e incertos</option><option value="falha">Falhas</option><option value="incerto">Incertos</option><option value="sucesso">Sucessos</option><option value="queued">Na fila</option><option value="running">Executando</option></select>
+                <input id="queueQuery" class="input input--search" placeholder="Filtrar fila" aria-label="Filtrar fila por texto" />
+              </div>
+              <div class="table-wrap">
+                <table class="data-table" id="table-queue">
+                  <thead>
+                    <tr>
+                      <th>URL</th>
+                      <th style="width: 130px;">Status</th>
+                      <th>Motivo</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbody-queue">
+                            <tr><td colspan="3" class="empty">Os envios aparecerão aqui.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="card-footer-actions">
+                <button type="button" id="btn-pause-queue" class="btn btn--secondary btn--sm">⏸ Pausar fila</button>
+                <button type="button" id="btn-resume-queue" class="btn btn--secondary btn--sm">Retomar</button>
+                <button type="button" id="btn-abort-queue" class="btn btn--danger-subtle btn--sm">Abortar</button>
+                <button type="button" id="btn-requeue-queue" class="btn btn--secondary btn--sm">Reenfileirar falhas</button>
+                <button type="button" id="btn-clear-failed" class="btn btn--secondary btn--sm">Limpar falhas</button>
+                <button type="button" id="btn-clear-queue" class="btn btn--secondary btn--sm">Limpar fila</button>
+                <button type="button" id="btn-stop-queue" class="btn btn--danger-subtle btn--sm hidden">Parar fila</button>
+                <button type="button" id="btn-clear-done" class="btn btn--secondary btn--sm">Limpar concluídos</button>
+                <button type="button" id="btn-export-queue-log" class="btn btn--secondary btn--sm">Exportar log</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- ============================================================
+               TELA 2: MEUS GRUPOS
+          ============================================================ -->
+          <section id="view-meus-grupos" class="view" data-view-section="meus-grupos">
+            <div class="page-header">
+              <h1 class="page-title">Meus grupos</h1>
+              <p class="page-subtitle">Encontre, filtre e selecione os destinos da fila.</p>
+            </div>
+
+            <!-- Card: Meus grupos e Busca de grupos -->
+            <div class="card" id="card-group-search">
+              <div class="card-header card-header--inline">
+                <h2 class="card-title">Meus grupos e Busca de grupos</h2>
+                <span id="group-search-pill" class="badge badge--success">Pronto para busca</span>
+              </div>
+              <div class="search-toolbar">
+                <button type="button" id="btn-fetch-my-groups" class="btn btn--primary">Buscar meus grupos</button>
+                <button type="button" id="btn-search-fb-groups" class="btn btn--secondary">Buscar no Facebook</button>
+                <input type="text" id="input-search-fb-groups" class="input input--search" placeholder="Buscar no Facebook..." />
+                <button type="button" id="btn-stop-scan" class="btn btn--danger-subtle">Parar leitura</button>
+                <select id="select-group-limit" class="input select select--compact">
+                  <option value="100">Limite: 100</option>
+                  <option value="250">Limite: 250</option>
+                  <option value="500" selected>Limite: 500</option>
+                  <option value="1000">Limite: 1000</option>
+                </select>
+                <button type="button" id="btn-verify-types" class="btn btn--secondary">Verificar tipos</button>
+              </div>
+              <p id="groupScanStatus" class="helper-text" role="status">Os resultados parciais ficam salvos se você parar a leitura.</p>
+            </div>
+
+            <!-- Card: Biblioteca -->
+            <div class="card" id="card-group-library">
+              <div class="card-header card-header--between">
+                <h2 class="card-title">Biblioteca</h2>
+                <span id="groupCount" class="badge badge--neutral">0 grupos</span>
+              </div>
+
+              <div class="filter-bar">
+                <input type="text" id="lib-filter-name" class="input" placeholder="Nome contém" />
+                <select id="lib-filter-match" class="input select">
+                  <option value="all">Todos os termos</option>
+                  <option value="any">Qualquer termo</option>
+                </select>
+                <input type="number" id="lib-filter-min-members" class="input" min="0" title="Mínimo de membros" placeholder="Mín. membros" />
+                <select id="lib-filter-type" class="input select">
+                  <option value="all">Todos os tipos</option>
+                  <option value="sale">Vendas</option>
+                  <option value="discussion">Discussão</option>
+                  <option value="normal">Comuns</option>
+                  <option value="unknown">Não identificados</option>
+                </select>
+                <select id="lib-filter-privacy" class="input select">
+                  <option value="all">Todas</option>
+                  <option value="public">Público</option>
+                  <option value="private">Privado</option>
+                  <option value="unknown">Não informado</option>
+                </select>
+                <select id="lib-filter-post-now" class="input select">
+                  <option value="all">Postar agora: todos</option>
+                  <option value="yes">Sim</option>
+                  <option value="no">Não</option>
+                </select>
+                <select id="lib-filter-sort" class="input select">
+                  <option value="relevance">Relevância</option><option value="members">Membros</option>
+                  <option value="name">Nome (A-Z)</option>
+                </select>
+                <button type="button" id="btn-lib-filter" class="btn btn--primary">Filtrar</button>
+              </div>
+
+              <div class="batch-actions">
+                <button type="button" id="btn-select-results" class="btn btn--secondary btn--sm">Selecionar resultados</button>
+                <button type="button" id="btn-select-all-lib" class="btn btn--secondary btn--sm">Selecionar todos</button>
+                <button type="button" id="btn-deselect-all-lib" class="btn btn--secondary btn--sm">Desmarcar todos</button>
+                <button type="button" id="btn-use-selected" class="btn btn--primary btn--sm">Usar selecionados na publicação</button>
+                <button type="button" id="btn-clear-saved-results" class="btn btn--secondary btn--sm">Limpar resultados salvos</button>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table" id="table-library">
+                  <thead>
+                    <tr>
+                      <th style="width: 36px;"><input type="checkbox" id="chk-lib-master" class="row-check" /></th>
+                      <th>Grupo</th>
+                      <th style="width: 110px;">Tipo</th>
+                      <th style="width: 100px;">Membros</th>
+                      <th style="width: 120px;">Disponível</th>
+                      <th>Link</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbody-library">
+                    <tr><td colspan="6" class="empty">Nenhum grupo encontrado.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Card: Resultados da busca -->
+            <div class="card" id="card-search-results">
+              <div class="card-header">
+                <h2 class="card-title">Resultados da busca</h2>
+              </div>
+              <div class="batch-actions">
+                <button type="button" id="btn-select-discovery" class="btn btn--secondary btn--sm">Selecionar resultados</button>
+                <button type="button" id="btn-select-all-discovery" class="btn btn--secondary btn--sm">Selecionar todos</button>
+                <button type="button" id="btn-clear-discovery" class="btn btn--secondary btn--sm">Desmarcar resultados</button>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table" id="table-search-results">
+                  <thead>
+                    <tr>
+                      <th style="width: 36px;"><input type="checkbox" id="chk-results-master" class="row-check" /></th>
+                      <th>Grupo / Nome</th>
+                      <th style="width: 110px;">Membros</th>
+                      <th style="width: 130px;">Status</th>
+                      <th style="width: 90px; text-align: right;">Ações</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbody-search-results">
+                    <tr><td colspan="5" class="empty">Nenhum resultado de busca.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Accordion: Adicionar links manualmente -->
+            <div class="accordion" id="accordion-manual-links">
+              <button type="button" class="accordion-trigger" id="btn-toggle-manual-links" aria-expanded="false">
+                <span>Adicionar links manualmente</span>
+                <svg class="accordion-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+              <div class="accordion-body" id="manual-links-body" hidden>
+                <label class="field-label" for="textarea-manual-links">Cole um link de grupo do Facebook por linha</label>
+                <textarea id="textarea-manual-links" class="textarea mono-textarea" rows="3" placeholder="https://www.facebook.com/groups/exemplo1&#10;https://www.facebook.com/groups/exemplo2"></textarea>
+                <div class="accordion-actions">
+                  <button type="button" id="btn-add-manual-links" class="btn btn--primary btn--sm">Adicionar links à seleção</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ============================================================
+               TELA 3: COOKIES
+          ============================================================ -->
+          <section id="view-cookies" class="view" data-view-section="cookies">
+            <div class="page-header">
+              <h1 class="page-title">Cookies</h1>
+              <p class="page-subtitle">Configuração e gestão de sessão</p>
+            </div>
+
+            <!-- Card: Cookies do Facebook -->
+            <div class="card" id="card-cookies-editor">
+              <div class="card-header card-header--between">
+                <div class="card-header-left">
+                  <h2 class="card-title">Cookies do Facebook</h2>
+                  <span class="badge badge--warning">Local</span>
+                </div>
+                <div class="card-header-actions">
+                  <input type="file" id="cookies-file-input" accept=".json,application/json" hidden />
+                  <button type="button" id="btn-load-cookies-json" class="btn btn--secondary btn--sm">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                    Carregar .json
+                  </button>
+                  <button type="button" id="btn-save-cookies" class="btn btn--secondary btn--sm">Salvar</button>
+                  <button type="button" id="btn-apply-cookies" class="btn btn--primary btn--sm">Aplicar / Salvar</button>
+                </div>
+              </div>
+
+              <label class="field-label" for="textarea-cookies-json">JSON dos cookies</label>
+              <textarea id="textarea-cookies-json" class="textarea mono-textarea" rows="9" spellcheck="false" placeholder='[{"domain":".facebook.com","name":"...","value":"..."}]'></textarea>
+              <p class="helper-text">Insira o array JSON no formato padrão extraído pelo Chrome. Nenhum valor é preenchido automaticamente.</p>
+              <p id="cookieStatus" class="inline-status" role="status"></p>
+            </div>
+
+            <!-- Card: Cookies salvos -->
+            <div class="card" id="card-cookies-saved">
+              <div class="card-header card-header--between">
+                <div>
+                  <h2 class="card-title">Cookies salvos</h2>
+                  <div class="chip-row" id="cookieSummary">
+                    <span class="chip" id="chip-cookies-count">0 cookies</span>
+                    <span class="chip" id="cookie-session-count">0 de sessão</span>
+                    <span class="chip" id="cookie-domains">nenhum domínio</span>
+                  </div>
+                </div>
+                <button type="button" id="btn-refresh-cookies" class="btn btn--secondary btn--sm">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                  Atualizar
+                </button>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table" id="table-cookies">
+                  <thead>
+                    <tr>
+                      <th>Nome</th>
+                      <th>Domínio</th>
+                      <th>Expiração</th>
+                      <th style="width: 120px;">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbody-cookies">
+                    <tr><td colspan="4" class="empty">Nenhum cookie salvo.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- ============================================================
+               TELA 4: LOGS E RELATÓRIOS
+          ============================================================ -->
+          <section id="view-logs" class="view" data-view-section="logs">
+            <div class="page-header">
+              <h1 class="page-title">Logs e relatórios</h1>
+              <p class="breadcrumb">Início &gt; Logs e relatórios</p>
+            </div>
+
+            <!-- Card: Logs de envios -->
+            <div class="card" id="card-logs-envios">
+              <div class="card-header card-header--inline">
+                <h2 class="card-title">Logs de envios</h2>
+                <span class="badge badge--accent" id="logs-event-count">0 eventos</span>
+              </div>
+
+              <div class="logs-toolbar">
+                <div class="logs-toolbar-left">
+                  <button type="button" id="btn-download-txt" class="btn btn--secondary btn--sm">Baixar .TXT</button>
+                  <button type="button" id="btn-download-jsonl" class="btn btn--secondary btn--sm">Baixar .JSONL</button>
+                  <button type="button" id="btn-open-logs-folder" class="btn btn--secondary btn--sm">Abrir pasta</button>
+                  <button type="button" id="btn-refresh-logs" class="btn btn--secondary btn--sm">Atualizar</button>
+                </div>
+                <div class="logs-toolbar-right">
+                  <select id="select-log-status" class="input select select--compact">
+                    <option value="all">Status: Todos</option>
+                    <option value="attention">Erros e incertos</option>
+                    <option value="sucesso">Status: Sucesso</option>
+                    <option value="falha">Status: Falha</option>
+                    <option value="incerto">Status: Incerto</option>
+                  </select>
+                  <input type="text" id="input-search-logs" class="input input--search" placeholder="Buscar logs..." />
+                </div>
+              </div>
+
+              <div id="logPaths" class="path-bar mono-cell"></div>
+
+              <div class="table-wrap">
+                <table class="data-table" id="table-logs">
+                  <thead>
+                    <tr>
+                      <th>Data</th>
+                      <th>Evento</th>
+                      <th>Destino</th>
+                      <th>Estratégia</th>
+                      <th>Resultado / motivo</th>
+                      <th style="width: 120px;">Modal</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbody-logs">
+                    <tr><td colspan="6" class="empty">Nenhum envio registrado ainda.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Card: Relatório da fila de processamento -->
+            <div class="card card--report" id="card-processing-report">
+              <div class="report-left">
+                <h2 class="card-title">Relatório da fila de processamento</h2>
+                <p class="report-summary" id="report-summary">Nenhuma execução registrada.</p>
+              </div>
+              <div class="report-right">
+                <div class="report-progress-meta">
+                  <span class="text-secondary">Progresso da fila:</span>
+                  <strong id="report-progress">0% concluído</strong>
+                </div>
+                <button type="button" id="btn-download-report" class="btn btn--primary">Baixar relatório</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- ============================================================
+               TELA 5: CONFIGURAÇÕES
+          ============================================================ -->
+          <section id="view-configuracoes" class="view" data-view-section="configuracoes">
+            <div class="page-header">
+              <h1 class="page-title">Configurações</h1>
+              <p class="page-subtitle">Gerenciamento de preferências e integração do sistema</p>
+            </div>
+
+            <div class="grid-2col">
+              <!-- Esquerda: Preferências -->
+              <div class="card" id="card-preferences">
+                <div class="card-header">
+                  <h2 class="card-title">Preferências</h2>
+                </div>
+
+                <div class="pref-toggles">
+                  <div class="toggle-row">
+                    <label class="toggle-label" for="pref-include-media">Incluir imagem ou vídeo</label>
+                    <label class="switch">
+                      <input type="checkbox" id="pref-include-media" checked />
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+                  <div class="toggle-row">
+                    <label class="toggle-label" for="pref-run-background">Abrir em segundo plano</label>
+                    <label class="switch">
+                      <input type="checkbox" id="pref-run-background" />
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="pref-intervals">
+                  <div class="field-label">Intervalo entre envios</div>
+                  <div class="interval-grid">
+                    <div class="field">
+                      <span class="field-sublabel">Intervalo mínimo</span>
+                      <div class="stepper">
+                        <button type="button" class="step-btn" data-pref-step="min" data-delta="-5">−</button>
+                        <span id="pref-min-val" class="stepper-value">45s</span>
+                        <button type="button" class="step-btn" data-pref-step="min" data-delta="5">+</button>
+                      </div>
+                    </div>
+                    <div class="field">
+                      <span class="field-sublabel">Intervalo máximo</span>
+                      <div class="stepper">
+                        <button type="button" class="step-btn" data-pref-step="max" data-delta="-5">−</button>
+                        <span id="pref-max-val" class="stepper-value">105s</span>
+                        <button type="button" class="step-btn" data-pref-step="max" data-delta="5">+</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pref-actions">
+                  <button type="button" id="btn-save-prefs" class="btn btn--primary">Salvar configurações</button>
+                  <button type="button" id="btn-clear-temp" class="btn btn--secondary">Limpar dados temporários</button>
+                <p id="settingsStatus" class="inline-status" role="status"></p>
+                </div>
+              </div>
+
+              <!-- Direita: Como usar o Chrome -->
+              <div class="card" id="card-chrome-cdp">
+                <div class="card-header">
+                  <h2 class="card-title">Como usar o Chrome</h2>
+                  <p class="card-subtitle">Configuração CDP para conexão remota</p>
+                </div>
+
+                <pre id="cdp-command-block" class="code-block">chrome.exe --remote-debugging-port=9222
+--user-data-dir="C:\MacroPerfil"</pre>
+
+                <div class="cdp-actions">
+                  <button type="button" id="btn-copy-cdp" class="btn btn--secondary btn--sm">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    Copiar comando
+                  </button>
+                </div>
+
+                <ul class="checklist">
+                  <li><span class="check-icon">✓</span> Porta padrão: 9222</li>
+                  <li><span class="check-icon">✓</span> Perfil de usuário persistente ativo</li>
+                  <li><span class="check-icon">✓</span> Mantenha o navegador aberto durante os envios</li>
+                </ul>
+              </div>
+            </div>
+
+            <!-- Card: Apoie o projeto -->
+            <div class="card" id="card-support-project">
+              <div class="card-header">
+                <h2 class="card-title">Apoie o projeto</h2>
+                <p class="card-subtitle">Contribua para manter as atualizações e melhorias contínuas do sistema</p>
+              </div>
+
+              <div class="pix-box">
+                <div class="qr-wrapper" aria-label="QR Code PIX">
+                  <img src="assets/pix-doacao.png" alt="QR Code PIX" class="pix-qr" />
+                </div>
+
+                <div class="pix-details">
+                  <p class="helper-text">Use o QR Code ou o botão para abrir o link de apoio do projeto.</p>
+                  <div class="pix-actions">
+                    <button type="button" id="btn-open-mp" class="btn btn--primary btn--sm">Abrir Mercado Pago</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+        </main>
+
+        <!-- Bottom Status Bar -->
+        <footer id="statusbar" class="statusbar">
+          <div class="statusbar-left">
+            <span id="statusbar-connection-dot" class="status-dot"></span>
+            <span id="statusbar-text">Status: local · dados somente neste computador</span>
+          </div>
+          <div class="statusbar-right">
+            <span id="statusbar-meta">Sem servidor HTTP · file://</span>
+          </div>
+        </footer>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal de Detalhes (Logs) -->
+  <div id="log-detail-modal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-header">
+        <h3 id="modal-title" class="modal-title">Detalhes do evento</h3>
+        <button type="button" id="btn-close-modal" class="win-btn" aria-label="Fechar modal">×</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div class="modal-footer">
+        <button type="button" id="btn-modal-ok" class="btn btn--primary btn--sm">Fechar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"><div id="toast" class="toast" role="status"></div></div>
+
+  <script src="core.js"></script>
+  <script src="screens/publish.js"></script>
+  <script src="screens/groups.js"></script>
+  <script src="screens/logs.js"></script>
+  <script src="screens/settings.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

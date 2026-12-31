@@ -1,0 +1,60 @@
+/* Composition root for the local pywebview UI. Classic scripts work from file://. */
+(() => {
+  'use strict';
+  const UI = window.MacroDivUI;
+  const { state, $, invoke, unwrap, status } = UI;
+  let refreshing = false;
+
+  async function refresh(initial = false) {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const result = unwrap(await invoke('get_state'));
+      state.settings = result.settings || state.settings;
+      state.groups = result.groups || []; state.discovery = result.discovery || [];
+      await UI.screens.groups.refreshFilters();
+      state.queue = result.queue || state.queue; state.queueView = state.queue;
+      await UI.screens.publish.refreshQueueView();
+      state.browser = result.browser || state.browser; state.cookies = result.cookies || state.cookies;
+      state.groupScan = result.group_scan || state.groupScan;
+      if (!state.draft || (initial && !state.dirty)) {
+        state.draft = result.draft || state.draft;
+        UI.screens.publish.populateDraft();
+      }
+      UI.screens.publish.renderConnection(); UI.screens.publish.renderQueue(); UI.screens.groups.renderScan();
+      UI.screens.logs.renderReport();
+      if (state.currentView === 'groups') UI.screens.groups.render();
+      if (state.currentView === 'cookies') await UI.screens.settings.refreshCookies();
+    } catch (error) {
+      if (initial) status('browserOperation', error.message, 'error');
+    } finally { refreshing = false; }
+  }
+  UI.refresh = refresh;
+
+  function bindEvents() {
+    document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => UI.switchView(button.dataset.view)));
+    document.querySelectorAll('[data-go]').forEach(button => button.addEventListener('click', () => UI.switchView(button.dataset.go)));
+    [['btn-win-minimize', 'minimize'], ['btn-win-maximize', 'maximize'], ['btn-win-close', 'close']].forEach(([id, action]) => {
+      const button = document.getElementById(id); if (button) button.addEventListener('click', () => UI.windowControl(action));
+    });
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') UI.closeLogDetail(); });
+    UI.screens.publish.bind(); UI.screens.groups.bind(); UI.screens.logs.bind(); UI.screens.settings.bind();
+  }
+
+  async function init() {
+    bindEvents();
+    UI.screens.publish.toggleConnectionFields(); UI.screens.publish.toggleMode();
+    let loaded = false;
+    try {
+      const boot = unwrap(await invoke('get_boot_state'));
+      state.settings = boot.settings || state.settings; state.draft = boot.draft || state.draft;
+      UI.screens.publish.populateDraft(); UI.screens.publish.renderConnection(); UI.screens.publish.renderQueue(); UI.screens.groups.renderScan();
+      loaded = true;
+    } catch (_) {
+      // Older/local test shells may not expose the lightweight boot method.
+    }
+    await refresh(!loaded);
+    setInterval(() => refresh(false), 2500);
+  }
+  document.addEventListener('DOMContentLoaded', init);
+})();
