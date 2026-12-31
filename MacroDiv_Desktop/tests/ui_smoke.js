@@ -129,7 +129,7 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   elements['marketplace-mode'].value = 'sale';
   const salePayload = context.MacroDivUI.screens.marketplace.payload();
   if (JSON.stringify(salePayload.group_urls) !== JSON.stringify(['https://www.facebook.com/groups/123/'])) throw Error('Sale inherited a non-selected group destination');
-  if (salePayload.items[0].encontro_publico !== true || salePayload.items[0].retirada !== true || salePayload.items[0].entrega !== true) throw Error('Meeting preferences did not default to checked');
+  if (salePayload.items[0].encontro_publico !== false || salePayload.items[0].retirada !== false || salePayload.items[0].entrega !== false) throw Error('Meeting preferences did not default to unchecked');
   elements['dest-group-list'].value = 'selected';
   elements['textarea-manual-links'].value = '';
   context.MacroDivUI.screens.marketplace.renderGroupSummary();
@@ -150,6 +150,37 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   context.MacroDivUI.state.groupSelectionTouched = true;
   elements['marketplace-mode'].value = 'marketplace';
   if (context.MacroDivUI.screens.marketplace.payload().group_urls.length !== 0) throw Error('Marketplace payload inherited group destinations');
+
+  // New Marketplace controls: default unchecked preferences, JSON import/export,
+  // intervals and the aligned photo chips.
+  elements['marketplace-interval-min'].value = '7';
+  elements['marketplace-interval-max'].value = '15';
+  const mktPayload = context.MacroDivUI.screens.marketplace.payload();
+  if (mktPayload.interval_min !== 7 || mktPayload.interval_max !== 15) throw Error('Marketplace intervals were not read from the form');
+  elements['marketplace-interval-min'].value = '20';
+  elements['marketplace-interval-max'].value = '10';
+  context.MacroDivUI.state.marketplaceDraft = { mode: 'marketplace', quantity: 1, rotation: 'sequential', items: [{ titulo: 'T', preco: '1', condicao: 'good', categoria: 'C', descricao: 'D', disponibilidade: 'Anunciar como item único', localizacao: 'S', fotos: [{ id: 'f', name: 'foto.png', kind: 'image' }], encontro_publico: false, retirada: false, entrega: false }], group_urls: [] };
+  context.MacroDivUI.screens.marketplace.populateDraft();
+  elements['marketplace-interval-min'].value = '20';
+  elements['marketplace-interval-max'].value = '10';
+  const badIntervalPayload = context.MacroDivUI.screens.marketplace.payload();
+  let intervalError = '';
+  try { context.MacroDivUI.screens.marketplace.validate(badIntervalPayload); } catch (error) { intervalError = error.message; }
+  if (!intervalError.includes('intervalo mínimo')) throw Error('Marketplace interval order was not validated');
+  elements['marketplace-interval-min'].value = '45';
+  elements['marketplace-interval-max'].value = '105';
+  if (!html.includes('id="marketplace-export-json"') || !html.includes('id="marketplace-load-json"') || !html.includes('id="importMarketplaceMessages"')) throw Error('Marketplace JSON controls are missing');
+  if (!html.includes('id="salePublic" />') || html.includes('id="salePublic" checked')) throw Error('Legacy meeting preferences are still checked');
+  const marketplaceHtml = elements['marketplace-slots'].innerHTML || '';
+  context.MacroDivUI.state.marketplaceDraft = { mode: 'marketplace', quantity: 1, rotation: 'sequential', interval_min: 7, interval_max: 15, items: [{ titulo: 'T', preco: '1', condicao: 'good', categoria: 'C', descricao: 'D', disponibilidade: 'Anunciar como item único', localizacao: 'S', fotos: [{ id: 'f', name: 'nome-de-arquivo-muito-comprido-para-testar-truncamento.png', kind: 'image' }], encontro_publico: false, retirada: false, entrega: false }], group_urls: [] };
+  context.MacroDivUI.screens.marketplace.populateDraft();
+  const renderedSlots = elements['marketplace-slots'].innerHTML || '';
+  if (!renderedSlots.includes('media-chip-name')) throw Error('Photo name chip is missing the ellipsis wrapper');
+  if (!renderedSlots.includes('class="media-chip-name" title=')) throw Error('Photo name chip is missing its full-name tooltip');
+  const css = fs.readFileSync(path.join(root, 'compat.css'), 'utf8');
+  if (!css.includes('.marketplace-slot .media-chip-name') || !css.includes('text-overflow: ellipsis') || !css.includes('text-overflow: ellipsis')) throw Error('Photo chip ellipsis CSS is missing');
+  if (!css.includes('.marketplace-slot .batch-actions') || !css.includes('grid-template-columns: repeat(2, minmax(0, 1fr))')) throw Error('Photo action alignment CSS is missing');
+  void marketplaceHtml;
 
   context.MacroDivUI.state.currentView = 'publish';
   context.MacroDivUI.state.draft = {

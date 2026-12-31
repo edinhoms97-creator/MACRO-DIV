@@ -159,6 +159,31 @@ class RuntimeContractTests(unittest.TestCase):
         self.assertIn('clearSlotPhotos', marketplace)
         self.assertIn('continue_marketplace_flow', marketplace)
 
+    def test_marketplace_controls_intervals_json_and_unchecked_preferences(self):
+        html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')
+        marketplace = (ROOT / 'ui' / 'screens' / 'marketplace.js').read_text(encoding='utf-8')
+        publish = (ROOT / 'ui' / 'screens' / 'publish.js').read_text(encoding='utf-8')
+        css = (ROOT / 'ui' / 'compat.css').read_text(encoding='utf-8')
+        for element_id in (
+            'marketplace-interval-min', 'marketplace-interval-max',
+            'marketplace-export-json', 'marketplace-load-json', 'importMarketplaceMessages',
+            'marketplace-json-target',
+        ):
+            self.assertIn(f'id="{element_id}"', html)
+        self.assertIn('Intervalo mínimo (segundos)', html)
+        self.assertIn('Intervalo máximo (segundos)', html)
+        self.assertNotIn('id="salePublic" checked', html)
+        self.assertNotIn('id="salePickup" checked', html)
+        self.assertNotIn('id="saleDelivery" checked', html)
+        self.assertIn('encontro_publico: false, retirada: false, entrega: false', marketplace)
+        self.assertNotIn('meetingPreferences.public === undefined', marketplace)
+        self.assertNotIn('meetingPreferences[key] === undefined ? true', publish)
+        self.assertIn('download_marketplace_messages', marketplace)
+        self.assertIn('import_marketplace_messages', marketplace)
+        self.assertIn('.marketplace-slot .media-chip-name', css)
+        self.assertIn('text-overflow: ellipsis', css)
+        self.assertIn('.marketplace-slot .batch-actions', css)
+
     def test_packaging_and_runtime_resolve_the_new_brand_asset(self):
         import main
         spec = (ROOT / 'MacroDiv_Desktop.spec').read_text(encoding='utf-8')

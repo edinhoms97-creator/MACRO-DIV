@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import os
 import threading
@@ -17,7 +18,13 @@ from .groups import GroupManager, filter_groups, normalize_group_criteria
 from .logs import LogManager
 from .marketplace_flows import MarketplaceFlowRunner, item_from_payload
 from .media import MediaManager
-from .presets import build_message_bundle, parse_message_bundle, unique_id
+from .presets import (
+    build_marketplace_bundle,
+    build_message_bundle,
+    parse_marketplace_bundle,
+    parse_message_bundle,
+    unique_id,
+)
 from .preview import attachment_preview, link_thumbnail
 from .queue import QueueManager, build_queue_entries
 from .storage import AppPaths, DEFAULT_CHROME_PATH, DEFAULT_PROFILE_DIR, LocalRepository
@@ -380,7 +387,8 @@ class DesktopAPI:
                 return bool(raw[field])
             if key in preferences:
                 return preferences[key] is True
-            return True
+            # Meeting preferences start unchecked by default.
+            return False
 
         return {
             "titulo": str(raw.get("titulo", raw.get("title", "")) or ""),
@@ -413,6 +421,7 @@ class DesktopAPI:
             rotation = str(payload.get("rotation", payload.get("modo_rotacao", "sequential")) or "sequential").lower()
             if rotation not in {"sequential", "random", "off"}:
                 raise ValueError("O modo de rotação é inválido.")
+            interval_min, interval_max = self._marketplace_intervals(payload)
             raw_items = payload.get("items", [])
             if not isinstance(raw_items, list) or len(raw_items) > 6:
                 raise ValueError("Use no máximo 6 anúncios no rascunho.")
@@ -434,12 +443,30 @@ class DesktopAPI:
                     urls.append(destination)
             draft = {
                 "mode": mode, "quantity": quantity, "rotation": rotation,
+                "interval_min": interval_min, "interval_max": interval_max,
                 "items": items, "group_urls": urls, "updated_at": utc_now(),
             }
             self.repository.set("marketplace.json", draft)
             return {"ok": True, "draft": copy_draft(draft)}
         except Exception as exc:
             return self._error(exc)
+
+    def _marketplace_intervals(self, payload: dict[str, Any]) -> tuple[float, float]:
+        """Validate the Marketplace batch interval without touching common posts."""
+        raw_min = payload.get("interval_min", payload.get("intervalo_min", 45))
+        raw_max = payload.get("interval_max", payload.get("intervalo_max", 105))
+        try:
+            low = float(45 if raw_min is None or raw_min == "" else raw_min)
+            high = float(105 if raw_max is None or raw_max == "" else raw_max)
+        except (TypeError, ValueError):
+            raise ValueError("Informe intervalos numéricos em segundos.")
+        if low < 0 or high < 0:
+            raise ValueError("Informe intervalos em segundos.")
+        if low > high:
+            raise ValueError("O intervalo mínimo não pode ser maior que o máximo.")
+        if high > 3600:
+            raise ValueError("Use intervalos de até 3600 segundos.")
+        return low, high
 
     def _prepare_marketplace_operation(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -475,9 +502,11 @@ class DesktopAPI:
         # contains one. Group sale never navigates to the Marketplace URL.
         if mode == "marketplace":
             urls = []
+        interval_min, interval_max = self._marketplace_intervals(merged)
         return {
             "operation_id": uuid.uuid4().hex, "mode": mode, "items": items,
             "quantity": quantity, "rotation": rotation, "group_urls": urls,
+            "interval_min": interval_min, "interval_max": interval_max,
         }
 
     def start_marketplace_flow(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -561,13 +590,28 @@ class DesktopAPI:
             )
             with self._marketplace_lock:
                 self._marketplace_runner = runner
+            low = prepared.get("interval_min", 45)
+            high = prepared.get("interval_max", 105)
             if prepared["mode"] == "marketplace":
-                return runner.publicar_marketplace_item_lote(
-                    page, prepared["items"], prepared["quantity"], prepared["rotation"],
+                method = runner.publicar_marketplace_item_lote
+                args = (page, prepared["items"], prepared["quantity"], prepared["rotation"])
+            else:
+                method = runner.publicar_grupo_venda_item
+                args = (page, prepared["group_urls"], prepared["items"], prepared["rotation"])
+            # Older runner doubles only accept the four positional arguments.
+            # Intervals are keyword-only in the runner, so never pass them
+            # positionally (that would collide with budget_seconds_per_item).
+            try:
+                parameters = inspect.signature(method).parameters
+                accepts_intervals = "interval_min" in parameters or any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters.values()
                 )
-            return runner.publicar_grupo_venda_item(
-                page, prepared["group_urls"], prepared["items"], prepared["rotation"],
-            )
+            except (TypeError, ValueError):
+                accepts_intervals = False
+            if accepts_intervals:
+                return method(*args, interval_min=low, interval_max=high)
+            return method(*args)
         finally:
             if page is not None:
                 try:
@@ -911,6 +955,88 @@ class DesktopAPI:
                 "draft": copy_draft(draft),
             }
         except Exception as exc:
+            return self._error(exc)
+
+    def export_marketplace_messages(self, include_attachments: bool = True) -> dict[str, Any]:
+        """Build a portable Marketplace-only bundle (never the common draft)."""
+        try:
+            draft = copy_draft(self.repository.get("marketplace.json"))
+            payload = build_marketplace_bundle(draft, self.media, include_attachments=bool(include_attachments))
+            return {"ok": True, "preset": payload, "path": None}
+        except Exception as exc:
+            return self._error(exc)
+
+    def download_marketplace_messages(self, include_attachments: bool = True) -> dict[str, Any]:
+        """Choose a local JSON destination for the Marketplace slots."""
+        try:
+            filename = "macro-div-marketplace-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".json"
+            destination = self._save_file_path(filename)
+            if destination is None:
+                return {"ok": False, "error": "Exportação cancelada.", "erro": "Exportação cancelada.", "cancelled": True}
+            draft = copy_draft(self.repository.get("marketplace.json"))
+            payload = build_marketplace_bundle(draft, self.media, include_attachments=bool(include_attachments))
+            target = Path(destination)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            return {"ok": True, "path": str(target), "items": len(payload["items"])}
+        except Exception as exc:
+            return self._error(exc)
+
+    def import_marketplace_messages(self, payload: Any, include_attachments: bool = True) -> dict[str, Any]:
+        """Validate a Marketplace bundle before touching marketplace.json/media."""
+        created_media: list[str] = []
+        try:
+            parsed = parse_marketplace_bundle(payload, include_attachments=bool(include_attachments))
+            items = []
+            for item in parsed["items"]:
+                photos = []
+                for photo in item.get("fotos", item.get("photos", [])):
+                    added = self.media._save_bytes(photo["bytes"], photo["name"], photo["type"])
+                    created_media.append(added["id"])
+                    photos.append(self.media.public_metadata(added))
+                cleaned = self._clean_marketplace_item({
+                    "titulo": item["titulo"], "preco": item["preco"], "condicao": item["condicao"],
+                    "categoria": item["categoria"], "descricao": item["descricao"],
+                    "disponibilidade": item["disponibilidade"], "localizacao": item["localizacao"],
+                    "fotos": photos,
+                    "encontro_publico": item["encontro_publico"], "retirada": item["retirada"],
+                    "entrega": item["entrega"], "rotulo_ia": item["rotulo_ia"],
+                    "promover_apos_publicar": item["promover_apos_publicar"],
+                    "grupos_extra": item["grupos_extra"],
+                })
+                items.append(cleaned)
+            if not items:
+                raise ValueError("O arquivo não contém itens do Marketplace.")
+            mode = parsed["mode"] or "marketplace"
+            if mode == "marketplace":
+                for item in items:
+                    item["grupos_extra"] = []
+            quantity = int(parsed["quantity"] or 1)
+            if not 1 <= quantity <= 6:
+                quantity = 1
+            rotation = parsed["rotation"] if parsed["rotation"] in {"sequential", "random", "off"} else "sequential"
+            interval_min, interval_max = self._marketplace_intervals(parsed)
+            urls = []
+            if mode == "sale":
+                for value in parsed["group_urls"] or []:
+                    destination = group_url(value)
+                    if not destination:
+                        raise ValueError("Há um link de grupo inválido no preset do Marketplace.")
+                    if destination not in urls:
+                        urls.append(destination)
+            draft = {
+                "mode": mode, "quantity": quantity, "rotation": rotation,
+                "interval_min": interval_min, "interval_max": interval_max,
+                "items": items, "group_urls": urls, "updated_at": utc_now(),
+            }
+            self.repository.set("marketplace.json", draft)
+            return {"ok": True, "imported": len(items), "draft": copy_draft(draft), "newMedia": len(created_media)}
+        except Exception as exc:
+            for media_id in created_media:
+                try:
+                    self.media.remove(media_id)
+                except Exception:
+                    pass
             return self._error(exc)
 
     def export_messages(self, include_attachments: bool = True) -> dict[str, Any]:

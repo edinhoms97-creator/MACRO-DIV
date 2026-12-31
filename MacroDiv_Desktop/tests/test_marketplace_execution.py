@@ -79,7 +79,7 @@ class ExecutionRunner(MarketplaceFlowRunner):
     def _wait_and_reload_if_needed(self, *args, **kwargs):
         return True
 
-    def _fill_item_fields(self, _page, _scope, _item):
+    def _fill_item_fields(self, _page, _scope, _item, **_kwargs):
         return {name: True for name in (
             "fotos_ok", "titulo_ok", "preco_ok", "cat_ok", "cond_ok", "desc_ok",
             "disp_ok", "loc_ok", "public_ok", "pickup_ok", "delivery_ok",
@@ -128,6 +128,77 @@ class MarketplaceExecutionTests(unittest.TestCase):
         self.assertEqual(self.page.next_button.clicks, 1)
         self.assertEqual(self.page.post_button.clicks, 1)
         self.assertEqual(self.page.goto_calls, [MARKETPLACE_URL])
+        log = (Path(self.temporary.name) / "envios.jsonl").read_text(encoding="utf-8")
+        for step in ("upload_ok", "campos_ok", "local_ok", "avancar_ok", "publicado_ok"):
+            self.assertIn(f'"reason": "{step}"', log)
+
+    def test_batch_interval_is_applied_between_ads(self):
+        slept = []
+        runner = ExecutionRunner(
+            log_dir=self.temporary.name,
+            sleep=lambda seconds: slept.append(seconds),
+        )
+        runner.page = self.page
+        results = runner.publicar_marketplace_item_lote(
+            self.page, [self.item, self.item], quantidade=2,
+            interval_min=7, interval_max=7,
+        )
+        self.assertEqual([result["status"] for result in results], ["sucesso", "sucesso"])
+        self.assertGreaterEqual(slept.count(7.0), 1)
+
+    def test_closed_form_tab_is_replaced_before_location_selection(self):
+        class Context:
+            def __init__(self, closed, live):
+                self.pages = [closed, live]
+
+        live = ExecutionPage()
+        live.goto(MARKETPLACE_URL)
+        live.stage = "form"
+        live.url = MARKETPLACE_URL
+        closed = ExecutionPage()
+        closed.goto(MARKETPLACE_URL)
+        closed.stage = "form"
+        closed.url = MARKETPLACE_URL
+        closed.is_closed = lambda: True
+        context = Context(closed, live)
+        base_first_visible = ExecutionRunner._first_visible
+
+        def argument_aware(self, scope, selectors):
+            page = scope if isinstance(scope, ExecutionPage) else None
+            if page is None:
+                return base_first_visible(self, scope, selectors)
+            joined = " ".join(selectors)
+            marketplace = "/marketplace/" in page.url
+            if "Avançar" in joined and marketplace and page.stage in {"form", "audience"}:
+                return page.next_button
+            if any(label in joined for label in ("Postar", "Publicar")) and marketplace and page.stage == "audience":
+                return page.post_button
+            if "Avançar" in joined and not marketplace and page.stage == "form":
+                return page.advance
+            if any(label in joined for label in ("Postar", "Publicar")) and not marketplace and page.stage == "review":
+                return page.final
+            if "Vender algo" in joined and page.stage == "group":
+                return page.opener
+            if "Item para venda" in joined and page.stage == "chooser":
+                return page.sale_type
+            return None
+
+        runner = ExecutionRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        runner.page = closed
+        runner._first_visible = argument_aware.__get__(runner, ExecutionRunner)
+        results = runner.publicar_marketplace_item_lote(
+            closed, [self.item], quantidade=1, context=context,
+            interval_min=0, interval_max=0,
+        )
+        self.assertEqual(results[0]["status"], "sucesso")
+        # The runner continues on the live tab and never closes the form tab.
+        self.assertEqual(live.post_button.clicks, 1)
+        self.assertEqual(closed.post_button.clicks, 0)
+        messages = [call for call in closed.goto_calls]
+        self.assertTrue(messages)
+        log = (Path(self.temporary.name) / "envios.jsonl").read_text(encoding="utf-8")
+        for step in ("upload_ok", "campos_ok", "local_ok", "avancar_ok", "publicado_ok"):
+            self.assertIn(f'"reason": "{step}"', log)
 
     def test_group_sale_selects_item_and_confirms_exact_group_post(self):
         url = "https://www.facebook.com/groups/123/"
@@ -142,8 +213,8 @@ class MarketplaceExecutionTests(unittest.TestCase):
 
     def test_location_failure_is_logged_and_next_item_continues(self):
         class LocationFailureRunner(ExecutionRunner):
-            def _fill_item_fields(self, page, scope, item):
-                checks = super()._fill_item_fields(page, scope, item)
+            def _fill_item_fields(self, page, scope, item, **kwargs):
+                checks = super()._fill_item_fields(page, scope, item, **kwargs)
                 if item.titulo == "Falha":
                     checks["loc_ok"] = False
                     self._location_error = "dropdown de localização atrasado"

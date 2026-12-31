@@ -128,7 +128,7 @@ class MarketplaceFlowTests(unittest.TestCase):
         calls = []
         self.runner._fill_scope_text = lambda _scope, labels, value: calls.append(("text", labels, value)) or True
         self.runner._select_combobox_option = lambda _page, _scope, labels, value: calls.append(("select", labels, value)) or True
-        self.runner._fill_location_autocomplete = lambda _page, _scope, value: calls.append(("location", value)) or True
+        self.runner._fill_location_autocomplete = lambda _page, _scope, value, *_rest: calls.append(("location", value)) or True
         self.runner._set_checkbox_by_text = lambda _scope, labels, desired: calls.append(("checkbox", labels, desired)) or True
         item = item_from_payload({
             "titulo": "Item", "preco": "10,00", "condicao": "new", "categoria": "Diversos",
@@ -140,7 +140,8 @@ class MarketplaceFlowTests(unittest.TestCase):
         self.assertEqual(scope.files.paths, list(MARKETPLACE_PHOTO_SEQUENCE))
         checkboxes = [call for call in calls if call[0] == "checkbox"]
         self.assertEqual(len(checkboxes), 3)
-        self.assertTrue(all(call[2] is True for call in checkboxes))
+        # Meeting preferences start unchecked by default.
+        self.assertTrue(all(call[2] is False for call in checkboxes))
 
     def test_location_autocomplete_waits_and_selects_first_visible_option(self):
         sleeps = []
@@ -419,6 +420,68 @@ class MarketplaceFlowTests(unittest.TestCase):
         self.assertFalse(self.runner._group_confirmation(page, "https://www.facebook.com/groups/123/", self.item()))
         page.url = "https://www.facebook.com/groups/123/"
         self.assertTrue(self.runner._group_confirmation(page, "https://www.facebook.com/groups/123/", self.item()))
+
+    def test_marketplace_json_roundtrip_is_separate_from_common_messages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=ROOT, defer_startup=True)
+            try:
+                saved = api.save_media("data:image/png;base64,ZmFrZQ==", "1.PNG")
+                self.assertTrue(saved["ok"], saved)
+                draft = api.save_marketplace_draft({
+                    "mode": "marketplace", "quantity": 2, "rotation": "random",
+                    "interval_min": 7, "interval_max": 15,
+                    "items": [{
+                        "titulo": "Item", "preco": "10,00", "condicao": "novo",
+                        "categoria": "Diversos", "descricao": "Detalhes",
+                        "disponibilidade": "Anunciar como item único",
+                        "localizacao": "São Paulo, SP", "fotos": [saved["media"]],
+                    }],
+                })
+                self.assertTrue(draft["ok"], draft)
+                self.assertEqual(draft["draft"]["interval_min"], 7.0)
+                self.assertEqual(draft["draft"]["interval_max"], 15.0)
+                self.assertEqual(draft["draft"]["items"][0]["encontro_publico"], False)
+                exported = api.export_marketplace_messages()
+                self.assertTrue(exported["ok"], exported)
+                self.assertEqual(exported["preset"]["format"], "macrodiv-marketplace")
+                self.assertEqual(exported["preset"]["interval_min"], 7.0)
+                self.assertEqual(exported["preset"]["items"][0]["fotos"][0]["kind"], "image")
+                imported = api.import_marketplace_messages(exported["preset"])
+                self.assertTrue(imported["ok"], imported)
+                self.assertEqual(imported["imported"], 1)
+                self.assertEqual(imported["draft"]["quantity"], 2)
+                self.assertEqual(imported["draft"]["interval_min"], 7.0)
+                self.assertEqual(imported["draft"]["items"][0]["fotos"][0]["name"], "1.PNG")
+                prepared = api._prepare_marketplace_operation({
+                    "mode": "marketplace", "items": imported["draft"]["items"], "quantity": 2,
+                })
+                self.assertEqual(prepared["interval_min"], 7.0)
+                self.assertEqual(prepared["items"][0].encontro_publico, False)
+                common = {
+                    "schema": 1, "app": "MACRODIV", "format": "macrodiv-messages",
+                    "version": 1, "messages": [{"id": "a", "text": "Mensagem comum"}],
+                }
+                rejected = api.import_marketplace_messages(common)
+                self.assertFalse(rejected["ok"])
+                before = api.repository.get("draft.json")
+                self.assertEqual(api.repository.get("draft.json"), before)
+            finally:
+                api.close()
+
+    def test_marketplace_intervals_are_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=ROOT, defer_startup=True)
+            try:
+                result = api.save_marketplace_draft({
+                    "mode": "marketplace", "items": [], "interval_min": 30, "interval_max": 10,
+                })
+                self.assertFalse(result["ok"])
+                self.assertIn("intervalo mínimo", result["error"])
+                negative = api.save_marketplace_draft({"mode": "marketplace", "items": [], "interval_min": -1})
+                self.assertFalse(negative["ok"])
+                self.assertIn("intervalos", negative["error"])
+            finally:
+                api.close()
 
     def test_desktop_separates_marketplace_and_selected_group_destinations(self):
         with tempfile.TemporaryDirectory() as directory:

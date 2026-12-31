@@ -94,7 +94,7 @@
     $('saleLocation').value = listing.location || '';
     const meetingPreferences = listing.preferences || {};
     ['public', 'pickup', 'delivery'].forEach((key, index) => {
-      $(['salePublic', 'salePickup', 'saleDelivery'][index]).checked = meetingPreferences[key] === undefined ? true : meetingPreferences[key] === true;
+      $(['salePublic', 'salePickup', 'saleDelivery'][index]).checked = meetingPreferences[key] === true;
     });
     toggleConnectionFields(); toggleMode(); updateCdpCommand(); showMessage(0, false); syncMessageTabs();
   }

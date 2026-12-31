@@ -199,3 +199,186 @@ def parse_message_bundle(payload: Any, include_attachments: bool = True) -> dict
         "messages": messages, "mode": mode,
         "includeMedia": payload.get("includeMedia") is not False,
     }
+
+
+MARKETPLACE_FORMAT = "macrodiv-marketplace"
+
+
+def _valid_marketplace_text(value: Any, label: str, maximum: int, required: bool = True) -> str:
+    text = str(value or "").strip()
+    if required and not text:
+        raise ValueError(f"Informe {label} no preset do Marketplace.")
+    if len(text) > maximum:
+        raise ValueError(f"{label.capitalize()} excede o limite de {maximum} caracteres.")
+    return text
+
+
+def build_marketplace_bundle(
+    draft: dict[str, Any], media_manager: Any, include_attachments: bool = True,
+) -> dict[str, Any]:
+    """Build a self-contained JSON preset for Marketplace/sale slots only."""
+    if not isinstance(draft, dict):
+        raise ValueError("Rascunho do Marketplace inválido.")
+    raw_items = draft.get("items") or []
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError("Não há anúncios do Marketplace configurados para salvar.")
+    if len(raw_items) > MAX_MESSAGES:
+        raise ValueError(f"Use no máximo {MAX_MESSAGES} anúncios no Marketplace.")
+    items = []
+    for index, raw in enumerate(raw_items):
+        if not isinstance(raw, dict):
+            raise ValueError(f"O anúncio {index + 1} é inválido.")
+        photos = raw.get("fotos")
+        if photos is None:
+            photos = raw.get("photos") or raw.get("media") or []
+        if not isinstance(photos, list):
+            raise ValueError(f"Os anexos do anúncio {index + 1} são inválidos.")
+        if len(photos) > MAX_PHOTOS:
+            raise ValueError(f"Use até {MAX_PHOTOS} fotos por anúncio.")
+        portable = []
+        if include_attachments:
+            total = 0
+            for photo in photos:
+                if not isinstance(photo, dict):
+                    raise ValueError("Salve as fotos pela interface antes de salvar o JSON do Marketplace.")
+                if photo.get("kind") == "video":
+                    raise ValueError("Os fluxos de venda aceitam somente fotos.")
+                entry = media_manager.portable_media(photo)
+                if entry["kind"] != "image":
+                    raise ValueError("Os fluxos de venda aceitam somente fotos.")
+                total += int(entry["size"] or 0)
+                portable.append(entry)
+            if total > MAX_TOTAL_IMAGE_BYTES:
+                raise ValueError("As fotos de um anúncio devem totalizar no máximo 30 MB.")
+        preferences = raw.get("preferences") if isinstance(raw.get("preferences"), dict) else {}
+        def preference(field, key):
+            if raw.get(field) is not None:
+                return raw.get(field) is True
+            if key in preferences:
+                return preferences[key] is True
+            return False
+        items.append({
+            "titulo": _valid_marketplace_text(raw.get("titulo", raw.get("title")), "o título", 100),
+            "preco": str(raw.get("preco", raw.get("price", "")) or ""),
+            "condicao": normalize_condition_code(raw.get("condicao", raw.get("condition", "good"))),
+            "categoria": _valid_marketplace_text(raw.get("categoria", raw.get("category", "Diversos")), "a categoria", 150),
+            "descricao": str(raw.get("descricao", raw.get("description", raw.get("message", ""))) or ""),
+            "disponibilidade": str(raw.get("disponibilidade", raw.get("availability", "Anunciar como item único")) or "Anunciar como item único"),
+            "localizacao": _valid_marketplace_text(raw.get("localizacao", raw.get("location")), "a localização", 150),
+            "fotos": portable,
+            "encontro_publico": preference("encontro_publico", "public"),
+            "retirada": preference("retirada", "pickup"),
+            "entrega": preference("entrega", "delivery"),
+            "rotulo_ia": raw.get("rotulo_ia") is True,
+            "promover_apos_publicar": raw.get("promover_apos_publicar") is True,
+            "grupos_extra": [str(group) for group in (raw.get("grupos_extra") or [])][:20],
+        })
+    def number(value, fallback):
+        try:
+            return float(fallback if value is None or value == "" else value)
+        except (TypeError, ValueError):
+            return float(fallback)
+    return {
+        "schema": SCHEMA, "app": APP, "format": MARKETPLACE_FORMAT, "version": 1,
+        "exportedAt": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+        "includeMedia": bool(include_attachments),
+        "mode": "sale" if draft.get("mode") == "sale" else "marketplace",
+        "quantity": max(1, min(6, int(number(draft.get("quantity", 1), 1)))),
+        "rotation": str(draft.get("rotation", "sequential") or "sequential"),
+        "interval_min": number(draft.get("interval_min"), 45),
+        "interval_max": number(draft.get("interval_max"), 105),
+        "group_urls": [str(url) for url in (draft.get("group_urls") or [])],
+        "items": items,
+    }
+
+
+def normalize_condition_code(value: Any) -> str:
+    raw = str(value or "good").strip()
+    lowered = raw.lower()
+    if lowered in {"good", "new", "like_new", "fair"}:
+        return lowered
+    if lowered == "novo" or lowered == "new":
+        return "new"
+    if "como novo" in lowered or "estado de novo" in lowered or "like new" in lowered:
+        return "like_new"
+    if "razo" in lowered or "fair" in lowered:
+        return "fair"
+    return "good"
+
+
+def parse_marketplace_bundle(payload: Any, include_attachments: bool = True) -> dict[str, Any]:
+    """Validate a marketplace preset before any draft or media is written."""
+    if not isinstance(payload, dict):
+        raise ValueError("O arquivo não é um preset do Marketplace do MACRODIV.")
+    if payload.get("format") != MARKETPLACE_FORMAT:
+        raise ValueError("Este arquivo é um JSON de mensagens comuns; use Carregar JSON em Publicações.")
+    if payload.get("app") not in {APP, LEGACY_APP} or payload.get("schema") != SCHEMA or payload.get("version", 1) != 1:
+        raise ValueError("A versão do preset do Marketplace não é suportada.")
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list) or not raw_items or len(raw_items) > MAX_MESSAGES:
+        raise ValueError(f"O arquivo deve conter de 1 a {MAX_MESSAGES} anúncios do Marketplace.")
+    mode = payload.get("mode", "marketplace")
+    mode = "sale" if str(mode).lower() in {"sale", "grupo", "grupo-de-vendas"} else "marketplace"
+    try:
+        quantity = int(payload.get("quantity", 1))
+    except (TypeError, ValueError):
+        quantity = 1
+    if quantity < 1:
+        quantity = 1
+    rotation = str(payload.get("rotation", "sequential") or "sequential").lower()
+    if rotation not in {"sequential", "random", "off"}:
+        rotation = "sequential"
+    try:
+        interval_min = float(payload.get("interval_min", 45) if payload.get("interval_min") not in (None, "") else 45)
+        interval_max = float(payload.get("interval_max", 105) if payload.get("interval_max") not in (None, "") else 105)
+    except (TypeError, ValueError):
+        interval_min, interval_max = 45, 105
+    if interval_min < 0 or interval_max < 0 or interval_min > interval_max:
+        raise ValueError("Os intervalos do preset do Marketplace são inválidos.")
+    items = []
+    for index, raw in enumerate(raw_items):
+        if not isinstance(raw, dict):
+            raise ValueError(f"O item {index + 1} do Marketplace é inválido.")
+        raw_photos = raw.get("fotos", raw.get("photos", raw.get("media", []))) or []
+        if not isinstance(raw_photos, list) or len(raw_photos) > MAX_PHOTOS:
+            raise ValueError(f"Os anexos do item {index + 1} são inválidos.")
+        photos = []
+        if include_attachments:
+            for photo_index, photo in enumerate(raw_photos):
+                entry = _attachment(photo, photo_index, "image")
+                photos.append(entry)
+            if sum(photo["size"] for photo in photos) > MAX_TOTAL_IMAGE_BYTES:
+                raise ValueError("As fotos de um anúncio devem totalizar no máximo 30 MB.")
+        preferences = raw.get("preferences") if isinstance(raw.get("preferences"), dict) else {}
+        def preference(field, key):
+            if raw.get(field) is not None:
+                return raw.get(field) is True
+            if key in preferences:
+                return preferences[key] is True
+            return False
+        groups = raw.get("grupos_extra")
+        items.append({
+            "titulo": _valid_marketplace_text(raw.get("titulo", raw.get("title")), "o título", 100),
+            "preco": str(raw.get("preco", raw.get("price", "")) or ""),
+            "condicao": normalize_condition_code(raw.get("condicao", raw.get("condition", "good"))),
+            "categoria": _valid_marketplace_text(raw.get("categoria", raw.get("category", "Diversos")), "a categoria", 150),
+            "descricao": str(raw.get("descricao", raw.get("description", raw.get("message", ""))) or ""),
+            "disponibilidade": str(raw.get("disponibilidade", raw.get("availability", "Anunciar como item único")) or "Anunciar como item único"),
+            "localizacao": _valid_marketplace_text(raw.get("localizacao", raw.get("location")), "a localização", 150),
+            "fotos": photos,
+            "encontro_publico": preference("encontro_publico", "public"),
+            "retirada": preference("retirada", "pickup"),
+            "entrega": preference("entrega", "delivery"),
+            "rotulo_ia": raw.get("rotulo_ia") is True,
+            "promover_apos_publicar": raw.get("promover_apos_publicar") is True,
+            "grupos_extra": [] if mode == "marketplace" else [str(group) for group in (groups or [])][:20],
+        })
+    urls = payload.get("group_urls") or []
+    if not isinstance(urls, list):
+        raise ValueError("A seleção de grupos do preset é inválida.")
+    return {
+        "mode": mode, "quantity": quantity, "rotation": rotation,
+        "interval_min": interval_min, "interval_max": interval_max,
+        "group_urls": [str(url) for url in urls] if mode == "sale" else [],
+        "items": items, "includeMedia": payload.get("includeMedia") is not False,
+    }

@@ -17,7 +17,7 @@
     return {
       titulo: '', preco: '', condicao: 'good', categoria: 'Diversos', descricao: '',
       disponibilidade: 'Anunciar como item único', localizacao: '', fotos: [],
-      encontro_publico: true, retirada: true, entrega: true,
+      encontro_publico: false, retirada: false, entrega: false,
       rotulo_ia: false, promover_apos_publicar: false, grupos_extra: [],
     };
   }
@@ -63,14 +63,15 @@
       categoria: listing.category || 'Diversos', descricao: variation.text || variation.message || '',
       disponibilidade: 'Anunciar como item único', localizacao: listing.location || '',
       fotos: Array.isArray(variation.photos) ? variation.photos : (Array.isArray(variation.media) ? variation.media : []),
-      encontro_publico: meetingPreferences.public === undefined ? true : meetingPreferences.public === true,
-      retirada: meetingPreferences.pickup === undefined ? true : meetingPreferences.pickup === true,
-      entrega: meetingPreferences.delivery === undefined ? true : meetingPreferences.delivery === true,
+      encontro_publico: meetingPreferences.public === true,
+      retirada: meetingPreferences.pickup === true,
+      entrega: meetingPreferences.delivery === true,
       rotulo_ia: false, promover_apos_publicar: false, grupos_extra: [],
     }));
     return {
       mode: legacy.mode === 'sale' ? 'sale' : 'marketplace', quantity: Math.max(1, Math.min(6, items.length)),
-      rotation: 'sequential', items, group_urls: legacy.mode === 'sale' ? (legacy.selected_group_urls || []) : [],
+      rotation: 'sequential', interval_min: 45, interval_max: 105,
+      items, group_urls: legacy.mode === 'sale' ? (legacy.selected_group_urls || []) : [],
     };
   }
   function selectedGroupUrls() {
@@ -93,6 +94,8 @@
     if ($('marketplace-mode')) $('marketplace-mode').value = draft.mode === 'sale' ? 'sale' : 'marketplace';
     if ($('marketplace-quantity')) $('marketplace-quantity').value = String(Math.max(1, Math.min(6, Number(draft.quantity) || 1)));
     if ($('marketplace-rotation')) $('marketplace-rotation').value = ['sequential', 'random', 'off'].includes(draft.rotation) ? draft.rotation : 'sequential';
+    if ($('marketplace-interval-min')) $('marketplace-interval-min').value = String(intervalOr(draft.interval_min, 45));
+    if ($('marketplace-interval-max')) $('marketplace-interval-max').value = String(intervalOr(draft.interval_max, 105));
     renderSlots(); toggleMode(); renderGroupSummary(); renderOperation();
     state.marketplaceDirty = false;
   }
@@ -104,7 +107,7 @@
     if (!slot.fotos.length) return '<span class="helper-text">Nenhuma foto selecionada.</span>';
     return slot.fotos.map((photo, photoIndex) => {
       const name = photoName(photo);
-      return `<span class="media-chip">${photoKind(photo) === 'video' ? 'Vídeo' : 'Foto'}: ${escapeHtml(name)} <button type="button" class="btn btn--danger-subtle btn--sm" data-action="remove-photo" data-slot="${index}" data-photo="${photoIndex}" aria-label="Remover ${escapeHtml(name)}">Remover</button></span>`;
+      return `<span class="media-chip"><span class="media-chip-name" title="${escapeHtml(name)}">${photoKind(photo) === 'video' ? 'Vídeo' : 'Foto'}: ${escapeHtml(name)}</span> <button type="button" class="btn btn--danger-subtle btn--sm" data-action="remove-photo" data-slot="${index}" data-photo="${photoIndex}" aria-label="Remover ${escapeHtml(name)}">Remover</button></span>`;
     }).join('');
   }
   function slotMarkup(slot, index) {
@@ -171,11 +174,21 @@
       grupos_extra: slot.grupos_extra || [],
     };
   }
+  function intervalOr(raw, fallback) {
+    if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : fallback;
+  }
+  function intervalValue(id, fallback) {
+    return intervalOr($(id)?.value, fallback);
+  }
   function payload() {
     const mode = $('marketplace-mode')?.value || 'marketplace';
     return {
       mode, quantity: Number($('marketplace-quantity')?.value || 1),
       rotation: $('marketplace-rotation')?.value || 'sequential',
+      interval_min: intervalValue('marketplace-interval-min', 45),
+      interval_max: intervalValue('marketplace-interval-max', 105),
       items: slots.map(slotPayload),
       group_urls: mode === 'sale' ? selectedGroupUrls() : [],
     };
@@ -193,6 +206,9 @@
       if (data.mode === 'marketplace' && !String(item.categoria || '').trim()) throw new Error(`Informe a categoria do slot ${index + 1}.`);
     });
     if (data.mode === 'sale' && !data.group_urls.length) throw new Error('Selecione ao menos um grupo em Meus grupos.');
+    const min = Number(data.interval_min), max = Number(data.interval_max);
+    if (!Number.isFinite(min) || !Number.isFinite(max) || min < 0 || max < 0) throw new Error('Informe intervalos válidos em segundos.');
+    if (min > max) throw new Error('O intervalo mínimo não pode ser maior que o máximo.');
   }
 
   async function saveDraft() {
@@ -304,6 +320,48 @@
   }
   function refresh() { renderGroupSummary(); renderOperation(); }
 
+  const JSON_TARGET_LABELS = { marketplace: 'Marketplace (Item)', sale: 'Grupo de vendas (Item)' };
+  function jsonTarget() { return $('marketplace-json-target')?.value || 'all'; }
+  async function exportJson() {
+    try {
+      const target = jsonTarget();
+      const data = payload();
+      if (target !== 'all' && data.mode !== target) {
+        throw new Error(`Selecione o destino ${JSON_TARGET_LABELS[data.mode] || data.mode} ou mude o modo de venda para exportar.`);
+      }
+      const saved = unwrap(await invoke('save_marketplace_draft', data));
+      state.marketplaceDraft = saved.draft;
+      state.marketplaceDirty = false;
+      const result = unwrap(await invoke('download_marketplace_messages', true));
+      $('marketplaceBundleStatus').textContent = `${result.items} anúncio(s) e fotos salvos em ${result.path}`;
+      toast('JSON do Marketplace salvo localmente.', 'success');
+    } catch (error) {
+      $('marketplaceBundleStatus').textContent = error.message;
+      toast(error.message, 'error');
+    }
+  }
+  async function importJson(event) {
+    const input = event.target, file = input.files && input.files[0];
+    if (!file) return;
+    try {
+      if (file.size > 600 * 1024 * 1024) throw new Error('O arquivo é grande demais. Divida os anexos e tente novamente.');
+      const payload = JSON.parse(await file.text());
+      const result = unwrap(await invoke('import_marketplace_messages', payload, true));
+      const target = jsonTarget();
+      if (target !== 'all' && result.draft.mode !== target) {
+        throw new Error(`Este JSON é de ${JSON_TARGET_LABELS[result.draft.mode] || result.draft.mode}; selecione o destino correspondente.`);
+      }
+      state.marketplaceDraft = result.draft;
+      state.marketplaceDirty = false;
+      populateDraft();
+      $('marketplaceBundleStatus').textContent = `${result.imported} anúncio(s) carregados. Revise os slots antes de iniciar.`;
+      toast('JSON do Marketplace carregado.', 'success');
+    } catch (error) {
+      $('marketplaceBundleStatus').textContent = `Não foi possível carregar o arquivo: ${error.message}`;
+      toast(error.message, 'error');
+    } finally { input.value = ''; }
+  }
+
   function handleField(event) {
     const target = event.target, index = Number(target.dataset?.slot), field = target.dataset?.field;
     if (!Number.isInteger(index) || !slots[index] || !field || field === 'fotos') return;
@@ -330,6 +388,10 @@
   function bind() {
     on('marketplace-mode', 'change', () => { toggleMode(); scheduleSave(); });
     on('marketplace-quantity', 'input', scheduleSave); on('marketplace-rotation', 'change', scheduleSave);
+    on('marketplace-interval-min', 'input', scheduleSave); on('marketplace-interval-max', 'input', scheduleSave);
+    on('marketplace-export-json', 'click', exportJson);
+    on('marketplace-load-json', 'click', () => $('importMarketplaceMessages')?.click());
+    on('importMarketplaceMessages', 'change', importJson);
     on('marketplace-add-slot', 'click', addSlot); on('marketplace-remove-slot', 'click', removeLastSlot);
     on('marketplace-start', 'click', () => start(false)); on('marketplace-continue', 'click', () => start(true)); on('marketplace-stop', 'click', stop);
     const container = $('marketplace-slots');
@@ -342,6 +404,6 @@
   UI.screens.marketplace = {
     bind, populateDraft, renderSlots, toggleMode, refresh, renderOperation, renderGroupSummary,
     payload, validate, saveDraft, start, stop, addSlot, removeLastSlot, removePhoto, clearSlotPhotos,
-    selectedGroupUrls, handleSlotFiles,
+    selectedGroupUrls, handleSlotFiles, exportJson, importJson,
   };
 })();

@@ -40,6 +40,29 @@
   white-space: nowrap;
 }
 
+/* Top action row and photo chips share one width grid, so the bottom
+   "Foto: ... + Remover" card aligns exactly with the buttons above it. */
+.marketplace-slot .batch-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+.marketplace-slot .batch-actions > .btn {
+  width: 100%;
+  min-width: 0;
+}
+.marketplace-slot .batch-actions > .btn:only-child {
+  grid-column: 1 / -1;
+}
+.marketplace-slot .media-chip .btn {
+  width: auto;
+  min-width: 0;
+  white-space: nowrap;
+}
+
 .form-grid { display: flex; flex-wrap: wrap; gap: 10px; }
 .form-grid .field { flex: 1 1 180px; }
 .form-grid .wide { flex-basis: 100%; }
@@ -328,5 +351,35 @@
 .marketplace-slots,
 .marketplace-results { display: flex; flex-direction: column; gap: 12px; }
 .marketplace-results { flex-direction: row; flex-wrap: wrap; }
-.marketplace-slot .media-chip { align-items: center; gap: 6px; }
+/* The photo row under the buttons must span exactly the same width and
+   right edge as the top "Selecionar fotos"/"Remover todas as fotos" block.
+   Long file names truncate with an ellipsis instead of resizing the row. */
+.marketplace-slot .media-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+.marketplace-slot .media-chip {
+  display: flex;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  overflow: hidden;
+}
+.marketplace-slot .media-chip-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.marketplace-slot .media-chip .btn {
+  flex: 0 0 auto;
+}
 .attachment-actions { justify-content: flex-start; flex-wrap: wrap; }

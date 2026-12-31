@@ -269,7 +269,7 @@
                 <label class="field wide">Categoria<input id="saleCategory" list="categorySuggestions" placeholder="Categoria do item" /><datalist id="categorySuggestions"></datalist></label>
                 <label class="field wide">Localização<input id="saleLocation" list="citySuggestions" placeholder="Cidade e UF" /><datalist id="citySuggestions"></datalist></label>
               </div>
-              <fieldset class="preferences"><legend>Preferências de encontro</legend><div class="preferences-options"><label><input type="checkbox" id="salePublic" checked /> Encontro público</label><label><input type="checkbox" id="salePickup" checked /> Retirada</label><label><input type="checkbox" id="saleDelivery" checked /> Entrega</label></div></fieldset>
+              <fieldset class="preferences"><legend>Preferências de encontro</legend><div class="preferences-options"><label><input type="checkbox" id="salePublic" /> Encontro público</label><label><input type="checkbox" id="salePickup" /> Retirada</label><label><input type="checkbox" id="saleDelivery" /> Entrega</label></div></fieldset>
             </div>
 
             <!-- Card: Destinos e ritmo -->
@@ -398,6 +398,25 @@
                 </select>
               </div>
               <p id="marketplace-mode-hint" class="helper-text">O Marketplace não usa links de grupos. O modo de grupo usa somente os links selecionados em Meus grupos.</p>
+              <div class="form-row marketplace-json-actions">
+                <div class="field">
+                  <label class="field-label" for="marketplace-json-target">JSON das mensagens/slots de venda</label>
+                  <select id="marketplace-json-target" class="input select">
+                    <option value="all">Marketplace (Item) e Grupo de vendas (Item)</option>
+                    <option value="marketplace">Marketplace (Item)</option>
+                    <option value="sale">Grupo de vendas (Item)</option>
+                  </select>
+                </div>
+                <div class="field field--actions">
+                  <span class="field-label">Arquivo do Marketplace</span>
+                  <div class="batch-actions">
+                    <button type="button" id="marketplace-export-json" class="btn btn--secondary btn--sm">Salvar JSON</button>
+                    <button type="button" id="marketplace-load-json" class="btn btn--secondary btn--sm">Carregar JSON</button>
+                    <input type="file" id="importMarketplaceMessages" accept=".json,application/json" hidden />
+                  </div>
+                </div>
+              </div>
+              <p id="marketplaceBundleStatus" class="helper-text" role="status"></p>
             </div>
 
             <div class="card" id="marketplace-batch-card">
@@ -423,6 +442,14 @@
                     <option value="random">Aleatório</option>
                     <option value="off">Repetir o primeiro slot</option>
                   </select>
+                </div>
+                <div class="field" id="marketplace-interval-min-field">
+                  <label class="field-label" for="marketplace-interval-min">Intervalo mínimo (segundos)</label>
+                  <input id="marketplace-interval-min" class="input" type="number" min="0" max="3600" value="45" />
+                </div>
+                <div class="field" id="marketplace-interval-max-field">
+                  <label class="field-label" for="marketplace-interval-max">Intervalo máximo (segundos)</label>
+                  <input id="marketplace-interval-max" class="input" type="number" min="0" max="3600" value="105" />
                 </div>
               </div>
               <p id="marketplace-batch-help" class="helper-text">Marketplace: 1.PNG → 2.PNG → 3.PNG → 4.jpg → 5.jpg → 6.PNG. Grupo de vendas: g1.jpg → g2.jpg → g3.PNG → g6.jpg.</p>

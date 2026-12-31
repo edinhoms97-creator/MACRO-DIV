@@ -13,6 +13,7 @@ or renaming the files.
 """
 from __future__ import annotations
 
+import inspect
 import random
 import time
 import uuid
@@ -120,6 +121,22 @@ def _photo_list(value: Any) -> list[Any]:
     return list(value)
 
 
+def _accepts_extra_context(method: Any) -> bool:
+    """Preserve compatibility with subclasses that override 3-arg helpers."""
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(parameter.kind is inspect.Parameter.VAR_POSITIONAL for parameter in parameters.values()):
+        return True
+    positional = [
+        parameter for parameter in parameters.values()
+        if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    # Bound methods omit self from their signature (4 parameters incl. context).
+    return len(positional) >= 4
+
+
 def item_from_payload(
     raw: ItemAnuncio | dict[str, Any],
     mode: str = "marketplace",
@@ -172,9 +189,9 @@ def item_from_payload(
             return bool(raw[field])
         if key in preferences:
             return preferences[key] is True
-        # The requested item flow checks these options by default. An explicit
-        # false in an existing draft is still respected.
-        return True
+        # Meeting preferences start unchecked. An explicit value in an existing
+        # draft is still respected.
+        return False
 
     listing = validate_listing({
         "kind": "item",
@@ -212,9 +229,9 @@ class ItemAnuncio:
     disponibilidade: str = "Anunciar como item único"
     localizacao: str = "São Vicente, SP"
     fotos: List[str] = field(default_factory=list)
-    encontro_publico: bool = True
-    retirada: bool = True
-    entrega: bool = True
+    encontro_publico: bool = False
+    retirada: bool = False
+    entrega: bool = False
     rotulo_ia: bool = False
     promover_apos_publicar: bool = False
     grupos_extra: List[str] = field(default_factory=list)
@@ -251,6 +268,10 @@ class MarketplaceFlowRunner:
         self._seq_cursor = 0
         self._abort_requested = False
         self._location_error: str | None = None
+        # Active browser context/scope used by field filling without changing
+        # the historical three-argument helper signatures.
+        self._flow_context: Any = None
+        self._flow_destination: str | None = None
 
     def reset_for_new_batch(self) -> None:
         """Make the runner reusable without restarting the desktop app."""
@@ -291,6 +312,135 @@ class MarketplaceFlowRunner:
             except Exception:
                 pass
         return entry
+
+    def _checkpoint(
+        self,
+        submission_id: str,
+        index: int,
+        strategy: str,
+        url: str,
+        group: str,
+        step: str,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        """Record an explicit confirmation for a completed flow step."""
+        record = self._base_record(submission_id, "etapa", index, strategy, url, group)
+        record.update({"error": None, "reason": step})
+        record.update(extra)
+        return self._log(record)
+
+    def _flow_deadline(self, budget_seconds: float | None, fallback: float = 3600.0) -> float:
+        """Safety net for page reloads; there is no rigid 120 s per-item cutoff.
+
+        Each step waits for its own completion checkpoint before the flow
+        advances.  The old ``120`` second budget cut the location autocomplete
+        and closed the form tab.  When ``budget_seconds`` is ``None`` the
+        deadline is only a very wide safety net.
+        """
+        if budget_seconds is None:
+            return self._clock() + fallback
+        return self._clock() + max(1.0, float(budget_seconds))
+
+    def _wait_until(
+        self,
+        condition: Callable[[], bool],
+        seconds: float,
+        interval: float = 0.5,
+    ) -> bool:
+        """Poll ``condition`` until it is confirmed or ``seconds`` elapse."""
+        try:
+            if condition():
+                return True
+        except Exception:
+            pass
+        steps = max(1, int(float(seconds) / max(0.05, float(interval))))
+        for _ in range(steps):
+            if self._aborted():
+                return False
+            self._sleep_for(interval)
+            try:
+                if condition():
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _wait_for_visible(
+        self,
+        scope: Any,
+        selectors: Sequence[str],
+        seconds: float = 6.0,
+        deadline: float | None = None,
+    ) -> Any:
+        """Wait for a button/control that renders asynchronously after a step."""
+        found: list[Any] = []
+
+        def condition() -> bool:
+            if deadline is not None and self._clock() >= deadline:
+                return False
+            candidate = self._first_visible(scope, selectors)
+            if candidate is not None:
+                found.append(candidate)
+                return True
+            return False
+
+        self._wait_until(condition, seconds)
+        return found[-1] if found else None
+
+    def _page_is_closed(self, page: Any) -> bool:
+        try:
+            return bool(page.is_closed())
+        except Exception:
+            return False
+
+    def _resolve_active_page(self, page: Any, context: Any = None, destination: str | None = None) -> Any:
+        """Reattach to the live Facebook tab when the form tab was closed/switched.
+
+        Facebook can close or replace the create-item tab while the location
+        autocomplete is open.  The runner then continues on the correct tab
+        from ``context.pages`` instead of interacting with a closed page.
+        """
+        if context is None or not self._page_is_closed(page):
+            return page
+        try:
+            pages = [candidate for candidate in list(context.pages) if not self._page_is_closed(candidate)]
+        except Exception:
+            return page
+        if not pages:
+            return page
+        try:
+            current_url = str(getattr(page, "url", "") or "")
+        except Exception:
+            current_url = ""
+        target_group = group_base_url(destination) if destination else ""
+        if target_group:
+            for candidate in pages:
+                try:
+                    if group_base_url(str(getattr(candidate, "url", "") or "")) == target_group:
+                        return candidate
+                except Exception:
+                    continue
+        elif destination:
+            for candidate in pages:
+                try:
+                    if same_marketplace_create(str(getattr(candidate, "url", "") or "")):
+                        return candidate
+                except Exception:
+                    continue
+            for candidate in pages:
+                try:
+                    if "/marketplace/" in str(getattr(candidate, "url", "") or ""):
+                        return candidate
+                except Exception:
+                    continue
+        if current_url:
+            for candidate in pages:
+                try:
+                    if str(getattr(candidate, "url", "") or "") == current_url:
+                        return candidate
+                except Exception:
+                    continue
+        return pages[0]
 
     def _select_items(
         self,
@@ -614,17 +764,30 @@ class MarketplaceFlowRunner:
                 continue
         return False
 
-    def _fill_location_autocomplete(self, page: Any, scope: Any, location: str) -> bool:
+    def _fill_location_autocomplete(
+        self,
+        page: Any,
+        scope: Any,
+        location: str,
+        context: Any = None,
+        destination: str | None = None,
+    ) -> bool:
         """Type a location, wait for suggestions and choose the first option.
 
         A suggestion failure is deliberately non-destructive: never press
-        Escape (which can close a Facebook tab/dialog) and never hide the
-        failure. The caller logs ``loc_ok=False`` and continues with the next
-        item instead of aborting the whole batch.
+        Escape (which can close a Facebook tab/dialog), never close the form
+        tab and never hide the failure.  If Facebook closes or switches the
+        tab, the runner reattaches to the correct live tab before selecting
+        an option. The caller logs ``loc_ok=False`` and continues with the
+        next item instead of aborting the whole batch.
         """
         self._location_error = None
         if not location:
             return True
+        page = self._resolve_active_page(page, context, destination)
+        if self._page_is_closed(page):
+            self._location_error = "A aba do formulário foi fechada antes da localização."
+            return False
         try:
             candidates = []
             try:
@@ -636,6 +799,11 @@ class MarketplaceFlowRunner:
             except Exception:
                 pass
             for candidate in candidates:
+                # The tab can be replaced after the first candidate attempt.
+                page = self._resolve_active_page(page, context, destination)
+                if self._page_is_closed(page):
+                    self._location_error = "A aba do formulário foi fechada antes de digitar a localização."
+                    return False
                 try:
                     count = min(self._count(candidate), 10)
                     for index in range(count):
@@ -653,6 +821,12 @@ class MarketplaceFlowRunner:
                             if not self._fill_value(element, location):
                                 continue
                         self._sleep_for(3.0)
+                        # Facebook may close/replace the tab while the
+                        # autocomplete is open. Reattach before clicking.
+                        page = self._resolve_active_page(page, context, destination)
+                        if self._page_is_closed(page):
+                            self._location_error = "A aba do formulário foi fechada durante o autocomplete de localização."
+                            return False
                         options = page.locator('[role="option"], [role="listbox"] li')
                         visible_options = []
                         for option_index in range(min(self._count(options), 30)):
@@ -713,7 +887,25 @@ class MarketplaceFlowRunner:
         # desired value is False. Fail closed instead of silently ignoring it.
         return False
 
-    def _fill_item_fields(self, page: Any, scope: Any, item: ItemAnuncio) -> Dict[str, bool]:
+    def _fill_item_fields(
+        self,
+        page: Any,
+        scope: Any,
+        item: ItemAnuncio,
+        context: Any = None,
+        destination: str | None = None,
+    ) -> Dict[str, bool]:
+        """Fill the item form, including checkbox preferences.
+
+        Every preference is written explicitly (checked or unchecked) so the
+        unchecked default is never a silent no-op.  Failures are reported
+        instead of being hidden.
+        """
+        original_page = page
+        if context is None:
+            context = self._flow_context
+        if destination is None:
+            destination = self._flow_destination
         if not item.fotos:
             return {"fotos_ok": False}
         fotos_ok = False
@@ -750,12 +942,20 @@ class MarketplaceFlowRunner:
         )
         self._location_error = None
         try:
-            location_ok = self._fill_location_autocomplete(page, scope, item.localizacao)
+            if _accepts_extra_context(self._fill_location_autocomplete):
+                location_ok = self._fill_location_autocomplete(page, scope, item.localizacao, context, destination)
+            else:
+                location_ok = self._fill_location_autocomplete(page, scope, item.localizacao)
         except Exception as exc:
             # Even a mocked/legacy runner must not abort the remaining batch
             # because of a location dropdown exception.
             location_ok = False
             self._location_error = str(exc) or "Falha no autocomplete de localização."
+        # A tab switch during the autocomplete must not leave the remaining
+        # fields pointing at a closed page.
+        page = self._resolve_active_page(page, context, destination)
+        if scope is original_page:
+            scope = page
         public_ok = self._set_checkbox_by_text(scope, ("Encontro público", "Public meeting"), item.encontro_publico)
         pickup_ok = self._set_checkbox_by_text(scope, ("Retirada", "Pickup"), item.retirada)
         delivery_ok = self._set_checkbox_by_text(scope, ("Entrega", "Delivery"), item.entrega)
@@ -863,18 +1063,31 @@ class MarketplaceFlowRunner:
         itens: Sequence[ItemAnuncio | dict[str, Any]],
         quantidade: int = 1,
         modo_rotacao: str = "sequential",
-        budget_seconds_per_item: float = 120.0,
+        budget_seconds_per_item: float | None = None,
+        *,
+        interval_min: float = 45.0,
+        interval_max: float = 105.0,
+        context: Any = None,
     ) -> List[Dict[str, Any]]:
-        """Execute 1–6 Marketplace item advertisements in a reusable batch."""
+        """Execute 1–6 Marketplace item advertisements in a reusable batch.
+
+        The old rigid 120 s per-item budget is gone.  Each step waits for its
+        own completion checkpoint and the batch only advances after that
+        confirmation.  ``interval_min``/``interval_max`` are applied between
+        the advertisements of the batch.
+        """
         self.reset_for_new_batch()
         items = self._coerce_items(itens, "marketplace")
         lote = self._select_items(items, quantidade, modo_rotacao)
+        low = max(0.0, float(interval_min or 0.0))
+        high = max(low, float(interval_max or 0.0))
         results: List[Dict[str, Any]] = []
         for index, item in enumerate(lote, start=1):
             if self._aborted():
                 break
             submission_id = _new_id()
-            deadline = self._clock() + max(1.0, float(budget_seconds_per_item))
+            # No rigid 120 s budget: this is a wide safety net for reloads.
+            deadline = self._flow_deadline(budget_seconds_per_item)
             self._log(self._base_record(submission_id, "inicio", index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL) | {
                 "error": None, "reason": "preparando",
                 "modal": {"open": False, "closed": True, "count": 0, "reason": "marketplace_page"},
@@ -884,10 +1097,12 @@ class MarketplaceFlowRunner:
                              status="falha", reason="upload_missing", error="Marketplace exige ao menos 1 foto.")
                 continue
             try:
+                page = self._resolve_active_page(page, context, MARKETPLACE_URL)
                 page.goto(MARKETPLACE_URL, wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 35000))
             except Exception:
                 # The readiness/reload barrier below decides whether the page is usable.
                 pass
+            page = self._resolve_active_page(page, context, MARKETPLACE_URL)
 
             def ready() -> bool:
                 if not same_marketplace_create(getattr(page, "url", "")):
@@ -899,8 +1114,25 @@ class MarketplaceFlowRunner:
                 self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
                              status="falha", reason="page_load_timeout", error="Formulário do Marketplace não carregou dentro do orçamento.")
                 continue
-            self._sleep_for(1.0)
+            # Wait until the scrollable details area is actually present; the
+            # old fixed 1 s sleep advanced before the fields finished mounting.
+            self._wait_until(
+                lambda: self._first_visible(page, (
+                    'label:has-text("Título")', 'label:has-text("Preço")',
+                    'input[type="file"]', '[role="button"]:has-text("Mais detalhes")',
+                )) is not None,
+                8.0,
+            )
+            self._flow_context = context
+            self._flow_destination = MARKETPLACE_URL
             checks = self._fill_item_fields(page, page, item)
+            page = self._resolve_active_page(page, context, MARKETPLACE_URL)
+            if checks.get("fotos_ok"):
+                self._checkpoint(submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL, "upload_ok")
+            # local_ok is confirmed inside the 3 s suggestion wait even if
+            # another field still fails afterwards.
+            if checks.get("loc_ok"):
+                self._checkpoint(submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL, "local_ok")
             missing = self._missing_fields(checks, item, "marketplace")
             if missing:
                 reason, error = self._field_failure(missing)
@@ -908,12 +1140,18 @@ class MarketplaceFlowRunner:
                              status="falha", reason=reason, error=error,
                              baseline=checks)
                 continue
+            self._checkpoint(submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL, "campos_ok")
             # Marketplace audience is not a group-sale destination. Do not
             # inherit legacy extra-group selections in this dedicated flow.
             next_button = self._first_visible(page, (
                 '[role="button"]:has-text("Avançar")', 'button:has-text("Avançar")',
                 '[role="button"]:has-text("Next")', 'button:has-text("Next")',
             ))
+            if next_button is None:
+                next_button = self._wait_for_visible(page, (
+                    '[role="button"]:has-text("Avançar")', 'button:has-text("Avançar")',
+                    '[role="button"]:has-text("Next")', 'button:has-text("Next")',
+                ), 6.0, deadline)
             if next_button is None:
                 self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
                              status="falha", reason="advance_button_missing", error="O botão Avançar não foi encontrado.", baseline=checks)
@@ -928,18 +1166,27 @@ class MarketplaceFlowRunner:
                 self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
                              status="falha", reason="advance_timeout", error="Não foi possível acionar Avançar com segurança.", baseline=checks)
                 continue
-            self._sleep_for(2.5)
-            audience_text = normalize_text(self._page_text(page))
-            advanced = "step=audience" in str(getattr(page, "url", "") or "") or "anunciar nos seus grupos" in audience_text
+            # Advance only after the audience step is confirmed (checkpoint).
+            advanced = self._wait_until(
+                lambda: "step=audience" in str(getattr(page, "url", "") or "")
+                or "anunciar nos seus grupos" in normalize_text(self._page_text(page)),
+                8.0,
+            )
             if not advanced:
                 self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
                              status="falha", reason="advance_timeout", error="Não avançou para a etapa Anunciar nos seus grupos.", baseline=checks)
                 continue
+            self._checkpoint(submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL, "avancar_ok")
 
             post_button = self._first_visible(page, (
                 '[role="button"]:has-text("Postar")', 'button:has-text("Postar")',
                 '[role="button"]:has-text("Publicar")', 'button:has-text("Publicar")',
             ))
+            if post_button is None:
+                post_button = self._wait_for_visible(page, (
+                    '[role="button"]:has-text("Postar")', 'button:has-text("Postar")',
+                    '[role="button"]:has-text("Publicar")', 'button:has-text("Publicar")',
+                ), 6.0, deadline)
             if post_button is None:
                 self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
                              status="falha", reason="button_missing", error="O botão Postar não está disponível na etapa de audiência.", baseline=checks)
@@ -956,11 +1203,13 @@ class MarketplaceFlowRunner:
                 self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
                              status="incerto", reason="automation_error", error=str(exc), click_attempted=True, click_known=False, baseline=checks)
                 break
-            self._sleep_for(7.0)
             boost_closed = self._dismiss_boost_popup_if_present(page)
-            confirmed = self._wait_marketplace_confirmation(page, 8.0, item)
+            confirmed = self._wait_marketplace_confirmation(page, 10.0, item)
             if not confirmed:
                 boost_closed = self._dismiss_boost_popup_if_present(page) or boost_closed
+                confirmed = self._wait_marketplace_confirmation(page, 5.0, item)
+            if confirmed:
+                self._checkpoint(submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL, "publicado_ok")
             self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
                          status="sucesso" if confirmed else "incerto",
                          reason="posted_marketplace_item" if confirmed else "uncertain_confirmation",
@@ -970,7 +1219,18 @@ class MarketplaceFlowRunner:
             if not confirmed:
                 # Never start another advertisement after an unknown final click.
                 break
+            if index < len(lote) and not self._aborted():
+                self._sleep_for(self._batch_interval(low, high))
         return results
+
+    @staticmethod
+    def _batch_interval(low: float, high: float) -> float:
+        """Random wait (seconds) applied between advertisements of the batch."""
+        low = max(0.0, float(low or 0.0))
+        high = max(low, float(high if high is not None else low))
+        if high <= low:
+            return low
+        return random.uniform(low, high)
 
     @staticmethod
     def _is_direct_group_page(url: Any, destination: str) -> bool:
@@ -1063,10 +1323,16 @@ class MarketplaceFlowRunner:
         grupo_urls: Sequence[str],
         itens: Sequence[ItemAnuncio | dict[str, Any]],
         modo_rotacao: str = "sequential",
-        budget_seconds_per_group: float = 120.0,
+        budget_seconds_per_group: float | None = None,
+        *,
+        interval_min: float = 45.0,
+        interval_max: float = 105.0,
+        context: Any = None,
     ) -> List[Dict[str, Any]]:
         """Publish Item para venda only in selected groups that accept classifieds."""
         self.reset_for_new_batch()
+        low = max(0.0, float(interval_min or 0.0))
+        high = max(low, float(interval_max or 0.0))
         if isinstance(grupo_urls, (str, bytes)) or not isinstance(grupo_urls, Sequence):
             raise ValueError("Os links dos grupos devem ser uma lista.")
         destinations = []
@@ -1087,7 +1353,7 @@ class MarketplaceFlowRunner:
                 raise ValueError("Adicione ao menos um item para venda.")
             item = self._select_items(items, 1, modo_rotacao)[0]
             submission_id = _new_id()
-            deadline = self._clock() + max(1.0, float(budget_seconds_per_group))
+            deadline = self._flow_deadline(budget_seconds_per_group)
             self._log(self._base_record(submission_id, "inicio", index, "group_sale_item", destination, destination) | {
                 "error": None, "reason": "preparando",
                 "modal": {"open": False, "closed": True, "count": 0, "reason": "not_observed"},
@@ -1174,7 +1440,14 @@ class MarketplaceFlowRunner:
             # The item type can be inline on the group page or inside the
             # classifieds dialog. Never fill an unrelated page after navigation.
             form_scope = dialog or page
+            self._flow_context = context
+            self._flow_destination = destination
             checks = self._fill_item_fields(page, form_scope, item)
+            page = self._resolve_active_page(page, context, destination)
+            if checks.get("fotos_ok"):
+                self._checkpoint(submission_id, index, "group_sale_item", destination, destination, "upload_ok")
+            if checks.get("loc_ok"):
+                self._checkpoint(submission_id, index, "group_sale_item", destination, destination, "local_ok")
             missing = self._missing_fields(checks, item, "sale")
             if missing:
                 reason, error = self._field_failure(missing)
@@ -1182,6 +1455,7 @@ class MarketplaceFlowRunner:
                              status="falha", reason=reason, error=error,
                              baseline=checks)
                 continue
+            self._checkpoint(submission_id, index, "group_sale_item", destination, destination, "campos_ok")
 
             # Avançar may lead to a review step.  Postar/Publicar is the only
             # final publication click and is attempted at most once.
@@ -1193,8 +1467,17 @@ class MarketplaceFlowRunner:
                     self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
                                  status="falha", reason="advance_timeout", error="Não foi possível acionar Avançar no grupo.", baseline=checks)
                     continue
-                self._sleep_for(1.5)
+                # Only advance after the review step is confirmed.
+                self._wait_until(
+                    lambda: self._visible_dialog(page) is None
+                    or self._first_visible(page, (
+                        '[role="button"]:has-text("Postar")', 'button:has-text("Postar")',
+                        '[role="button"]:has-text("Publicar")', 'button:has-text("Publicar")',
+                    )) is not None,
+                    8.0,
+                )
                 dialog = self._visible_dialog(page) or dialog
+                self._checkpoint(submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination, "avancar_ok")
             final_button = self._first_visible(dialog, (
                 '[role="button"]:has-text("Postar")', 'button:has-text("Postar")',
                 '[role="button"]:has-text("Publicar")', 'button:has-text("Publicar")',
@@ -1218,8 +1501,11 @@ class MarketplaceFlowRunner:
                 self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
                              status="incerto", reason="automation_error", error=str(exc), click_attempted=True, click_known=False, baseline=checks)
                 break
-            self._sleep_for(4.0)
             confirmed = self._wait_group_confirmation(page, destination, item, 8.0)
+            if not confirmed:
+                confirmed = self._wait_group_confirmation(page, destination, item, 4.0)
+            if confirmed:
+                self._checkpoint(submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination, "publicado_ok")
             dialog_open = self._visible_dialog(page) is not None
             self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
                          status="sucesso" if confirmed else "incerto",
@@ -1230,6 +1516,8 @@ class MarketplaceFlowRunner:
                                 "reason": "dialog_open" if dialog_open else "dialog_closed"})
             if not confirmed:
                 break
+            if index < len(destinations) and not self._aborted():
+                self._sleep_for(self._batch_interval(low, high))
         return results
 
 
@@ -1238,14 +1526,20 @@ def publicar_marketplace_item_lote(
     itens: Sequence[ItemAnuncio | dict[str, Any]],
     quantidade: int = 1,
     modo_rotacao: str = "sequential",
-    budget_seconds_per_item: float = 120.0,
+    budget_seconds_per_item: float | None = None,
     *,
+    interval_min: float = 45.0,
+    interval_max: float = 105.0,
+    context: Any = None,
     log_dir: str | Path | None = None,
     log_manager: LogManager | None = None,
 ) -> List[Dict[str, Any]]:
     """Functional entry point for callers that do not need a long-lived runner."""
     runner = MarketplaceFlowRunner(log_dir=log_dir, log_manager=log_manager)
-    return runner.publicar_marketplace_item_lote(page, itens, quantidade, modo_rotacao, budget_seconds_per_item)
+    return runner.publicar_marketplace_item_lote(
+        page, itens, quantidade, modo_rotacao, budget_seconds_per_item,
+        interval_min=interval_min, interval_max=interval_max, context=context,
+    )
 
 
 def publicar_grupo_venda_item(
@@ -1253,11 +1547,17 @@ def publicar_grupo_venda_item(
     grupo_urls: Sequence[str],
     itens: Sequence[ItemAnuncio | dict[str, Any]],
     modo_rotacao: str = "sequential",
-    budget_seconds_per_group: float = 120.0,
+    budget_seconds_per_group: float | None = None,
     *,
+    interval_min: float = 45.0,
+    interval_max: float = 105.0,
+    context: Any = None,
     log_dir: str | Path | None = None,
     log_manager: LogManager | None = None,
 ) -> List[Dict[str, Any]]:
     """Functional entry point for the group-sale item flow."""
     runner = MarketplaceFlowRunner(log_dir=log_dir, log_manager=log_manager)
-    return runner.publicar_grupo_venda_item(page, grupo_urls, itens, modo_rotacao, budget_seconds_per_group)
+    return runner.publicar_grupo_venda_item(
+        page, grupo_urls, itens, modo_rotacao, budget_seconds_per_group,
+        interval_min=interval_min, interval_max=interval_max, context=context,
+    )
