@@ -75,3 +75,32 @@
 /* Keep the existing toast behavior without changing the reference .toast rule. */
 .desktop-toast { opacity: 0; visibility: hidden; transform: translateY(10px); transition: opacity .2s, transform .2s; }
 .desktop-toast.show { opacity: 1; visibility: visible; transform: none; }
+
+/* Desktop library filters: keep the official theme and markup untouched.
+   Seven controls occupy two four-column rows; Filtrar gets its own full row. */
+#card-group-library { min-width: 0; }
+#card-group-library .filter-bar {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  width: 100%;
+  min-width: 0;
+}
+#card-group-library .filter-bar > input,
+#card-group-library .filter-bar > select {
+  width: 100%;
+  min-width: 0;
+}
+#card-group-library #btn-lib-filter {
+  grid-column: 1 / -1;
+  grid-row: 3;
+  width: 100%;
+  min-width: 0;
+}
+#card-group-library .batch-actions,
+#card-group-library .table-wrap { min-width: 0; }
+
+@media (max-width: 700px) {
+  #card-group-library .filter-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #card-group-library #btn-lib-filter { grid-row: 5; }
+}

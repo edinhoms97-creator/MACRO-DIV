@@ -154,6 +154,39 @@
     const pair=pairs.find(p=>selectedImages.includes(p.img));
     const reason=link || authorName && authorAvatars.length?'identified':authorName?(pairKeys.length>1?'avatar_ambiguous':'avatar_missing'):'name_missing';
     const result={authorUrl:link?.href,authorName,authorAvatar:authorAvatars[0],authorAvatars,source:link?'composer_profile':pair?.source || 'unavailable',diagnostic:{...diagnostic,reason}};
+    if(!result.ambiguous && !identityReady(result)){
+      // Facebook occasionally moves the author header after the textbox or
+      // portals it outside the first expected wrapper. Use only strong,
+      // visible profile evidence inside this same root; never borrow a profile
+      // from the feed or from another dialog.
+      const outsideEditor=element=>!element.closest('[contenteditable="true"],textarea,[role="article"],[role="comment"],[data-testid*="comment" i],[data-ad-preview="message"],[data-ad-comet-preview="message"],[data-testid="post_message"],nav,[role="navigation"]');
+      const fallbackLinks=q(root,'a[href]').filter(link=>shown(link) && outsideEditor(link) && !!profile(link.href));
+      const fallbackKeys=[...new Set(fallbackLinks.map(link=>profile(link.href)).filter(Boolean))];
+      const explicitFallback=fallbackLinks.filter(link=>/^(seu perfil|your profile)$/.test(n(link.getAttribute('aria-label'))));
+      const avatarFallback=fallbackLinks.filter(link=>q(link,avatarSelector).some(img=>shown(img) && outsideEditor(img) && !!avatar(img)));
+      const usableFallback=[...new Set([...explicitFallback,...avatarFallback])];
+      if(fallbackKeys.length===1 && usableFallback.length){
+        const fallbackLink=usableFallback[0];
+        const fallbackImages=q(fallbackLink,avatarSelector).filter(img=>shown(img) && outsideEditor(img) && !!avatar(img));
+        const fallbackAvatars=[...new Set(fallbackImages.map(avatar).filter(Boolean))];
+        return {authorUrl:fallbackLink.href,authorName:plausible(text(fallbackLink))?text(fallbackLink):undefined,authorAvatar:fallbackAvatars[0],authorAvatars:fallbackAvatars,source:'composer_profile_fallback',diagnostic:{...diagnostic,reason:'identified_fallback',profileLinks:fallbackLinks.length}};
+      }
+      const named=[];
+      for(const img of q(root,avatarSelector)){
+        if(!shown(img) || !outsideEditor(img))continue;
+        const values=[img.getAttribute('aria-label'),img.getAttribute('alt'),img.closest('[role="img"]')?.getAttribute('aria-label')].filter(Boolean);
+        for(const value of values){
+          const namedAuthor=value.match(/^(?:foto (?:do|de) perfil de|profile (?:picture|photo) of)\s+(.+)$/i)?.[1];
+          if(namedAuthor && plausible(namedAuthor))named.push({name:namedAuthor,img});
+        }
+      }
+      const names=[...new Set(named.map(item=>n(item.name)))];
+      const images=[...new Set(named.map(item=>avatar(item.img)).filter(Boolean))];
+      if(names.length===1 && images.length===1){
+        const pair=named.find(item=>n(item.name)===names[0] && avatar(item.img)===images[0]);
+        return {authorUrl:undefined,authorName:pair.name,authorAvatar:images[0],authorAvatars:images,source:'composer_avatar_label_fallback',diagnostic:{...diagnostic,reason:'identified_fallback'}};
+      }
+    }
     return result;
   }
   function exactMessages(wanted) {

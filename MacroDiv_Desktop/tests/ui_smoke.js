@@ -75,5 +75,14 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
 (async () => {
   await document.ready();
   if (!context.MacroDivUI.screens.publish || !context.MacroDivUI.screens.groups) throw Error('screens missing');
+  api.download_log = async () => ({ ok: true, path: '/tmp/envios.txt' });
+  const saved = await context.MacroDivUI.screens.logs.downloadLog('txt');
+  if (!saved?.ok || elements.toast.textContent !== 'Log salvo em /tmp/envios.txt') throw Error('log save success feedback missing');
+  api.download_log = async () => ({ ok: false, error: 'falha clara ao salvar' });
+  const failed = await context.MacroDivUI.screens.logs.downloadLog('txt');
+  if (failed !== null || elements.toast.textContent !== 'falha clara ao salvar' || !elements.toast.className.includes('error')) {
+    throw Error('log save error feedback missing');
+  }
   console.log('UI_BOOT_PASS');
+  console.log('UI_LOG_FEEDBACK_PASS');
 })().catch(error => { console.error(error); process.exitCode = 1; });

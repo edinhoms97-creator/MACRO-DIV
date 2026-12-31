@@ -77,3 +77,39 @@ if (state.count !== 1 || !state.open || state.closed || state.reason !== 'dialog
   throw Error('bad dialog state ' + JSON.stringify(state));
 }
 console.log('DOM_ACTIVE_DIALOG_PASS');
+
+// Regression for the real log shape: an inert dialog precedes the visible
+// "Criar post" dialog. DOM order must not choose the empty editor.
+const emptyDialog = new Element('', 'dialog');
+const emptyEditor = new Element('', 'dialogEditor');
+emptyEditor.dialog = emptyDialog;
+emptyDialog.editor = emptyEditor;
+const originalQuerySelectorAll = document.querySelectorAll;
+document.querySelectorAll = selector => {
+  if (selector === '[role="dialog"]') return [emptyDialog, dialog];
+  if (selector === '[contenteditable="true"],textarea,input[type="text"]') return [background, emptyEditor, active];
+  return originalQuerySelectorAll(selector);
+};
+const scoped = context.MacroDiv.findComposer();
+if (!scoped || scoped.editor !== active || scoped.root !== dialog) throw Error('inert dialog captured the composer scope');
+if (context.MacroDiv.activeComposerDialog() !== dialog) throw Error('active Composer dialog is not Criar post');
+const multipleState = context.MacroDiv.dialogState();
+if (multipleState.count !== 2 || multipleState.composerCount !== 1 || !multipleState.activeComposer || !multipleState.composer) {
+  throw Error('bad multiple-dialog state ' + JSON.stringify(multipleState));
+}
+if (multipleState.urls.join('|') !== '|Criar post') throw Error('dialog diagnostics changed');
+console.log('DOM_MULTIPLE_DIALOGS_PASS');
+
+// A plain text title is also valid; it must not depend on aria-label.
+const plainTitle = new Element('Criar post', 'plainTitle');
+plainTitle.getAttribute = () => null;
+const originalDialogQuery = dialog.querySelectorAll.bind(dialog);
+dialog.innerText = '';
+dialog.textContent = '';
+dialog.querySelectorAll = selector => {
+  if (selector === 'div,span,p,h1,h2,h3,[role="heading"]') return [plainTitle];
+  return originalDialogQuery(selector);
+};
+const plainTitleComposer = context.MacroDiv.findComposer();
+if (!plainTitleComposer || plainTitleComposer.root !== dialog) throw Error('plain dialog title was not recognized');
+console.log('DOM_PLAIN_TITLE_PASS');

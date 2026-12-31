@@ -66,6 +66,99 @@
     }
     return fallback;
   }
+  function editorDescribed(editor) {
+    return labels(editor).some(label => /^(escreva algo|write something|crie(?: uma)? publicacao|criar publicacao|nova publicacao|novo post|create post|no que voce esta pensando|what's on your mind|mensagem|descricao|description)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/.test(label));
+  }
+  function dialogEditors(dialog) {
+    if (!dialog?.querySelectorAll) return [];
+    const editors = [...dialog.querySelectorAll('[contenteditable="true"],textarea')];
+    editors.push(...dialog.querySelectorAll('input[type="text"]'));
+    return [...new Set(editors)].filter(editor =>
+      visible(editor) && !disabled(editor) && !editor.closest(editorExcluded)
+    );
+  }
+  function dialogLabels(dialog) {
+    const nodes = [dialog];
+    if (dialog?.querySelectorAll) {
+      nodes.push(...dialog.querySelectorAll('[aria-label],[role="heading"],h1,h2,h3'));
+    }
+    const result = [];
+    for (const node of new Set(nodes)) {
+      if (node === dialog) {
+        const labelled = (dialog.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
+          .map(id => document.getElementById(id)?.textContent || '').join(' ');
+        const rootLabels = [dialog.getAttribute('aria-label'), dialog.getAttribute('title'), dialog.getAttribute('placeholder'), labelled]
+          .filter(Boolean).map(norm);
+        result.push(...rootLabels);
+      } else {
+        result.push(...labels(node));
+      }
+    }
+    return result;
+  }
+  function dialogHasCreatePost(dialog) {
+    const pattern = /^(criar post|create post|nova publicacao|novo post|criar publicacao|criar uma publicacao)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
+    if (dialogLabels(dialog).some(label => pattern.test(label))) return true;
+    // Some Facebook versions render the title as a plain div/span. Restrict
+    // the fallback to short, non-interactive text nodes so message content
+    // cannot be mistaken for the dialog title.
+    const nodes = dialog.querySelectorAll?.('div,span,p,h1,h2,h3,[role="heading"]') || [];
+    return [...nodes].some(node => {
+      if (!visible(node) || textOf(node).length > 100) return false;
+      if (node.querySelector('input,textarea,[contenteditable="true"],button,[role="button"],a[href]')) return false;
+      return labels(node).some(label => pattern.test(label));
+    });
+  }
+  function dialogHasOpener(dialog) {
+    if (!dialog?.querySelectorAll) return false;
+    return [...dialog.querySelectorAll('button,[role="button"],a[href],[role="link"]')].some(node => {
+      const target = resolveInteractive(node, dialog);
+      return !!target && visible(target) && !target.closest(excluded) && labels(target).some(label => openerPattern.test(label));
+    });
+  }
+  function composerDialogCandidate(dialog, allowBareTextbox = false) {
+    if (!visible(dialog) || hasSaleFields(dialog)) return null;
+    const editors = dialogEditors(dialog);
+    if (!editors.length) return null;
+    const publish = findPublish(dialog, false);
+    const titled = dialogHasCreatePost(dialog);
+    const described = editors.some(editorDescribed);
+    const opener = dialogHasOpener(dialog);
+    const bareTextbox = editors.some(editor => editor.matches('[contenteditable="true"],textarea'));
+    // A second, empty dialog must not capture the composer scope. In a
+    // multi-dialog page require a composer signal (title, opener, description
+    // or Postar); a bare textbox is accepted only for a single-dialog DOM.
+    if (!publish && !titled && !described && !opener && !(allowBareTextbox && bareTextbox)) return null;
+    return { dialog, editors, publish, titled, described, opener, bareTextbox };
+  }
+  function composerDialogCandidates(dialogs = null) {
+    const visibleDialogs = dialogs || [...document.querySelectorAll('[role="dialog"]')].filter(visible);
+    const candidates = visibleDialogs.map(dialog => composerDialogCandidate(dialog)).filter(Boolean);
+    if (!candidates.length && visibleDialogs.length === 1) {
+      const candidate = composerDialogCandidate(visibleDialogs[0], true);
+      if (candidate) candidates.push(candidate);
+    }
+    return candidates;
+  }
+  function activeComposerDialog() {
+    const candidates = composerDialogCandidates();
+    if (!candidates.length) return null;
+    const active = document.activeElement;
+    const strong = candidates.filter(candidate => candidate.publish || candidate.titled || candidate.opener);
+    const focused = strong.filter(candidate => candidate.editors.some(editor =>
+      active && (editor === active || editor.contains(active))
+    ));
+    if (focused.length === 1) return focused[0].dialog;
+    if (focused.length > 1) return null;
+    // If Facebook leaves an inert dialog beside the real one, a single
+    // Postar-capable or explicitly titled composer beats DOM order.
+    const publishCandidates = candidates.filter(candidate => !!candidate.publish);
+    const titledCandidates = candidates.filter(candidate => candidate.titled);
+    if (titledCandidates.length === 1 && publishCandidates.length === 0) return titledCandidates[0].dialog;
+    if (publishCandidates.length === 1 && titledCandidates.length === 0) return publishCandidates[0].dialog;
+    if (titledCandidates.length === 1 && publishCandidates.length === 1 && titledCandidates[0] === publishCandidates[0]) return titledCandidates[0].dialog;
+    return candidates.length === 1 ? candidates[0].dialog : null;
+  }
   function editorCandidates() {
     const editors = [...document.querySelectorAll('[contenteditable="true"],textarea,input[type="text"]')];
     return editors.filter(editor => {
@@ -93,20 +186,31 @@
     });
   }
   function findComposer() {
-    const candidates = editorCandidates().map((editor, index) => {
-      const root = rootForEditor(editor);
-      let score = index;
-      if (root.matches('[role="dialog"]')) score -= 8;
-      if (findPublish(root, false)) score -= 5;
-      if (editor.matches('[contenteditable="true"][role="textbox"]')) score -= 2;
-      return { editor, root, score };
-    });
-    candidates.sort((left, right) => {
-      const leftDialog = !!left.editor.closest('[role="dialog"]');
-      const rightDialog = !!right.editor.closest('[role="dialog"]');
-      if (leftDialog !== rightDialog) return leftDialog ? -1 : 1;
-      return left.score - right.score;
-    });
+    const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(visible);
+    const activeDialog = activeComposerDialog();
+    if (activeDialog) {
+      const editors = dialogEditors(activeDialog);
+      const active = document.activeElement;
+      const focused = editors.find(editor => active && (editor === active || editor.contains(active)));
+      const editor = focused || editors.find(editorDescribed) ||
+        editors.find(element => element.matches('[contenteditable="true"][role="textbox"]')) || editors[0];
+      // Never pair an editor from one dialog with the root of another during
+      // a React remount. If the active dialog is not readable yet, wait.
+      return editor ? { editor, root: activeDialog } : null;
+    }
+    // An unrecognized or ambiguous modal editor must not make us fall back to
+    // an editor in the feed behind the modal.
+    if (dialogs.some(dialog => dialogEditors(dialog).length)) return null;
+    const candidates = editorCandidates()
+      .filter(editor => !editor.closest('[role="dialog"]'))
+      .map((editor, index) => {
+        const root = rootForEditor(editor);
+        let score = index;
+        if (findPublish(root, false)) score -= 5;
+        if (editor.matches('[contenteditable="true"][role="textbox"]')) score -= 2;
+        return { editor, root, score };
+      });
+    candidates.sort((left, right) => left.score - right.score);
     return candidates[0] || null;
   }
   function composerRoot(editor) {
@@ -117,6 +221,9 @@
     return root && root !== document.body ? root : null;
   }
   function findOpener(root = document, requireEnabled = true) {
+    // Never click a feed opener behind an open dialog: that could create a
+    // second composer while the first one is still mounting.
+    if (root === document && [...document.querySelectorAll('[role="dialog"]')].some(visible)) return null;
     const candidates = [];
     for (const node of root.querySelectorAll('button,[role="button"],a[href],[role="link"]')) {
       const target = resolveInteractive(node, root);
@@ -187,10 +294,23 @@
   }
   function dialogState() {
     const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(visible);
-    const busy = dialogs.some(dialog => dialog.getAttribute('aria-busy') === 'true' || [...dialog.querySelectorAll('[role="progressbar"],[aria-busy="true"],[data-testid*="skeleton" i],[data-testid*="spinner" i],[class*="skeleton" i],[class*="spinner" i]')].some(visible));
-    const composer = dialogs.some(dialog => !!dialog.querySelector('[contenteditable="true"],textarea'));
+    const candidates = composerDialogCandidates(dialogs);
+    const activeDialog = activeComposerDialog();
+    const busyRoot = activeDialog || (dialogs.length === 1 ? dialogs[0] : null);
+    const busy = !!busyRoot && (busyRoot.getAttribute('aria-busy') === 'true' || [...busyRoot.querySelectorAll('[role="progressbar"],[aria-busy="true"],[data-testid*="skeleton" i],[data-testid*="spinner" i],[class*="skeleton" i],[class*="spinner" i]')].some(visible));
+    const composer = !!activeDialog;
     const reason = busy ? 'dialog_busy' : dialogs.length ? 'dialog_open' : 'dialog_closed';
-    return { count: dialogs.length, open: dialogs.length > 0, closed: dialogs.length === 0, busy, composer, reason, urls: dialogs.map(dialog => dialog.getAttribute('aria-label') || '') };
+    return {
+      count: dialogs.length, open: dialogs.length > 0, closed: dialogs.length === 0,
+      busy, composer, reason, urls: dialogs.map(dialog => dialog.getAttribute('aria-label') || ''),
+      // Keep the total visible count for diagnostics, but expose the scoped
+      // composer separately so an inert second dialog cannot authorize/block
+      // the wrong click.
+      composerCount: candidates.length,
+      blockingComposerCount: candidates.filter(candidate => !!candidate.publish).length,
+      activeComposer: composer,
+      activeDialog: activeDialog ? dialogLabels(activeDialog)[0] || activeDialog.getAttribute('aria-label') || '' : null,
+    };
   }
   function saleDialog() {
     const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(dialog => visible(dialog) && hasSaleFields(dialog));
@@ -279,7 +399,7 @@
   }
   globalThis.MacroDiv = {
     norm, exactText, textOf, visible, enabled, disabled, labels, findComposer, composerRoot, findOpener,
-    findDiscussion, findPublish, findNext, editorValue, writeEditor, dialogState, saleDialog, findSaleRoot,
+    activeComposerDialog, findDiscussion, findPublish, findNext, editorValue, writeEditor, dialogState, saleDialog, findSaleRoot,
     mediaCounts, busy, fileInputs, addMediaButton, field, noticeTexts, preflight, hasSaleFields,
   };
 })();

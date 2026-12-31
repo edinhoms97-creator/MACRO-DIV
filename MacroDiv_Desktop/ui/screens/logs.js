@@ -27,14 +27,32 @@
         tbody.append(row);
       });
       renderReport();
-    } catch (error) { toast(error.message, 'error'); }
+    } catch (error) { toast(logError(error), 'error'); }
+  }
+  function logError(error) {
+    return error?.message || String(error || 'Não foi possível concluir a operação local.');
+  }
+  function saveFeedback(result, successMessage, cancelMessage) {
+    // Cancellation is not a backend exception and should not look like a
+    // failed save. Every other false/missing result still goes through unwrap.
+    if (result?.cancelled) { toast(result.error || cancelMessage); return result; }
+    const saved = unwrap(result);
+    if (!saved.path) throw new Error('O Desktop não confirmou o caminho do arquivo salvo.');
+    toast(`${successMessage} ${saved.path}`, 'success');
+    return saved;
   }
   async function downloadLog(format) {
-    try { const result = unwrap(await invoke('download_log', format)); toast(`Log salvo em ${result.path}`, 'success'); }
-    catch (error) { toast(error.message, 'error'); }
+    try { return saveFeedback(await invoke('download_log', format), 'Log salvo em', 'Download cancelado.'); }
+    catch (error) { toast(logError(error), 'error'); return null; }
   }
-  async function openLogs() { try { const result = unwrap(await invoke('open_log_folder')); toast(`Pasta aberta: ${result.path}`, 'success'); } catch (error) { toast(error.message, 'error'); } }
-  async function exportReport() { try { const result = unwrap(await invoke('export_report')); toast(`Relatório salvo em ${result.path}`, 'success'); } catch (error) { toast(error.message, 'error'); } }
+  async function openLogs() {
+    try { const result = unwrap(await invoke('open_log_folder')); toast(`Pasta aberta: ${result.path}`, 'success'); return result; }
+    catch (error) { toast(logError(error), 'error'); return null; }
+  }
+  async function exportReport() {
+    try { return saveFeedback(await invoke('export_report'), 'Relatório salvo em', 'Exportação cancelada.'); }
+    catch (error) { toast(logError(error), 'error'); return null; }
+  }
   function showLogDetail(event) {
     const button = event.target.closest?.('.btn-log-detail'); if (!button) return;
     const entry = state.logs[Number(button.dataset.logIndex)];

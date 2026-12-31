@@ -22,7 +22,7 @@ RUNTIME_FILES = ("shared.js", "verification.js", "evidence.js", "feed-reader.js"
 TRANSIENT_REASONS = {
     "modal_missing", "modal_changed", "secondary_dialog", "busy",
     "button_missing", "button_disabled", "button_timeout", "geometry_unavailable",
-    "composer_open_timeout", "trigger_timeout",
+    "composer_open_timeout", "trigger_timeout", "identity_missing",
 }
 
 
@@ -76,7 +76,7 @@ class Publisher:
 
     def _inject(self, page) -> None:
         try:
-            ready = page.evaluate("!!(globalThis.MacroDiv && globalThis.IIEvidence && globalThis.IIFeedReader && globalThis.IIVerification)")
+            ready = page.evaluate("!!(globalThis.MacroDiv && globalThis.IIEvidence && globalThis.IIFeedReader && globalThis.IIVerification && typeof globalThis.MacroDiv.activeComposerDialog === 'function')")
         except Exception:
             ready = False
         if ready:
@@ -305,6 +305,10 @@ class Publisher:
         composer = self._wait_composer(page, 4)
         if composer:
             return composer
+        # A visible but still mounting dialog must get the full composer wait.
+        # In particular, never fall through to a feed opener behind it.
+        if self._dialog_state(page).get("open"):
+            return self._wait_composer(page, 40)
         if mode == "discussion":
             discussion = self._element(page, "() => window.MacroDiv.findDiscussion()")
             if discussion is not None:
@@ -474,19 +478,50 @@ class Publisher:
 
     def _active_dialog_root(self, page):
         return self._element(page, """() => {
+          const api = window.MacroDiv;
+          if (typeof api.activeComposerDialog === 'function') {
+            return api.activeComposerDialog();
+          }
+          // Compatibility for a page that still has an older injected DOM
+          // adapter. New runtime versions always use the scoped selector above.
           const dialogs = [...document.querySelectorAll('[role="dialog"]')]
-            .filter(dialog => window.MacroDiv.visible(dialog));
+            .filter(dialog => api.visible(dialog));
           return dialogs.find(dialog => dialog.querySelector('[contenteditable="true"],textarea')) || null;
         }""")
 
     def _identity(self, root) -> dict[str, Any]:
+        # Keep the original adapter call as the fast path. The scoped fallback
+        # runs only when the first rendered snapshot does not identify an author.
         identity = root.evaluate("root => globalThis.IIFeedReader.identity(root)")
         ready = root.evaluate("identity => globalThis.IIFeedReader.identityReady(identity)", identity)
+        fallback_error = None
         if not ready:
-            raise PublishError("identity_missing", "Não foi possível identificar com segurança o autor no editor; nenhum clique foi feito.")
+            try:
+                identity = root.evaluate("""(root, direct) => {
+                  const reader = globalThis.IIFeedReader;
+                  if (reader.identityReady(direct)) return direct;
+                  // Re-read the exact active dialog if React mounted or moved its
+                  // author header after the first read. Never borrow identity from
+                  // an unrelated dialog or from the feed behind the composer.
+                  const api = globalThis.MacroDiv;
+                  const active = api && typeof api.activeComposerDialog === 'function' ? api.activeComposerDialog() : null;
+                  const dialog = root.closest?.('[role="dialog"]') || (root.matches?.('[role="dialog"]') ? root : null);
+                  if (active && (active === root || active === dialog)) {
+                    const fallback = reader.identity(active);
+                    if (reader.identityReady(fallback)) return fallback;
+                  }
+                  return direct;
+                }""", identity)
+                ready = root.evaluate("identity => globalThis.IIFeedReader.identityReady(identity)", identity)
+            except Exception as exc:
+                fallback_error = exc
+                ready = False
+        if not ready:
+            detail = f" Detalhe: {fallback_error}" if fallback_error is not None else ""
+            raise PublishError("identity_missing", "Não foi possível identificar com segurança o autor no dialog ativo; nenhum clique foi feito." + detail)
         return identity
 
-    def _wait_identity(self, page, root, attempts: int = 20) -> dict[str, Any]:
+    def _wait_identity(self, page, root, attempts: int = 40) -> dict[str, Any]:
         """Wait for identity in the active dialog without changing _identity's adapter contract."""
         last_error = None
         for attempt in range(max(1, int(attempts))):
@@ -495,7 +530,7 @@ class Publisher:
                 active_root = self._active_dialog_root(page)
                 if active_root is not None:
                     current_root = active_root
-                elif not root.evaluate("el => el.isConnected"):
+                elif root is None or not root.evaluate("el => el.isConnected"):
                     current_root = None
                 if current_root is not None:
                     return self._identity(current_root)
@@ -568,10 +603,35 @@ class Publisher:
             raise PublishError("identity_changed", "A identidade do autor mudou; nenhum clique foi feito.")
         dialogs = self._dialog_state(page)
         root_in_dialog = root.evaluate("el => !!el.closest('[role=\"dialog\"]')")
-        dialog_count = dialogs.get("count", 0)
-        if dialog_count > 1 or (root_in_dialog and dialog_count != 1) or (not root_in_dialog and dialog_count > 0):
-            reason = "secondary_dialog" if dialog_count > 1 or not root_in_dialog else "modal_missing"
-            raise PublishError(reason, "É necessário um único modal visível, ou o composer inline sem outro modal, para autorizar o clique.")
+        dialog_count = int(dialogs.get("count", 0) or 0)
+        active_composer = dialogs.get("activeComposer")
+        composer_count = dialogs.get("composerCount")
+        if root_in_dialog:
+            if active_composer is None:
+                # Older test/page adapters do not expose scoped metadata;
+                # retain their conservative single-dialog contract.
+                if dialog_count != 1:
+                    raise PublishError("secondary_dialog" if dialog_count > 1 else "modal_missing", "O composer não está no único dialog visível.")
+            else:
+                if not active_composer:
+                    reason = "secondary_dialog" if int(composer_count or 0) > 1 else "modal_missing"
+                    raise PublishError(reason, "Não há um dialog de composer ativo e inequivoco para autorizar o clique.")
+                # The root and editor returned by _composer must belong to the
+                # same active dialog, not merely to any visible dialog.
+                root_is_active = root.evaluate("""el => {
+                  const dialog = el.closest('[role="dialog"]');
+                  return !!dialog && window.MacroDiv.activeComposerDialog() === dialog;
+                }""")
+                if not root_is_active:
+                    raise PublishError("modal_changed", "O composer foi trocado de dialog; a validação será refeita.")
+                blocking_count = dialogs.get("blockingComposerCount")
+                if blocking_count is not None and int(blocking_count) > 1:
+                    raise PublishError("secondary_dialog", "Há mais de um composer com Postar visível; feche o dialog irrelevante antes de continuar.")
+        elif dialog_count > 0:
+            # Empty/inert dialogs are ignored only when the new runtime says
+            # there is no composer in them. Legacy snapshots stay strict.
+            if active_composer is None or int(composer_count or 0) > 0:
+                raise PublishError("secondary_dialog", "Há um dialog visível impedindo o composer inline.")
         if root.evaluate("root => window.MacroDiv.busy(root)"):
             raise PublishError("busy", "O Facebook ainda está processando o composer.")
         if media.get("preview_required"):
@@ -601,10 +661,11 @@ class Publisher:
             raise PublishError("button_disabled", "Postar/Publicar está desabilitado.")
         return root, editor, button
 
-    def _stabilize(self, page, validator: Callable[[], tuple], timeout_ms: int = 15000, stable_ms: int = 1600):
+    def _stabilize(self, page, validator: Callable[[], tuple], timeout_ms: int = 30000, stable_ms: int = 1600):
         deadline = time.monotonic() + timeout_ms / 1000
         stable_since = None
         previous_box = None
+        last_error = None
         token = uuid.uuid4().hex
         while time.monotonic() < deadline:
             try:
@@ -635,6 +696,7 @@ class Publisher:
             except PublishError as exc:
                 if exc.reason not in TRANSIENT_REASONS:
                     raise
+                last_error = exc
                 stable_since = None
                 previous_box = None
             except Exception as exc:
@@ -645,6 +707,8 @@ class Publisher:
                 stable_since = None
                 previous_box = None
             self._wait(page, 250)
+        if last_error is not None and last_error.reason == "identity_missing":
+            raise last_error
         raise PublishError("postar_not_stable", "Postar não ficou habilitado e estável a tempo; nenhum clique foi feito.")
 
     def _click_and_observe(self, page, item: dict[str, Any], state: dict[str, Any], validator: Callable[[], tuple], baseline: dict[str, Any], media: dict[str, Any], destination: str, timeout_ms: int = 30000, final_validator: Callable[[], tuple] | None = None) -> dict[str, Any]:
@@ -797,7 +861,7 @@ class Publisher:
         if root is None:
             raise PublishError("editor_missing", "O editor fechou ou foi remontado antes do upload.")
         media = self._attach_media(page, item, root)
-        identity = self._wait_identity(page, root, attempts=20)
+        identity = self._wait_identity(page, root, attempts=40)
         self._capture_modal(page, state)
         baseline_context = self._arm_baseline(page, item, message, destination, media, identity, "common")
         state["baseline"] = baseline_context["baseline"]

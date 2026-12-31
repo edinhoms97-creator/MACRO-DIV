@@ -158,6 +158,72 @@ class DesktopApiTests(unittest.TestCase):
             self.assertEqual(result['draft']['selected_group_urls'], [])
             api.close()
 
+    @staticmethod
+    def fake_webview(window):
+        module = types.ModuleType('webview')
+        module.windows = [window] if window is not None else []
+        module.file_dialog = types.SimpleNamespace(SAVE_FILE='save')
+        return module
+
+    def test_download_log_saves_and_returns_the_real_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=Path(__file__).resolve().parents[1], defer_startup=True)
+            api.logs.record('sub-1', 'resultado', reason='teste')
+            target = Path(directory) / 'saved.txt'
+            window = Mock()
+            # pywebview versions may return either a path string or a list.
+            window.create_file_dialog.return_value = str(target)
+            with patch.dict(sys.modules, {'webview': self.fake_webview(window)}):
+                result = api.download_log('TXT')
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['path'], str(target))
+            self.assertEqual(target.read_bytes(), api.logs.txt_path.read_bytes())
+            window.create_file_dialog.assert_called_once()
+            api.close()
+
+    def test_download_log_reports_cancellation_and_write_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=Path(__file__).resolve().parents[1], defer_startup=True)
+            api.logs.record('sub-1', 'resultado', reason='teste')
+            cancelled_window = Mock()
+            cancelled_window.create_file_dialog.return_value = None
+            with patch.dict(sys.modules, {'webview': self.fake_webview(cancelled_window)}):
+                cancelled = api.download_log('txt')
+            self.assertFalse(cancelled['ok'])
+            self.assertTrue(cancelled['cancelled'])
+            self.assertIn('cancelado', cancelled['error'])
+
+            missing_window = self.fake_webview(None)
+            with patch.dict(sys.modules, {'webview': missing_window}):
+                missing = api.download_log('txt')
+            self.assertFalse(missing['ok'])
+            self.assertIn('janela', missing['error'])
+
+            failed_window = Mock()
+            failed_window.create_file_dialog.return_value = [str(Path(directory) / 'missing' / 'log.txt')]
+            with patch.dict(sys.modules, {'webview': self.fake_webview(failed_window)}):
+                failed = api.download_log('txt')
+            self.assertFalse(failed['ok'])
+            self.assertIn('Não foi possível salvar o log', failed['error'])
+            api.close()
+
+    def test_export_report_uses_the_same_explicit_save_contract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=Path(__file__).resolve().parents[1], defer_startup=True)
+            target = Path(directory) / 'report.json'
+            def write_report(destination):
+                Path(destination).write_text('{"ok": true}', encoding='utf-8')
+                return Path(destination)
+            api.queue.write_report = Mock(side_effect=write_report)
+            window = Mock()
+            window.create_file_dialog.return_value = [str(target)]
+            with patch.dict(sys.modules, {'webview': self.fake_webview(window)}):
+                result = api.export_report()
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['path'], str(target))
+            self.assertTrue(target.is_file())
+            api.close()
+
 
 if __name__ == '__main__':
     unittest.main()

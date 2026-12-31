@@ -127,6 +127,27 @@ class DesktopAPI:
     def _error(self, exc: BaseException) -> dict[str, Any]:
         return {"ok": False, "error": str(exc), "erro": str(exc)}
 
+    def _save_file_path(self, filename: str) -> str | None:
+        """Ask pywebview for one save destination with explicit failures."""
+        try:
+            import webview
+        except ImportError as exc:
+            raise RuntimeError("A API de salvar arquivos do pywebview não está disponível.") from exc
+        windows = getattr(webview, "windows", None)
+        if not windows:
+            raise RuntimeError("A janela do Desktop não está disponível para salvar o arquivo.")
+        window = windows[0]
+        if not hasattr(window, "create_file_dialog"):
+            raise RuntimeError("O pywebview não oferece a caixa de salvar arquivos.")
+        paths = window.create_file_dialog(webview.file_dialog.SAVE_FILE, save_filename=filename)
+        if not paths:
+            return None
+        if isinstance(paths, (str, os.PathLike)):
+            return os.fspath(paths)
+        if isinstance(paths, (list, tuple)) and paths:
+            return os.fspath(paths[0])
+        raise RuntimeError("O pywebview retornou um caminho de salvamento inválido.")
+
     # ----- connection -------------------------------------------------
     def browser_status(self) -> dict[str, Any]:
         if self.browser is None:
@@ -641,16 +662,16 @@ class DesktopAPI:
 
     def export_report(self):
         try:
-            import webview
-            window = webview.windows[0]
             filename = "macro-div-relatorio-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".json"
-            paths = window.create_file_dialog(webview.file_dialog.SAVE_FILE, save_filename=filename)
-            if not paths:
-                return {"ok": False, "error": "Exportação cancelada."}
-            target = self.queue.write_report(paths[0])
+            destination = self._save_file_path(filename)
+            if destination is None:
+                return {"ok": False, "error": "Exportação cancelada.", "erro": "Exportação cancelada.", "cancelled": True}
+            target = self.queue.write_report(destination)
+            if not Path(target).is_file():
+                raise IOError("O relatório foi processado, mas o arquivo salvo não foi encontrado.")
             return {"ok": True, "path": str(target)}
         except Exception as exc:
-            return self._error(exc)
+            return self._error(RuntimeError(f"Não foi possível exportar o relatório: {exc}"))
 
     # ----- cookies ----------------------------------------------------
     def _cookies_from_payload(self, raw: Any) -> list[dict[str, Any]]:
@@ -695,18 +716,19 @@ class DesktopAPI:
 
     def download_log(self, format_name: str = "txt"):
         try:
+            format_name = str(format_name or "").strip().lower()
             if format_name not in {"txt", "jsonl"}:
-                raise ValueError("Formato inválido.")
-            import webview
-            window = webview.windows[0]
+                raise ValueError("Formato inválido. Use txt ou jsonl.")
             filename = "macro-div-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "." + format_name
-            paths = window.create_file_dialog(webview.file_dialog.SAVE_FILE, save_filename=filename)
-            if not paths:
-                return {"ok": False, "error": "Download cancelado."}
-            target = self.logs.export(format_name, paths[0])
-            return {"ok": True, "path": str(target)}
+            destination = self._save_file_path(filename)
+            if destination is None:
+                return {"ok": False, "error": "Download cancelado.", "erro": "Download cancelado.", "cancelled": True}
+            target = self.logs.export(format_name, destination)
+            if not target.is_file():
+                raise IOError("O log foi processado, mas o arquivo salvo não foi encontrado.")
+            return {"ok": True, "path": str(target), "format": format_name}
         except Exception as exc:
-            return self._error(exc)
+            return self._error(RuntimeError(f"Não foi possível salvar o log: {exc}"))
 
     def open_log_folder(self) -> dict[str, Any]:
         try:

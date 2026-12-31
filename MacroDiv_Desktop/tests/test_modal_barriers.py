@@ -33,19 +33,20 @@ class Element:
 class Page:
     url = 'https://www.facebook.com/groups/123/'
 
-    def __init__(self, dialogs):
+    def __init__(self, dialogs, scoped=None):
         self.dialogs = dialogs
+        self.scoped = scoped
 
     def evaluate(self, expression, argument=None):
         if 'preflight' in expression:
             return {'blocked': False}
         if 'dialogState' in expression:
-            return {'count': self.dialogs}
+            return self.scoped or {'count': self.dialogs}
         raise AssertionError(expression)
 
 
 class ModalBarrierTests(unittest.TestCase):
-    def publisher(self, dialogs, in_dialog=False):
+    def publisher(self, dialogs, in_dialog=False, scoped=None):
         publisher = Publisher()
         root = Element('root', in_dialog=in_dialog)
         editor = Element('editor', in_dialog=in_dialog)
@@ -54,10 +55,10 @@ class ModalBarrierTests(unittest.TestCase):
         publisher._identity = lambda root: {'authorUrl': 'https://www.facebook.com/perfil'}
         publisher._same_identity = lambda *args: True
         publisher._element = lambda *args: button
-        return publisher, Page(dialogs)
+        return publisher, Page(dialogs, scoped=scoped)
 
-    def validate(self, dialogs, in_dialog):
-        publisher, page = self.publisher(dialogs, in_dialog)
+    def validate(self, dialogs, in_dialog, scoped=None):
+        publisher, page = self.publisher(dialogs, in_dialog, scoped=scoped)
         return publisher._validate_common(
             page, {}, 'mensagem', page.url, {'authorUrl': 'https://www.facebook.com/perfil'},
             {'preview_required': False}, allow_next=False,
@@ -78,6 +79,22 @@ class ModalBarrierTests(unittest.TestCase):
             self.validate(0, True)
         with self.assertRaises(PublishError):
             self.validate(2, True)
+
+    def test_inert_second_dialog_does_not_block_the_active_composer(self):
+        scoped = {
+            'count': 2, 'activeComposer': True, 'composerCount': 1,
+            'blockingComposerCount': 1,
+        }
+        self.assertEqual(self.validate(2, True, scoped=scoped)[-1].kind, 'button')
+
+    def test_two_postable_composers_remain_a_safety_barrier(self):
+        scoped = {
+            'count': 2, 'activeComposer': True, 'composerCount': 2,
+            'blockingComposerCount': 2,
+        }
+        with self.assertRaises(PublishError) as caught:
+            self.validate(2, True, scoped=scoped)
+        self.assertEqual(caught.exception.reason, 'secondary_dialog')
 
 
 if __name__ == '__main__':
