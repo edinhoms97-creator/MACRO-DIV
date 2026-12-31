@@ -21,8 +21,14 @@
   const excluded = `${editorExcluded},[contenteditable="true"]`;
   const interactive = 'button,a[href],[role="button"],[role="link"],[tabindex="0"]';
   const publishPattern = /^(publicar|postar|post|publish|publicar agora|post now)(?:\s*\d+)?$/;
-  const openerPattern = /^(escreva algo|write something|crie(?: uma)? publicacao|criar (?:uma )?(?:publicacao|post)|nova publicacao|novo post|create post|no que voce esta pensando|what's on your mind|adicionar publicacao|add post)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
-  const discussionPattern = /^(discussao|discussion)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
+  const sanitizeLabel = value => String(value ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  // Group surfaces vary: a feed composer, a classificado surface ("Vender
+  // algo"), a "Criar post" button, a "Publicar no grupo" CTA or the tab.  The
+  // patterns accept the known variations instead of failing on an unknown one,
+  // while still excluding sale/dialog controls (never a final "Publicar").
+  const openerPattern = /^(escreva algo|write something|crie(?: uma)? publicacao|criar (?:uma )?(?:publicacao|post)|nova publicacao|novo post|create post|no que voce esta pensando|what's on your mind|adicionar publicacao|add post|fazer (?:uma )?publicacao|fazer publicacao|publicar no grupo|publicar algo|vender algo|sell something|create a post|add a post|publicacao|postar no grupo)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
+  const discussionPattern = /^(discussao|discussion|discussao geral|general discussion|debate)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
+  const openerContains = /^(criar (?:uma )?(?:publicacao|post)|nova publicacao|novo post|create (?:a )?post|adicionar publicacao|add post|escreva algo|write something|no que voce esta pensando|what's on your mind|publicar no grupo|postar no grupo|vender algo|sell something|fazer publicacao|fazer uma publicacao)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
   const fieldPatterns = {
     title: /^(titulo|title|o que voce esta vendendo\??|what are you selling\??)$/,
     price: /^(preco|price)(?:\s*\([^)]*\)|\s*[a-z$]+)?$/,
@@ -208,12 +214,28 @@
     // second composer while the first one is still mounting.
     if (root === document && [...document.querySelectorAll('[role="dialog"]')].some(visible)) return null;
     const candidates = [];
+    const matches = (target, test) => labels(target).concat([sanitizeLabel(textOf(target))]).some(label => label && test.test(label));
     for (const node of root.querySelectorAll('button,[role="button"],a[href],[role="link"]')) {
       const target = resolveInteractive(node, root);
       if (!target || (requireEnabled ? !enabled(target) : !visible(target)) || target.closest(excluded)) continue;
       const formRoot = target.closest('[role="dialog"],form,[role="group"],main,[role="main"]');
       if (hasSaleFields(formRoot)) continue;
-      if (labels(target).some(label => openerPattern.test(label))) candidates.push(target);
+      if (matches(target, openerPattern)) candidates.push(target);
+    }
+    if (!candidates.length) {
+      // Structural variation: a clickable container (div/span with role=button
+      // or a click handler) whose text holds a known opener phrase.  Still a
+      // single, enabled and visible control, never a final "Publicar".
+      for (const node of root.querySelectorAll('[role="button"],[tabindex="0"],span')) {
+        const target = resolveInteractive(node, root);
+        if (!target || (requireEnabled ? !enabled(target) : !visible(target)) || target.closest(excluded)) continue;
+        const formRoot = target.closest('[role="dialog"],form,[role="group"],main,[role="main"]');
+        if (hasSaleFields(formRoot)) continue;
+        if (matches(target, openerContains)) {
+          candidates.push(target);
+          if (candidates.length >= 3) break;
+        }
+      }
     }
     return candidates[0] || null;
   }
@@ -221,7 +243,9 @@
     const root = document.querySelector('[role="main"],main') || document;
     const expected = destination ? globalThis.II?.groupBaseUrl?.(destination) : null;
     return [...root.querySelectorAll('a[href],button,[role="tab"],[role="button"]')].find(element => {
-      if (!enabled(element) || element.closest(excluded) || !labels(element).some(label => discussionPattern.test(label))) return false;
+      if (!enabled(element) || element.closest(excluded)) return false;
+      const names = labels(element).concat([sanitizeLabel(textOf(element))]);
+      if (!names.some(label => label && (discussionPattern.test(label) || openerPattern.test(label)))) return false;
       if (element.tagName === 'A' && element.getAttribute('href')) {
         try {
           const href = new URL(element.href, location.href);

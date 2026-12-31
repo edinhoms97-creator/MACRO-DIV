@@ -759,6 +759,11 @@ class Publisher:
                     return composer
         opener = self._element(page, "() => window.MacroDiv.findOpener()")
         if opener is None:
+            # The group page may still be mounting its controls.  Poll the
+            # opener reactively (bounded) before reporting it as missing, so a
+            # slow group is not skipped as "dialog ativo indisponível".
+            opener = self._wait_opener(page, 2.5)
+        if opener is None:
             return None
         # Opening a composer is preparation, not the final POST. The retry is
         # restricted to the opener and is never a second final Postar click.
@@ -766,6 +771,22 @@ class Publisher:
             page, opener,
             "O gatilho do composer não ficou visível, habilitado e estável; nenhum envio foi acionado.",
         )
+
+    def _wait_opener(self, page, seconds: float = 2.5):
+        """Poll the group feed for the create-post trigger (early exit)."""
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            try:
+                opener = self._element(page, "() => window.MacroDiv.findOpener()")
+            except Exception as exc:
+                if not is_page_timeout(exc):
+                    return None
+                opener = None
+            if opener is not None:
+                return opener
+            if time.monotonic() >= deadline:
+                return None
+            self._wait(page, 250)
 
     def _write_common_message(self, page, message: str) -> None:
         """Write through Python, then confirm the *current* composer contents.

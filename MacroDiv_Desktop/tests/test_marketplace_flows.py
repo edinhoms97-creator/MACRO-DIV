@@ -1480,6 +1480,126 @@ class MarketplaceFlowTests(unittest.TestCase):
         self.assertFalse(counter_ok)
         self.assertEqual(reason, "photo_counter_stalled")
 
+    def test_category_uses_the_validated_mouse_click_strategy(self):
+        """Evidence path: label[role=combobox] + left column scroll + mouse click."""
+
+        class Mouse:
+            def __init__(self, trigger):
+                self.trigger = trigger
+                self.moves = []
+                self.clicks = []
+
+            def move(self, x, y):
+                self.moves.append((x, y))
+
+            def click(self, x, y):
+                self.clicks.append((x, y))
+
+            def wheel(self, x, y):
+                return None
+
+        class Trigger:
+            text = "Categoria"
+
+            # The trigger only changes when the real mouse click lands on the
+            # option coordinates (as the evidence showed).
+            def __init__(self, mouse):
+                self.mouse = mouse
+
+            def inner_text(self):
+                return self.text
+
+            def is_visible(self):
+                return True
+
+            def click(self, **_kwargs):
+                return None
+
+            def scroll_into_view_if_needed(self, **_kwargs):
+                return None
+
+        class Page:
+            def __init__(self, trigger):
+                self.trigger = trigger
+                self.mouse = Mouse(trigger)
+                self.opened = 0
+                self.scrolled = 0
+
+            def evaluate(self, script, arg=None):
+                text = str(script)
+                if "const [aliases, scrollStep]" in text:
+                    if not self.opened:
+                        return {"found": False, "atEnd": True}
+                    return {"found": True, "text": "Diversos", "x": 150, "y": 260}
+                if "const [labels, offset]" in text:
+                    if isinstance(arg, list) and arg and arg[1] == 160:
+                        self.opened += 1
+                        self.scrolled += 1
+                    return {"ok": True, "text": self.trigger.text, "x": 100, "y": 200,
+                            "left": 90, "top": 190, "width": 20, "height": 20}
+                return None
+
+            def bring_to_front(self):
+                return None
+
+        class Scope:
+            def locator(self, _selector):
+                return EmptyLocator()
+
+        # A real mouse click at the option coordinates applies "Categoria\nDiversos".
+        trigger = Trigger(None)
+        page = Page(trigger)
+        trigger.mouse = page.mouse
+
+        original_click = page.mouse.click
+
+        def mouse_click(x, y):
+            original_click(x, y)
+            if (x, y) == (150.0, 260.0):
+                trigger.text = "Categoria\nDiversos"
+
+        page.mouse.click = mouse_click
+
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        runner._first_visible = lambda _scope, _selectors: trigger
+        self.assertTrue(runner._marketplace_select_choice(page, Scope(), ("Categoria",), "Diversos"))
+        self.assertEqual(trigger.text, "Categoria\nDiversos")
+        self.assertIn((150.0, 260.0), page.mouse.clicks)
+        log = (Path(self.temporary.name) / "envios.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"reason": "categoria_click_mouse_click"', log)
+        self.assertIn('"variante": "click_mouse_click"', log)
+
+    def test_category_is_skipped_in_the_group_modal_when_it_fails(self):
+        """Group Item: Categoria is optional; a failure never blocks the form."""
+        class Scope:
+            def locator(self, _selector):
+                return EmptyLocator()
+
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        runner._photo_upload_target = lambda _scope, _page=None: type("File", (), {
+            "count": lambda self: 1,
+            "set_input_files": lambda self, paths: None,
+        })()
+        runner._wait_until = lambda *_args, **_kwargs: True
+        runner._validated_category_select = lambda *_args, **_kwargs: False
+        runner._fill_scope_text = lambda _scope, labels, value: "Título" in labels or "Title" in labels
+        runner._fill_price = lambda _scope, value: True
+        runner._select_combobox_option = lambda _page, _scope, labels, value: "Condição" in labels
+        runner._fill_location_autocomplete = lambda *_args: True
+        item = ItemAnuncio(
+            titulo="Item", preco="32", condicao="Novo", categoria="Diversos",
+            descricao="", disponibilidade="", localizacao="São Paulo, SP", fotos=["1.PNG"],
+        )
+        checks = runner._fill_item_fields(object(), Scope(), item, options={"category_required": False})
+        # Categoria is unavailable in this modal: it is reported as not
+        # applicable (True) and the remaining required fields still pass.
+        self.assertTrue(checks["cat_ok"])
+        self.assertTrue(checks["titulo_ok"] and checks["preco_ok"] and checks["cond_ok"] and checks["fotos_ok"])
+        self.assertEqual(runner._missing_fields(checks, item, "sale"), [])
+        log_path = Path(self.temporary.name) / "envios.jsonl"
+        if log_path.exists():
+            self.assertIn('"reason": "categoria_optional_skipped"', log_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,10 +14,12 @@ or renaming the files.
 from __future__ import annotations
 
 import inspect
+import json
 import random
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.parse import urlsplit
@@ -1555,6 +1557,401 @@ class MarketplaceFlowRunner:
             return True
         return bool(self._poll_until(lambda: self._trigger_matches(trigger, wanted), 1.5, 0.25))
 
+    # --- Validated Category strategy -------------------------------------
+    # Evidence: macrodiv_categoria_log_20261231_162011.txt.  The real trigger is
+    # `label[role="combobox"]` (ariaLabel null).  Only the scrollable container
+    # of the left column is scrolled (scrollTop with a -160 margin), the menu is
+    # opened with a click on the box and the option is applied with a real
+    # mouse click (move + click on the bounding box coordinates).  That path
+    # confirmed "Categoria\nDiversos" on attempt 1 / step 1.
+    _CATEGORY_ALIASES = ("diversos", "outros", "miscellaneous")
+
+    _CATEGORY_SCROLL_JS = """
+    (args) => {
+        const [labels, offset] = args;
+        const norm = (value) => String(value || '')
+            .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+        const wanted = (labels || []).map(norm);
+        const visible = (el) => {
+            const rect = el.getBoundingClientRect();
+            const style = window.getComputedStyle(el);
+            return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden'
+                && style.display !== 'none';
+        };
+        const candidates = [...document.querySelectorAll('label[role="combobox"], label, div[role="combobox"]')]
+            .filter((el) => visible(el) && wanted.some((needle) => norm(el.innerText || el.textContent || '').includes(needle)));
+        if (!candidates.length) return { ok: false, reason: 'trigger_not_found' };
+        // Prefer the dedicated combobox label, then a label, then a div trigger.
+        candidates.sort((a, b) => {
+            const rank = (el) => (el.matches('label[role="combobox"]') ? 0 : el.tagName === 'LABEL' ? 1 : 2);
+            return rank(a) - rank(b);
+        });
+        const el = candidates[0];
+        let scroller = el.parentElement;
+        while (scroller && scroller !== document.body && scroller !== document.documentElement) {
+            const style = window.getComputedStyle(scroller);
+            if (/(auto|scroll)/.test(style.overflowY) && scroller.scrollHeight > scroller.clientHeight + 4) break;
+            scroller = scroller.parentElement;
+        }
+        if (!scroller || scroller === document.body || scroller === document.documentElement) {
+            return { ok: false, reason: 'scroller_missing', text: (el.innerText || '').slice(0, 120) };
+        }
+        const tRect = el.getBoundingClientRect();
+        const sRect = scroller.getBoundingClientRect();
+        const target = (tRect.top - sRect.top) + scroller.scrollTop - Number(offset || 0);
+        scroller.scrollTop = Math.max(0, target);
+        const after = el.getBoundingClientRect();
+        return {
+            ok: true,
+            scrollTop: scroller.scrollTop,
+            text: (el.innerText || '').slice(0, 120),
+            x: after.left + after.width / 2,
+            y: after.top + after.height / 2,
+            left: after.left, top: after.top, width: after.width, height: after.height,
+        };
+    }
+    """
+
+    _CATEGORY_OPTION_JS = """
+    (args) => {
+        const [aliases, scrollStep] = args;
+        const norm = (value) => String(value || '')
+            .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+        const visible = (el) => {
+            const rect = el.getBoundingClientRect();
+            const style = window.getComputedStyle(el);
+            return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden'
+                && style.display !== 'none' && rect.bottom > 0 && rect.top < window.innerHeight;
+        };
+        const match = (text) => {
+            const value = norm(text);
+            return !!value && aliases.some((alias) => value === alias || value.startsWith(alias));
+        };
+        const scan = () => {
+            const nodes = [...document.querySelectorAll(
+                '[role="option"], [role="menuitem"], [role="button"], span, div'
+            )].filter(visible);
+            const hits = [];
+            for (const node of nodes) {
+                const text = (node.innerText || node.textContent || '').trim();
+                if (!text || text.length > 80 || !match(text)) continue;
+                // Ignore wrappers that merely contain a deeper matching node.
+                if ([...node.children].some((child) => match(child.innerText || child.textContent || ''))) continue;
+                const rect = node.getBoundingClientRect();
+                hits.push({
+                    text: text, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2,
+                    top: rect.top, bottom: rect.bottom,
+                });
+            }
+            hits.sort((a, b) => a.top - b.top);
+            return hits;
+        };
+        let hits = scan();
+        if (hits.length) {
+            const chosen = hits[0];
+            const target = [...document.querySelectorAll('[role="option"], [role="menuitem"], [role="button"], span, div')]
+                .filter(visible)
+                .find((node) => {
+                    const text = (node.innerText || node.textContent || '').trim();
+                    return text === chosen.text && Math.abs(node.getBoundingClientRect().top - chosen.top) < 2;
+                });
+            if (target) target.scrollIntoView({ block: 'nearest' });
+            const rect = target ? target.getBoundingClientRect() : null;
+            return {
+                found: true, text: chosen.text,
+                x: rect ? rect.left + rect.width / 2 : chosen.x,
+                y: rect ? rect.top + rect.height / 2 : chosen.y,
+                scans: 0,
+            };
+        }
+        // Incremental scroll inside the listbox / portal, one step per call.
+        const containers = [...document.querySelectorAll('[role="listbox"], [role="menu"], div[role="dialog"] [tabindex]')]
+            .filter((el) => el.scrollHeight > el.clientHeight + 4);
+        const listbox = document.querySelector('[role="listbox"]') || containers[0] || null;
+        if (listbox && listbox.scrollHeight > listbox.clientHeight + 4) {
+            const before = listbox.scrollTop;
+            listbox.scrollTop = before + Number(scrollStep || 360);
+            if (listbox.scrollTop === before) return { found: false, atEnd: true };
+            return { found: false, scrolled: 'listbox' };
+        }
+        return { found: false, needsWheel: true };
+    }
+    """
+
+    def _mouse_click_at(self, page: Any, x: Any, y: Any, box: Dict[str, Any] | None = None) -> bool:
+        """Real mouse click (move + click) on coordinates, with down/up fallback."""
+        try:
+            mouse = getattr(page, "mouse", None)
+        except Exception:
+            mouse = None
+        coords = None
+        try:
+            if x is not None and y is not None:
+                coords = (float(x), float(y))
+        except Exception:
+            coords = None
+        if coords is None and box:
+            try:
+                coords = (
+                    float(box.get("left", 0)) + float(box.get("width", 0)) / 2,
+                    float(box.get("top", 0)) + float(box.get("height", 0)) / 2,
+                )
+            except Exception:
+                coords = None
+        if mouse is None or coords is None:
+            return False
+        mx, my = coords
+        try:
+            mouse.move(mx, my)
+            mouse.click(mx, my)
+            return True
+        except Exception:
+            pass
+        try:
+            mouse.move(mx, my)
+            mouse.down()
+            mouse.up()
+            return True
+        except Exception:
+            return False
+
+    def _category_aliases(self, option_text: str) -> list[str]:
+        wanted = self._choice_key(option_text)
+        aliases = [wanted] if wanted else []
+        for alias in self._CATEGORY_ALIASES:
+            if alias not in aliases and (not wanted or alias == wanted or len(wanted) <= 2):
+                aliases.append(alias)
+        if not wanted:
+            aliases = list(self._CATEGORY_ALIASES)
+        return aliases
+
+    def _validated_category_select(
+        self,
+        page: Any,
+        scope: Any,
+        labels: Sequence[str],
+        option_text: str,
+        budget: int = 5,
+    ) -> bool:
+        """Category via the validated evidence path (5 attempts + keyboard).
+
+        Returns True only when the trigger text stopped being "Categoria" and
+        contains the requested category (for example "Categoria\nDiversos").
+        """
+        if not str(option_text or "").strip():
+            return True
+        evaluate = getattr(page, "evaluate", None)
+        if not callable(evaluate):
+            return None  # type: ignore[return-value]
+        wanted = self._choice_key(option_text)
+        aliases = self._category_aliases(option_text)
+        label_list = [str(label) for label in (labels or ("Categoria",))]
+        last_reason = "category_not_confirmed"
+        for attempt in range(max(1, int(budget))):
+            if self._aborted():
+                break
+            box = None
+            try:
+                box = page.evaluate(self._CATEGORY_SCROLL_JS, [label_list, 160])
+            except TypeError:
+                # Legacy evaluate(script) signature without an argument.
+                try:
+                    box = page.evaluate(self._CATEGORY_SCROLL_JS)
+                except Exception:
+                    box = None
+            except Exception as exc:
+                box = None
+                last_reason = f"category_scroll_error: {exc}"
+            if box is not None and not isinstance(box, dict) and attempt == 0:
+                # The page returned something that is not our scroll report
+                # (mock/legacy page): let the caller use the locator engine.
+                return None  # type: ignore[return-value]
+            if not isinstance(box, dict) or not box.get("ok"):
+                # Page-side scroll failed (fake page or no scroller): fall back
+                # to the locator without pushing the field to the footer.
+                trigger = self._first_visible(scope, self._choice_trigger_selectors(tuple(label_list)))
+                if trigger is None:
+                    last_reason = str((box or {}).get("reason") or "trigger_not_found") if isinstance(box, dict) else "trigger_not_found"
+                    self._write_category_failure_log(last_reason, label_list, option_text, box)
+                    return False
+                shown = self._choice_key(self._text_of(trigger))
+                if self._trigger_category_matches(shown, wanted):
+                    self._last_choice_variant = "click_mouse_click"
+                    self._log_choice_variant("categoria", "click_mouse_click", label_list, option_text, {"already": True})
+                    return True
+                # Open the menu with a click on the box.
+                if not self._direct_click_trigger(page, trigger, force=attempt >= 2):
+                    last_reason = "category_trigger_click_failed"
+                    self._sleep_for(0.4)
+                    continue
+                self._sleep_for(0.5)
+            else:
+                shown = self._choice_key(box.get("text"))
+                if self._trigger_category_matches(shown, wanted):
+                    self._last_choice_variant = "click_mouse_click"
+                    self._log_choice_variant("categoria", "click_mouse_click", label_list, option_text, {"already": True})
+                    return True
+                if not self._mouse_click_at(page, box.get("x"), box.get("y"), box):
+                    trigger = self._first_visible(scope, self._choice_trigger_selectors(tuple(label_list)))
+                    if trigger is None or not self._direct_click_trigger(page, trigger, force=True):
+                        last_reason = "category_trigger_click_failed"
+                        self._sleep_for(0.4)
+                        continue
+                self._sleep_for(0.5)
+            # Scan the menu (incremental scroll) and apply the option.
+            hit = None
+            for _scan in range(8):
+                try:
+                    result = page.evaluate(self._CATEGORY_OPTION_JS, [aliases, 360])
+                except Exception as exc:
+                    result = None
+                    last_reason = f"category_option_scan_error: {exc}"
+                    break
+                if result is not None and not isinstance(result, dict):
+                    return None  # type: ignore[return-value]
+                if isinstance(result, dict) and result.get("found"):
+                    hit = result
+                    break
+                if isinstance(result, dict) and result.get("needsWheel"):
+                    try:
+                        mouse = getattr(page, "mouse", None)
+                        if mouse is not None:
+                            mouse.wheel(0, 300)
+                        else:
+                            break
+                    except Exception:
+                        break
+                elif isinstance(result, dict) and result.get("atEnd"):
+                    break
+                self._sleep_for(0.2)
+            if hit:
+                applied = self._mouse_click_at(page, hit.get("x"), hit.get("y"))
+                if not applied:
+                    # Locator fallback when the mouse is unavailable.
+                    target = self._first_visible(page, (
+                        f'[role="option"]:has-text("{option_text}")',
+                        f'[role="option"]:has-text("Diversos")' if wanted != self._choice_key("Diversos") else f'[role="option"]:has-text("{option_text}")',
+                    ))
+                    if target is not None:
+                        self._direct_click_trigger(page, target, force=True)
+                        applied = True
+                if applied:
+                    self._sleep_for(0.4)
+                    confirmed_text = self._read_trigger_text(page, scope, label_list)
+                    if self._trigger_category_matches(self._choice_key(confirmed_text), wanted):
+                        self._last_choice_variant = "click_mouse_click"
+                        self._log_choice_variant(
+                            "categoria", "click_mouse_click", label_list, option_text,
+                            {"attempt": attempt + 1, "option": hit.get("text"),
+                             "trigger_text": str(confirmed_text)[:80]},
+                        )
+                        return True
+                    last_reason = f"category_trigger_not_updated: {str(confirmed_text)[:60]}"
+                else:
+                    last_reason = "category_option_click_failed"
+            else:
+                last_reason = "category_option_not_found"
+            # Reopen next attempt; close the listbox with a neutral click (never Escape).
+            try:
+                mouse = getattr(page, "mouse", None)
+                if mouse is not None:
+                    mouse.click(5, 5)
+            except Exception:
+                pass
+            self._sleep_for(0.5)
+        # Final fallback: keyboard (ArrowDown + Enter), still confirmed on the trigger.
+        trigger = self._first_visible(scope, self._choice_trigger_selectors(tuple(label_list)))
+        if trigger is not None:
+            shown_before = self._choice_key(self._text_of(trigger))
+            position = (self._choice_index_hint or 1) if self._choice_index_hint else 1
+            if self._keyboard_category_fallback(page, trigger, aliases, shown_before, position):
+                self._last_choice_variant = "click_mouse_click_keyboard_fallback"
+                self._log_choice_variant("categoria", "click_mouse_click_keyboard_fallback", label_list, option_text)
+                return True
+        self._write_category_failure_log(last_reason, label_list, option_text, box)
+        return False
+
+    def _trigger_category_matches(self, shown: str, wanted: str) -> bool:
+        """Trigger text must leave "Categoria" and contain the target category."""
+        if not shown or shown == self._choice_key("Categoria"):
+            return False
+        if not wanted:
+            return True
+        return wanted in shown or shown.endswith(wanted)
+
+    def _read_trigger_text(self, page: Any, scope: Any, labels: Sequence[str]) -> str:
+        try:
+            box = page.evaluate(self._CATEGORY_SCROLL_JS, [list(labels), 0])
+            if isinstance(box, dict) and box.get("ok"):
+                return str(box.get("text") or "")
+        except Exception:
+            pass
+        trigger = self._first_visible(scope, self._choice_trigger_selectors(tuple(labels)))
+        if trigger is None:
+            return ""
+        try:
+            return self._text_of(trigger)
+        except Exception:
+            return ""
+
+    def _keyboard_category_fallback(
+        self, page: Any, trigger: Any, aliases: Sequence[str], shown_before: str, position: int = 1,
+    ) -> bool:
+        """ArrowDown x position + Enter, only accepted when the trigger confirms."""
+        try:
+            keyboard = getattr(page, "keyboard", None)
+            press = getattr(keyboard, "press", None) if keyboard is not None else None
+            if not callable(press):
+                return False
+            if not self._direct_click_trigger(page, trigger, force=True):
+                return False
+            self._sleep_for(0.4)
+            for _step in range(max(1, int(position))):
+                press("ArrowDown")
+                self._sleep_for(0.12)
+            press("Enter")
+            self._sleep_for(0.5)
+        except Exception:
+            return False
+        shown = self._choice_key(self._text_of(trigger))
+        return self._trigger_category_matches(shown, self._choice_key(aliases[0]) if aliases else "")
+
+    def _write_category_failure_log(
+        self, reason: str, labels: Sequence[str], option_text: str, detail: Any = None,
+    ) -> None:
+        """Diagnostic record + a readable file in Downloads when Category fails."""
+        record = self._base_record(
+            _new_id(), "campo", int(getattr(self, "_current_index", 1) or 1),
+            self._current_strategy, str(getattr(self, "_flow_destination", "") or ""),
+            str(getattr(self, "_flow_destination", "") or ""),
+        )
+        record.update({
+            "error": None, "reason": "categoria_click_mouse_click_failed",
+            "campo": "categoria", "variante": "click_mouse_click", "opcao": str(option_text),
+            "labels": [str(label) for label in labels or ()], "detail": reason,
+        })
+        try:
+            self._log(record)
+        except Exception:
+            pass
+        try:
+            downloads = Path.home() / "Downloads"
+            if not downloads.exists():
+                return
+            target = downloads / f"macrodiv_categoria_falha_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+            lines = [
+                f"macrodiv categoria falha {datetime.now().isoformat(timespec='seconds')}",
+                f"motivo: {reason}",
+                f"opcao: {option_text}",
+                f"labels: {list(labels or ())}",
+                f"url: {getattr(self, '_flow_destination', '')}",
+                f"indice: {getattr(self, '_current_index', None)}",
+                f"detalhe: {json.dumps(detail, ensure_ascii=False, default=str) if detail is not None else '-'}",
+            ]
+            target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+
     def _marketplace_select_choice(
         self,
         page: Any,
@@ -1562,6 +1959,13 @@ class MarketplaceFlowRunner:
         labels: Sequence[str],
         option_text: str,
     ) -> bool:
+        # Category uses the validated evidence path (label[role="combobox"] +
+        # left-column scroll with a -160 margin + real mouse click + trigger
+        # confirmation, 5 attempts, arrow-key fallback).
+        if self._field_key(labels) == "categoria":
+            outcome = self._validated_category_select(page, scope, labels, option_text)
+            if outcome is not None:
+                return outcome
         """Categoria/Condicao on the Marketplace tab: direct click + confirmation.
 
         No blocking retry rule: the trigger is clicked natively (forced only if
@@ -2397,7 +2801,11 @@ class MarketplaceFlowRunner:
         previous_choice_mode = getattr(self, "_choice_mode", "")
         self._choice_mode = "marketplace" if category_required else ""
         choice_fields = []
-        if category_required or self._first_visible(scope, self._choice_trigger_selectors(("Categoria", "Category"))) is not None:
+        category_present = (
+            category_required
+            or self._first_visible(scope, self._choice_trigger_selectors(("Categoria", "Category"))) is not None
+        )
+        if category_present:
             choice_fields.append(("cat", ("Categoria", "Category"), item.categoria))
         choice_fields.append(("cond", ("Condição", "Estado", "Condition"), item.condicao))
         ordered = self._order_choice_fields(scope, choice_fields)
@@ -2417,6 +2825,33 @@ class MarketplaceFlowRunner:
                     if self._choice_trigger_shows(scope, labels, value):
                         ok = True
                         break
+                if key == "cat":
+                    # Group Item: Categoria is strictly optional.  When the
+                    # modal renders the field it uses the same validated
+                    # strategy; when the selection fails the flow continues
+                    # untouched (the log records categoria_optional_skipped).
+                    ok = self._validated_category_select(page, scope, labels, value)
+                    if ok is None:
+                        ok = self._select_combobox_option(page, scope, labels, value)
+                    if ok:
+                        self._selected_options[f"variante_{key}"] = self._last_choice_variant
+                        self._mark_field_done("categoria", value)
+                        break
+                    if not category_required:
+                        self._log(self._base_record(
+                            submission_id, "campo", index, "group_sale_item",
+                            str(getattr(page, "url", destination) or ""), destination,
+                        ) | {
+                            "error": None, "reason": "categoria_optional_skipped",
+                            "campo": "categoria", "variante": "click_mouse_click",
+                            "opcao": str(value),
+                        })
+                        ok = True
+                        break
+                    self._expand_details(scope)
+                    self._smooth_scroll(page, scope, steps=2)
+                    self._sleep_for(0.8)
+                    continue
                 ok = self._select_combobox_option(page, scope, labels, value)
                 if ok:
                     self._selected_options[f"variante_{key}"] = self._last_choice_variant
@@ -2668,11 +3103,19 @@ class MarketplaceFlowRunner:
         low = max(0.0, float(interval_min or 0.0))
         high = max(low, float(interval_max or 0.0))
         results: List[Dict[str, Any]] = []
+        last_status = ""
+        last_page = None
         for index, item in enumerate(lote, start=1):
             if self._aborted():
                 break
             submission_id = _new_id()
             final_click_attempted = False
+            # One window/tab per advertisement: a tab left from the previous
+            # item is closed only when that item was CONFIRMED (status sucesso)
+            # - never on failure/timeout, so the form stays on screen.
+            if context is not None and index > 1 and last_status == "sucesso" and last_page is not None:
+                self._close_confirmed_tab(context, last_page)
+                page = None
             try:
                 # No rigid 120 s budget: this is a wide safety net for reloads.
                 deadline = self._flow_deadline(budget_seconds_per_item)
@@ -2976,6 +3419,8 @@ class MarketplaceFlowRunner:
                              click_attempted=True, click_known=confirmed,
                              baseline={**checks, "boost_dismissed": boost_closed, "strategy": self._current_strategy},
                              form_ok=form_healthy)
+                last_status = "sucesso" if confirmed else "incerto"
+                last_page = page
                 if not confirmed:
                     # Never start another advertisement after an unknown final click.
                     break
@@ -2994,6 +3439,22 @@ class MarketplaceFlowRunner:
                              click_attempted=False, click_known=True)
                 continue
         return results
+
+    def _close_confirmed_tab(self, context: Any, page: Any) -> bool:
+        """Close the tab of an already confirmed advertisement (1 per item)."""
+        if page is None:
+            return False
+        try:
+            pages = list(getattr(context, "pages", []) or [])
+        except Exception:
+            pages = []
+        if len(pages) <= 1:
+            return False
+        try:
+            page.close()
+            return True
+        except Exception:
+            return False
 
     @staticmethod
     def _batch_interval(low: float, high: float) -> float:

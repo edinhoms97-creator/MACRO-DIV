@@ -29,8 +29,15 @@ PAGE_READY_SCRIPT = r"""
   const controls = [...document.querySelectorAll('button,a[href],[role="button"],[role="link"],[role="tab"]')].filter(visible);
   const labels = element => [element.getAttribute('aria-label'), element.getAttribute('title'), element.innerText, element.textContent].filter(Boolean).map(norm);
   const hasControl = pattern => controls.some(element => labels(element).some(label => pattern.test(label)));
-  const opener = hasControl(/^(escreva algo|write something|crie(?: uma)? publicacao|criar (?:uma )?(?:publicacao|post)|nova publicacao|novo post|create post|no que voce esta pensando|what's on your mind|adicionar publicacao|add post)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/);
-  const discussion = hasControl(/^(discussao|discussion)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/);
+  // Same tolerances as dom.js: group surfaces vary (feed composer, "Criar
+  // post", "Publicar no grupo", "Vender algo", discussion tab), so a group
+  // still loading is not skipped on a label variation.
+  const opener = hasControl(/^(escreva algo|write something|crie(?: uma)? publicacao|criar (?:uma )?(?:publicacao|post)|nova publicacao|novo post|create post|no que voce esta pensando|what's on your mind|adicionar publicacao|add post|fazer (?:uma )?publicacao|fazer publicacao|publicar no grupo|publicar algo|vender algo|sell something|create a post|add a post|postar no grupo)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/);
+  const discussion = hasControl(/^(discussao|discussion|discussao geral|general discussion)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/);
+  const openerLoose = /^(criar (?:uma )?(?:publicacao|post)|nova publicacao|novo post|create (?:a )?post|adicionar publicacao|add post|escreva algo|write something|no que voce esta pensando|what's on your mind|publicar no grupo|postar no grupo|vender algo|sell something|fazer publicacao|fazer uma publicacao)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
+  const looseOpener = controls.some(element => [element.innerText, element.textContent]
+    .map(value => norm(value)).some(text => !!text && openerLoose.test(text)));
+  const composerSurface = opener || looseOpener;
   const sale = hasControl(/^(vender algo|vender item|vender um item|sell something|sell an item|criar anuncio|create listing)$/);
   const editorExcluded = '[role="article"],[role="comment"],[data-testid*="comment" i],[aria-label^="Comentário de" i],[aria-label^="Comment by" i],nav,[role="navigation"]';
   const createPostTitle = /^(?:criar post|create post|nova publicacao|novo post|criar publicacao|criar uma publicacao)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
@@ -52,7 +59,7 @@ PAGE_READY_SCRIPT = r"""
     const dialog = element.closest('[role="dialog"]');
     return !!dialog && createPostDialog(dialog);
   });
-  const composer = editor || opener;
+  const composer = editor || composerSurface;
   const saleEditor = dialogs.some(dialog => dialog.querySelector('input[type="file"],textarea,input[type="text"]'));
   const header = main?.querySelector('h1,[role="heading"][aria-level="1"]');
   const groupMetadata = !!main?.querySelector('[role="listitem"],a[href*="/groups/"]') || /grupo (privado|publico|fechado|aberto)|private group|public group|[\d.,]+\s*(membros|members)/.test(norm(main?.innerText || ''));
