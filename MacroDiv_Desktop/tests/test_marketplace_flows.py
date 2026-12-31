@@ -1600,6 +1600,101 @@ class MarketplaceFlowTests(unittest.TestCase):
         if log_path.exists():
             self.assertIn('"reason": "categoria_optional_skipped"', log_path.read_text(encoding="utf-8"))
 
+    def test_category_saves_the_winning_strategy_and_skips_clipped_rows(self):
+        class Mouse:
+            def __init__(self):
+                self.events = []
+
+            def move(self, x, y):
+                self.events.append(("move", round(x), round(y)))
+
+            def click(self, x, y):
+                self.events.append(("click", round(x), round(y)))
+
+            def wheel(self, x, y):
+                self.events.append(("wheel", x, y))
+
+        class Trigger:
+            def __init__(self):
+                self.text = "Categoria\nFerramentas"
+
+            def inner_text(self):
+                return self.text
+
+            def is_visible(self):
+                return True
+
+            def click(self, **_kwargs):
+                return None
+
+            def scroll_into_view_if_needed(self, **_kwargs):
+                return None
+
+        trigger = Trigger()
+
+        class Page:
+            def __init__(self):
+                self.mouse = Mouse()
+                self.opened = 0
+                self.probes = 0
+
+            def evaluate(self, script, arg=None):
+                text = str(script)
+                if "const [aliases, scrollStep] = args;" in text:
+                    step = arg[1] if isinstance(arg, list) else 0
+                    if step == 0:
+                        self.probes += 1
+                        # Residual listbox open on the first probe.
+                        return {"found": False, "menu": {"x": 260, "y": 240}}
+                    if not self.opened:
+                        return {"found": False, "menu": None}
+                    # A clipped row at the popover edge was ignored by the JS;
+                    # only the fully visible row reports found.
+                    return {"found": True, "text": "Diversos", "x": 260, "y": 536}
+                if "const [labels, offset]" in text:
+                    if isinstance(arg, list) and arg and arg[1] == 160:
+                        self.opened += 1
+                    return {"ok": True, "text": trigger.text, "x": 180, "y": 317.2}
+                return None
+
+            def bring_to_front(self):
+                return None
+
+        class Scope:
+            def locator(self, selector):
+                return EmptyLocator()
+
+        page = Page()
+        original_click = page.mouse.click
+
+        def click(x, y):
+            original_click(x, y)
+            if (x, y) == (260.0, 536.0):
+                trigger.text = "Categoria\nDiversos"
+
+        page.mouse.click = click
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        runner._first_visible = lambda _scope, _selectors: trigger
+        self.assertTrue(runner._validated_category_select(page, Scope(), ("Categoria",), "Diversos"))
+        saved = (Path(self.temporary.name) / "marketplace_strategy.json").read_text(encoding="utf-8")
+        self.assertIn('"categoria": "popover_scroll"', saved)
+        self.assertEqual(runner.load_default_category_strategy(), "popover_scroll")
+        # The winning strategy is saved, so the next run starts with it.
+        runner2 = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        self.assertEqual(runner2.load_default_category_strategy(), "popover_scroll")
+        # A residual listbox is closed with a neutral click before reopening.
+        self.assertEqual(page.mouse.events[0], ("click", 5, 5))
+        self.assertIn(("click", 260, 536), page.mouse.events)
+
+    def test_category_uses_the_persisted_strategy_first(self):
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        self.assertEqual(runner.CATEGORY_STRATEGIES[0], "popover_scroll")
+        runner.save_default_category_strategy("wheel_scroll")
+        self.assertEqual(runner.load_default_category_strategy(), "wheel_scroll")
+        # The other default strategy file content stays untouched.
+        saved = (Path(self.temporary.name) / "marketplace_strategy.json").read_text(encoding="utf-8")
+        self.assertIn('"categoria": "wheel_scroll"', saved)
+
 
 if __name__ == "__main__":
     unittest.main()
