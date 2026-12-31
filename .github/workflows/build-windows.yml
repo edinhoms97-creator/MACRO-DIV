@@ -46,6 +46,38 @@ jobs:
           cd MacroDiv_Desktop
           python -m PyInstaller --noconfirm --clean MacroDiv_Desktop.spec
 
+      - name: Verify bundled visual identity
+        shell: bash
+        run: |
+          cd MacroDiv_Desktop
+          python - <<'PY'
+          from pathlib import Path
+          from PyInstaller.archive.readers import CArchiveReader
+
+          root = Path.cwd()
+          archive = CArchiveReader(str(root / "dist" / "MacroDiv_Desktop.exe"))
+          entries = {name.replace("\\", "/"): name for name in archive.toc}
+          expected_assets = {
+              "Macro.jpg", "app-icon.ico", "icon-16.png", "icon-32.png",
+              "icon-48.png", "icon-128.png", "pix-doacao.png",
+          }
+          actual_assets = {
+              name.rsplit("/", 1)[-1]
+              for name in entries
+              if name.startswith("ui/assets/") and "/" not in name[len("ui/assets/"):]
+          }
+          assert actual_assets == expected_assets, (actual_assets, expected_assets)
+          for relative in (
+              "ui/index.html", "ui/styles.css", "ui/assets/Macro.jpg",
+              "ui/assets/app-icon.ico", "ui/assets/icon-16.png",
+              "ui/assets/icon-32.png", "ui/assets/icon-48.png",
+              "ui/assets/icon-128.png",
+          ):
+              assert relative in entries, relative
+              assert archive.extract(entries[relative]) == (root / relative).read_bytes(), relative
+          print("PACKAGE_VISUAL_AUDIT_PASS: new brand and icons match audited sources")
+          PY
+
       - name: Prepare download
         shell: bash
         run: |
