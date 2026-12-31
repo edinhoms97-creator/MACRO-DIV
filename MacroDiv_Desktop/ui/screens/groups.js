@@ -97,22 +97,26 @@
     const lines = $('textarea-manual-links').value.split('\n').map(value => value.trim()).filter(Boolean);
     $('textarea-manual-links').value = lines.filter(value => canonicalGroupUrl(value) !== url).join('\n');
   }
+  function markGroupSelectionChanged() {
+    state.groupSelectionTouched = true;
+    updateSelectedSummary();
+  }
   function groupSelectionChanged(event) {
     const input = event.target.closest?.('[data-group-url]'); if (!input) return;
     const url = canonicalGroupUrl(input.dataset.groupUrl); if (!url) return;
     if (input.checked) state.selected.add(url); else { state.selected.delete(url); removeManualUrl(url); }
-    updateSelectedSummary(); scheduleSave(); renderGroups();
+    markGroupSelectionChanged(); scheduleSave(); renderGroups();
   }
   function selectMany(items) {
     items.forEach(item => { const url = canonicalGroupUrl(item.url); if (url) state.selected.add(url); });
-    renderGroups(); updateSelectedSummary(); scheduleSave();
+    renderGroups(); markGroupSelectionChanged(); scheduleSave();
   }
   function selectFiltered() { selectMany(visibleGroups()); }
-  function clearSelection() { state.selected.clear(); $('textarea-manual-links').value = ''; renderGroups(); updateSelectedSummary(); scheduleSave(); }
+  function clearSelection() { state.selected.clear(); $('textarea-manual-links').value = ''; renderGroups(); markGroupSelectionChanged(); scheduleSave(); }
   function clearDiscoverySelection() {
     const mine = new Set(state.groups.map(item => canonicalGroupUrl(item.url)));
     visibleDiscovery().forEach(item => { const url = canonicalGroupUrl(item.url); if (url && !mine.has(url)) { state.selected.delete(url); removeManualUrl(url); } });
-    renderGroups(); updateSelectedSummary(); scheduleSave();
+    renderGroups(); markGroupSelectionChanged(); scheduleSave();
   }
   async function clearGroupResults() {
     try {
@@ -124,6 +128,7 @@
         state.draft = result.draft;
         state.selected = new Set((result.draft.selected_group_urls || []).map(canonicalGroupUrl).filter(Boolean));
       }
+      state.groupSelectionTouched = false;
       state.filtersApplied = false; state.filteredGroups = []; state.filteredDiscovery = [];
       state.dirty = wasDirty;
       await refresh(false); renderGroups(); updateSelectedSummary();
@@ -140,7 +145,7 @@
     const lines = $('textarea-manual-links').value.split('\n').map(value => value.trim()).filter(Boolean);
     if (lines.some(value => !canonicalGroupUrl(value))) return toast('Há um link de grupo inválido. Use URLs HTTPS diretas do Facebook.', 'error');
     lines.forEach(value => state.selected.add(canonicalGroupUrl(value)));
-    $('textarea-manual-links').value = ''; updateSelectedSummary();
+    $('textarea-manual-links').value = ''; markGroupSelectionChanged();
     const saved = await persistDraft(); if (saved) toast('Links adicionados à seleção.', 'success');
   }
   function toggleManualLinks() {
@@ -149,7 +154,7 @@
   }
   function masterChanged(id, items, select) {
     const master = $(id); if (!master) return;
-    if (select) selectMany(items); else { items.forEach(item => { const url = canonicalGroupUrl(item.url); state.selected.delete(url); removeManualUrl(url); }); renderGroups(); updateSelectedSummary(); scheduleSave(); }
+    if (select) selectMany(items); else { items.forEach(item => { const url = canonicalGroupUrl(item.url); state.selected.delete(url); removeManualUrl(url); }); renderGroups(); markGroupSelectionChanged(); scheduleSave(); }
   }
 
   function bind() {

@@ -3,7 +3,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from macrodiv.desktop import DesktopAPI
 from macrodiv.marketplace_flows import (
@@ -142,6 +142,89 @@ class MarketplaceFlowTests(unittest.TestCase):
         self.assertEqual(len(checkboxes), 3)
         self.assertTrue(all(call[2] is True for call in checkboxes))
 
+    def test_location_autocomplete_waits_and_selects_first_visible_option(self):
+        sleeps = []
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=sleeps.append)
+
+        class Option:
+            def __init__(self, text):
+                self.text = text
+                self.clicks = 0
+
+            def is_visible(self):
+                return True
+
+            def is_enabled(self):
+                return True
+
+            def wait_for(self, **_kwargs):
+                return None
+
+            def click(self, **_kwargs):
+                self.clicks += 1
+
+            def inner_text(self):
+                return self.text
+
+        class Input:
+            def count(self):
+                return 1
+
+            def nth(self, _index):
+                return self
+
+            def is_visible(self):
+                return True
+
+            def click(self, **_kwargs):
+                return None
+
+            def fill(self, value):
+                self.value = value
+
+            def type(self, value, delay=0):
+                self.value = value
+
+        class Scope:
+            def __init__(self):
+                self.input = Input()
+
+            def get_by_label(self, *_args, **_kwargs):
+                return self.input
+
+            def locator(self, _selector):
+                return EmptyLocator()
+
+        class Options:
+            def __init__(self, items):
+                self.items = items
+
+            def count(self):
+                return len(self.items)
+
+            def nth(self, index):
+                return self.items[index]
+
+        class Keyboard:
+            def press(self, _key):
+                raise AssertionError("Escape must not close the page or dialog")
+
+        first, second = Option("Primeira opção"), Option("Segunda opção")
+        page = type("Page", (), {})()
+        page.options = Options([first, second])
+        page.keyboard = Keyboard()
+        page.locator = lambda _selector: page.options
+        scope = Scope()
+
+        self.assertTrue(runner._fill_location_autocomplete(page, scope, "São Paulo, SP"))
+        self.assertEqual(first.clicks, 1)
+        self.assertEqual(second.clicks, 0)
+        self.assertIn(3.0, sleeps)
+
+        page.options.items = []
+        self.assertFalse(runner._fill_location_autocomplete(page, scope, "São Paulo, SP"))
+        self.assertIn("3 segundos", runner._location_error)
+
     def test_conventional_photo_names_are_uploaded_in_requested_order(self):
         base = {
             "titulo": "Item", "preco": "10,00", "condicao": "new",
@@ -251,6 +334,37 @@ class MarketplaceFlowTests(unittest.TestCase):
                 self.assertFalse(blocked["ok"])
                 self.assertIn("vendas legadas", blocked["error"])
             finally:
+                api.close()
+
+    def test_common_group_queue_ignores_residual_sale_draft(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=ROOT, defer_startup=True)
+            try:
+                draft = api.repository.get("draft.json")
+                draft.update({
+                    "mode": "sale",
+                    "variations": [{"id": "draft", "text": "Mensagem de grupo"}],
+                    "selected_group_urls": ["https://www.facebook.com/groups/123/"],
+                })
+                api.repository.set("draft.json", draft)
+                queued = api.enqueue({
+                    "mode": "common", "group_urls": ["https://www.facebook.com/groups/123/"],
+                    "variations": [{"text": "Mensagem de grupo"}],
+                })
+                self.assertTrue(queued["ok"], queued)
+                self.assertEqual(queued["queue"]["items"][0]["mode"], "common")
+
+                api.browser = Mock()
+                api.browser.status.return_value = {"connected": True}
+                api._apply_saved_cookies = Mock()
+                api.queue.start = Mock(return_value={"running": True, "items": queued["queue"]["items"]})
+                started = api.start_queue()
+                self.assertTrue(started["ok"], started)
+                api.queue.start.assert_called_once_with()
+            finally:
+                if api.browser is not None:
+                    api.browser.close()
+                    api.browser = None
                 api.close()
 
     def test_attachment_removal_preserves_library_unless_explicitly_requested(self):

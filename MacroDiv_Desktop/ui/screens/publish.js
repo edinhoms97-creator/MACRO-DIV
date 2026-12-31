@@ -72,12 +72,9 @@
     state.activeMessage = 0;
     state.selected = new Set((draft.selected_group_urls || []).map(canonicalGroupUrl).filter(Boolean));
     $('pub-message-text').value = state.firstMessageText;
-    const legacySale = draft.mode === 'sale' || draft.mode === 'marketplace';
-    state.legacySaleDraft = legacySale;
-    // Hidden legacy options preserve an old draft for review, but new users see
-    // only common group posts here. Sale editing lives in the Marketplace tab.
-    // Sale drafts are migrated by the dedicated Marketplace screen. The common
-    // composer can only save common group posts.
+    // Publicações sempre edita o rascunho comum de grupos. O modo de venda
+    // fica no Marketplace e nunca força uma mudança de aba.
+    state.legacySaleDraft = false;
     $('pub-post-mode').value = 'common';
     $('toggle-include-attachments').checked = state.settings ? state.settings.include_media !== false : true;
     $('pref-include-media').checked = $('toggle-include-attachments').checked;
@@ -100,7 +97,6 @@
       $(['salePublic', 'salePickup', 'saleDelivery'][index]).checked = meetingPreferences[key] === undefined ? true : meetingPreferences[key] === true;
     });
     toggleConnectionFields(); toggleMode(); updateCdpCommand(); showMessage(0, false); syncMessageTabs();
-    if (legacySale) setTimeout(() => UI.switchView('marketplace'), 0);
   }
 
   function toggleConnectionFields() {
@@ -117,7 +113,7 @@
     updateCdpCommand();
   }
   function toggleMode() {
-    const mode = $('pub-post-mode').value, legacySale = state.legacySaleDraft || mode === 'sale' || mode === 'marketplace';
+    const mode = $('pub-post-mode').value, legacySale = mode === 'sale' || mode === 'marketplace';
     $('listingCard').classList.toggle('hidden', mode === 'common' || legacySale);
     $('modeHint').textContent = legacySale
       ? 'Este é um rascunho de venda legado. Revise ou edite os itens na aba Marketplace; não use esta tela como publicação comum.'
@@ -151,10 +147,6 @@
   }
   async function persistDraft() {
     if (!state.draft && !state.settings) return null;
-    if (state.legacySaleDraft) {
-      status('modeHint', 'Rascunho de venda legado: use a aba Marketplace. Nenhuma alteração foi salva como publicação comum.', 'error');
-      return null;
-    }
     try {
       syncActiveMessage(); validateManualUrls(); validateVariations();
       const payload = {
@@ -193,7 +185,8 @@
     return [...new Set(urls.map(canonicalGroupUrl).filter(Boolean))];
   }
   function updateSelectedSummary() {
-    const count = selectedUrls().length, mode = $('pub-post-mode').value, legacySale = state.legacySaleDraft || mode === 'sale' || mode === 'marketplace';
+    UI.screens.marketplace?.renderGroupSummary?.();
+    const count = selectedUrls().length, mode = $('pub-post-mode').value, legacySale = mode === 'sale' || mode === 'marketplace';
     if (legacySale) {
       $('selectedSummary').textContent = 'Rascunho de venda legado: use a aba Marketplace para revisar os destinos.';
       $('previewDestination').textContent = 'Marketplace / grupo de vendas · aba dedicada';
@@ -306,7 +299,14 @@
     try {
       if (file.size > 600 * 1024 * 1024) throw new Error('O arquivo é grande demais. Divida os anexos e tente novamente.');
       const payload = JSON.parse(await file.text()), result = unwrap(await invoke('import_messages', payload, true, true));
-      state.draft = result.draft; state.dirty = false; populateDraft();
+      state.draft = result.draft;
+      state.dirty = false;
+      populateDraft();
+      // O JSON de grupos pertence a Publicações; limpa somente a flag legada
+      // local, sem trocar de aba nem apagar o rascunho dedicado do Marketplace.
+      state.legacySaleDraft = false;
+      toggleMode();
+      updateSelectedSummary();
       $('messageBundleStatus').textContent = `${result.imported} mensagem(ns) carregadas. Revise o conteúdo antes de publicar.`;
       toast('Mensagens e anexos carregados localmente.', 'success');
     } catch (error) { $('messageBundleStatus').textContent = `Não foi possível carregar o arquivo: ${error.message}`; toast(error.message, 'error'); }
@@ -410,13 +410,14 @@
 
   function queuePayload() {
     return {
-      mode: $('pub-post-mode').value, group_urls: selectedUrls(), variations: variationsForSave(), listing: listingForSave(),
+      // Os botões desta tela são do fluxo comum de grupos; o Marketplace tem
+      // seu próprio payload e só é acionado explicitamente na aba dedicada.
+      mode: 'common', group_urls: selectedUrls(), variations: variationsForSave(), listing: listingForSave(),
       message: state.firstMessageText || '', include_media: $('toggle-include-attachments').checked, rotation: state.rotationMode || 'sequential',
     };
   }
   async function runQueue(replace) {
     try {
-      if (state.legacySaleDraft) throw new Error('Este rascunho é de venda. Abra a aba Marketplace para revisá-lo; nenhuma publicação comum foi iniciada.');
       syncActiveMessage(); validateManualUrls(); validateVariations();
       const hasMedia = variationsForSave().some(item => (item.photos || []).length || item.video);
       if (state.contentType === 'midia' && (!hasMedia || !$('toggle-include-attachments').checked)) throw new Error('Selecione e inclua ao menos uma foto ou um vídeo para o tipo Foto/Vídeo.');

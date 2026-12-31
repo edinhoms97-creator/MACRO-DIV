@@ -269,7 +269,7 @@
                 <label class="field wide">Categoria<input id="saleCategory" list="categorySuggestions" placeholder="Categoria do item" /><datalist id="categorySuggestions"></datalist></label>
                 <label class="field wide">Localização<input id="saleLocation" list="citySuggestions" placeholder="Cidade e UF" /><datalist id="citySuggestions"></datalist></label>
               </div>
-              <fieldset class="preferences"><legend>Preferências de encontro</legend><label><input type="checkbox" id="salePublic" checked /> Encontro público</label><label><input type="checkbox" id="salePickup" checked /> Retirada</label><label><input type="checkbox" id="saleDelivery" checked /> Entrega</label></fieldset>
+              <fieldset class="preferences"><legend>Preferências de encontro</legend><div class="preferences-options"><label><input type="checkbox" id="salePublic" checked /> Encontro público</label><label><input type="checkbox" id="salePickup" checked /> Retirada</label><label><input type="checkbox" id="saleDelivery" checked /> Entrega</label></div></fieldset>
             </div>
 
             <!-- Card: Destinos e ritmo -->
@@ -870,18 +870,16 @@
             <img id="support-popup-qr" src="assets/mercadopago-sistemsmart.png" alt="QR Code para contribuir pelo Mercado Pago" class="support-popup-qr" data-mp-url="https://link.mercadopago.com.br/sistemsmart" />
             <span class="support-popup-qr-label">Mercado Pago</span>
           </div>
-          <div class="support-popup-qr-item">
-            <img id="support-popup-pix-qr" src="assets/pix-11913028882.png" alt="QR Code da chave PIX" class="support-popup-qr support-popup-qr--pix" />
-            <span class="support-popup-qr-label">PIX</span>
-          </div>
         </div>
         <p id="support-popup-message" class="support-popup-message">Se este aplicativo te ajuda no dia a dia das divulgações, aponte a câmera para o QR Code do Mercado Pago ou use o botão abaixo para contribuir. Você também pode copiar a chave PIX. Os valores arrecadados ajudam nas melhorias e nas atualizações do aplicativo.</p>
         <span class="support-popup-key">11913028882</span>
-        <button type="button" id="btn-copy-pix-popup" class="btn support-popup-copy">Copiar chave PIX</button>
+        <div class="support-popup-actions">
+          <button type="button" id="btn-copy-pix-popup" class="btn support-popup-copy support-popup-copy--pix">Copiar chave PIX</button>
+          <button type="button" id="btn-open-mp-popup" class="btn support-popup-copy support-popup-copy--mp" data-mp-url="https://link.mercadopago.com.br/sistemsmart">Abrir Mercado Pago</button>
+          <button type="button" id="btn-support-continue" class="support-popup-continue">Continuar</button>
+        </div>
         <span id="pix-copy-feedback" class="support-popup-feedback" role="status" aria-live="polite"></span>
-        <button type="button" id="btn-open-mp-popup" class="btn support-popup-copy" data-mp-url="https://link.mercadopago.com.br/sistemsmart">Abrir Mercado Pago</button>
         <span id="mp-popup-feedback" class="support-popup-feedback" role="status" aria-live="polite"></span>
-        <button type="button" id="btn-support-continue" class="btn support-popup-continue">Continuar</button>
       </div>
     </div>
   </div>

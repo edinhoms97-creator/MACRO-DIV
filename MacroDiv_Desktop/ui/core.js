@@ -6,7 +6,7 @@
   const state = {
     draft: null, settings: null, groups: [], discovery: [], filteredGroups: [], filteredDiscovery: [],
     queue: null, queueView: null, queueFilters: { status: 'all', query: '' },
-    browser: null, cookies: null, cookieItems: [], selected: new Set(),
+    browser: null, cookies: null, cookieItems: [], selected: new Set(), groupSelectionTouched: false,
     draftMedia: { photos: [], video: null }, extraVariations: [], dirty: false,
     currentView: 'publish', logs: [], logFilters: { status: 'all', query: '' },
     groupScan: null, filtersApplied: false, activeMessage: 0,

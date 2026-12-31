@@ -74,8 +74,12 @@
     };
   }
   function selectedGroupUrls() {
-    // The sale flow uses only explicit selections from Meus grupos. It must
-    // not inherit the common composer's manual/all-groups destination mode.
+    // While the sale tab is opened for the first time, use its own saved
+    // selection. Once the user changes Meus grupos, that live selection wins.
+    const mode = $('marketplace-mode')?.value || state.marketplaceDraft?.mode || 'marketplace';
+    if (mode === 'sale' && state.marketplaceDraft?.mode === 'sale' && !state.groupSelectionTouched && Array.isArray(state.marketplaceDraft?.group_urls)) {
+      return [...new Set(state.marketplaceDraft.group_urls.map(UI.canonicalGroupUrl).filter(Boolean))];
+    }
     return [...new Set([...(state.selected || [])].map(UI.canonicalGroupUrl).filter(Boolean))];
   }
   function populateDraft() {
@@ -83,9 +87,6 @@
     if ((!Array.isArray(draft.items) || !draft.items.length) && (state.draft?.mode === 'sale' || state.draft?.mode === 'marketplace')) {
       draft = legacyMarketplaceDraft();
       state.marketplaceDraft = draft;
-    }
-    if (draft.mode === 'sale' && !(state.selected?.size) && !state.dirty && Array.isArray(draft.group_urls)) {
-      state.selected = new Set(draft.group_urls.map(UI.canonicalGroupUrl).filter(Boolean));
     }
     const items = Array.isArray(draft.items) ? draft.items.slice(0, 6).map(normalizeSlot) : [];
     slots = items.length ? items : [blankSlot()];
@@ -125,11 +126,11 @@
         <div class="batch-actions"><button type="button" class="btn btn--secondary btn--sm" data-action="choose-photos" data-slot="${index}">Selecionar fotos</button>${slot.fotos.length ? `<button type="button" class="btn btn--danger-subtle btn--sm" data-action="clear-photos" data-slot="${index}">Remover todas as fotos</button>` : ''}</div>
         <div class="media-preview" data-photos="${index}">${photosMarkup(slot, index)}</div>
       </div>
-      <fieldset class="preferences"><legend>Preferências de encontro</legend>
+      <fieldset class="preferences"><legend>Preferências de encontro</legend><div class="preferences-options">
         <label><input type="checkbox" data-slot="${index}" data-field="encontro_publico"${slot.encontro_publico ? ' checked' : ''} /> Encontro público</label>
         <label><input type="checkbox" data-slot="${index}" data-field="retirada"${slot.retirada ? ' checked' : ''} /> Retirada</label>
         <label><input type="checkbox" data-slot="${index}" data-field="entrega"${slot.entrega ? ' checked' : ''} /> Entrega</label>
-      </fieldset>
+      </div></fieldset>
     </article>`;
   }
   function renderSlots() {

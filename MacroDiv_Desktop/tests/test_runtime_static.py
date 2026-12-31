@@ -105,15 +105,20 @@ class RuntimeContractTests(unittest.TestCase):
         self.assertIn('. Você também', message)
         self.assertIn('. Os valores', message)
         for element_id in (
-            'support-popup', 'support-popup-qr', 'support-popup-pix-qr',
+            'support-popup', 'support-popup-qr',
             'btn-copy-pix-popup', 'pix-copy-feedback', 'btn-open-mp-popup',
             'mp-popup-feedback', 'btn-support-continue',
         ):
             self.assertIn(f'id="{element_id}"', html)
-        self.assertIn('src="assets/mercadopago-sistemsmart.png"', html)
-        self.assertIn('src="assets/pix-11913028882.png"', html)
-        self.assertIn('11913028882', html)
-        self.assertIn('data-mp-url="https://link.mercadopago.com.br/sistemsmart"', html)
+        popup = html.split('id="support-popup"', 1)[1].split('<!-- Modal de Detalhes', 1)[0]
+        self.assertEqual(popup.count('<img '), 1)
+        self.assertNotIn('support-popup-pix-qr', popup)
+        self.assertNotIn('assets/pix-11913028882.png', popup)
+        self.assertIn('src="assets/mercadopago-sistemsmart.png"', popup)
+        self.assertIn('support-popup-copy--pix', popup)
+        self.assertIn('support-popup-copy--mp', popup)
+        self.assertIn('11913028882', popup)
+        self.assertIn('data-mp-url="https://link.mercadopago.com.br/sistemsmart"', popup)
         settings = (ROOT / 'ui' / 'screens' / 'settings.js').read_text(encoding='utf-8')
         self.assertIn('copyPixKey', settings)
         self.assertIn("on('btn-copy-pix-popup', 'click', copyPixKey)", settings)
@@ -125,6 +130,17 @@ class RuntimeContractTests(unittest.TestCase):
         css = (ROOT / 'ui' / 'compat.css').read_text(encoding='utf-8')
         self.assertIn('grid-template-columns: repeat(3, minmax(0, 1fr))', css)
         self.assertIn('align-items: center', css)
+        self.assertIn('.preferences-options', css)
+        self.assertIn('flex-wrap: nowrap', css)
+        self.assertIn('.support-popup-actions', css)
+        self.assertIn('text-decoration: underline', css)
+
+    def test_common_json_and_group_queue_ignore_legacy_sale_flag(self):
+        publish = (ROOT / 'ui' / 'screens' / 'publish.js').read_text(encoding='utf-8')
+        self.assertNotIn("UI.switchView('marketplace')", publish)
+        self.assertNotIn('Este rascunho é de venda. Abra a aba Marketplace', publish)
+        self.assertIn("mode: 'common', group_urls: selectedUrls()", publish)
+        self.assertIn('state.legacySaleDraft = false;', publish)
 
     def test_marketplace_screen_and_attachment_removal_are_wired(self):
         html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')

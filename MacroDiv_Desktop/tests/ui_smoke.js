@@ -56,9 +56,29 @@ const fixture = {
   queue: { items: [], counts: { total: 0 } }, browser: { connected: false, operation: { message: 'ok' } },
   cookies: { count: 0 }, group_scan: { running: false, message: 'ok' },
 };
+const calls = { enqueued: [], started: 0, imported: 0 };
 const api = {
   get_boot_state: async () => ({ ok: true, settings: fixture.settings, draft: fixture.draft }),
   get_state: async () => ({ ok: true, ...fixture }),
+  import_messages: async () => {
+    calls.imported += 1;
+    return {
+      ok: true, imported: 1,
+      draft: {
+        mode: 'common', message: 'Mensagem de grupo',
+        variations: [{ id: 'draft', text: 'Mensagem de grupo', photos: [], video: null }],
+        selected_group_urls: ['https://www.facebook.com/groups/123/'], listing: {},
+      },
+    };
+  },
+  enqueue: async payload => {
+    calls.enqueued.push(payload);
+    return { ok: true, queue: fixture.queue };
+  },
+  start_queue: async () => {
+    calls.started += 1;
+    return { ok: true, queue: fixture.queue };
+  },
   get_queue: async filters => ({
     ok: true,
     queue: { ...fixture.queue, items: fixture.queue.items.filter(item => filters.status === 'all' || item.status === filters.status) },
@@ -70,7 +90,9 @@ const api = {
 };
 const context = {
   console, document, URL, Set, Map, Date, Math, JSON, String, Number, Boolean, Array, Object, Promise, Error, TypeError,
-  FileReader: function () {}, navigator: { clipboard: { writeText: async value => { context.copiedText = value; } } }, setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, confirm: () => true,
+  FileReader: function () {}, navigator: { clipboard: { writeText: async value => { context.copiedText = value; } } },
+  setTimeout: (fn, delay) => { if (delay === 0 && typeof fn === 'function') fn(); return 1; },
+  clearTimeout: () => {}, setInterval: () => 1, confirm: () => true,
 };
 context.window = context; context.globalThis = context; context.pywebview = { api };
 vm.createContext(context);
@@ -101,14 +123,70 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   if (!elements['pix-copy-feedback'].textContent.includes('11913028882')) throw Error('PIX feedback missing');
   if (!context.MacroDivUI.screens.marketplace || typeof context.MacroDivUI.screens.marketplace.start !== 'function') throw Error('Marketplace screen missing');
   context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/123/']);
+  context.MacroDivUI.state.groupSelectionTouched = true;
   elements['textarea-manual-links'].value = 'https://www.facebook.com/groups/999/';
   elements['dest-group-list'].value = 'all';
   elements['marketplace-mode'].value = 'sale';
   const salePayload = context.MacroDivUI.screens.marketplace.payload();
   if (JSON.stringify(salePayload.group_urls) !== JSON.stringify(['https://www.facebook.com/groups/123/'])) throw Error('Sale inherited a non-selected group destination');
   if (salePayload.items[0].encontro_publico !== true || salePayload.items[0].retirada !== true || salePayload.items[0].entrega !== true) throw Error('Meeting preferences did not default to checked');
+  elements['dest-group-list'].value = 'selected';
+  elements['textarea-manual-links'].value = '';
+  context.MacroDivUI.screens.marketplace.renderGroupSummary();
+  if (!elements['marketplace-selected-groups'].textContent.startsWith('1 grupo(s) selecionado(s)')) throw Error('Group counter did not show the live single selection');
+  context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/123/', 'https://www.facebook.com/groups/456/']);
+  context.MacroDivUI.screens.publish.updateSelectedSummary();
+  if (!elements['marketplace-selected-groups'].textContent.startsWith('2 grupo(s) selecionado(s)')) throw Error('Group counter stayed cached after selection changed');
+  context.MacroDivUI.state.groupSelectionTouched = false;
+  context.MacroDivUI.state.marketplaceDraft = { mode: 'marketplace', quantity: 1, rotation: 'sequential', items: [], group_urls: [] };
+  context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/123/']);
+  elements['marketplace-mode'].value = 'sale';
+  context.MacroDivUI.screens.marketplace.renderGroupSummary();
+  if (!elements['marketplace-selected-groups'].textContent.startsWith('1 grupo(s) selecionado(s)')) throw Error('Current Meus grupos selection was ignored');
+  context.MacroDivUI.state.marketplaceDraft = { mode: 'sale', quantity: 1, rotation: 'sequential', items: [], group_urls: ['https://www.facebook.com/groups/123/'] };
+  elements['marketplace-mode'].value = 'sale';
+  context.MacroDivUI.screens.marketplace.renderGroupSummary();
+  if (!elements['marketplace-selected-groups'].textContent.startsWith('1 grupo(s) selecionado(s)')) throw Error('Saved sale selection was not used');
+  context.MacroDivUI.state.groupSelectionTouched = true;
   elements['marketplace-mode'].value = 'marketplace';
   if (context.MacroDivUI.screens.marketplace.payload().group_urls.length !== 0) throw Error('Marketplace payload inherited group destinations');
+
+  context.MacroDivUI.state.currentView = 'publish';
+  context.MacroDivUI.state.draft = {
+    mode: 'sale', message: 'Legado',
+    variations: [{ id: 'draft', text: 'Legado', photos: [], video: null }],
+    selected_group_urls: ['https://www.facebook.com/groups/123/'], listing: {},
+  };
+  context.MacroDivUI.state.legacySaleDraft = true;
+  context.MacroDivUI.screens.publish.populateDraft();
+  if (context.MacroDivUI.state.currentView !== 'publish') throw Error('Loading a draft forced the Marketplace tab');
+  if (context.MacroDivUI.state.legacySaleDraft !== false) throw Error('Legacy sale flag remained in Publicações');
+  const importInput = elements['importMessages'];
+  importInput.files = [{ size: 100, text: async () => '{}' }];
+  await importInput.listeners.change[0]({ target: importInput });
+  if (calls.imported !== 1) throw Error('JSON import was not called');
+  if (context.MacroDivUI.state.currentView !== 'publish') throw Error('JSON import changed the active tab');
+  if (context.MacroDivUI.state.legacySaleDraft !== false) throw Error('JSON import did not clear the legacy sale flag');
+
+  const prepareCommonQueue = () => {
+    context.MacroDivUI.state.currentView = 'publish';
+    context.MacroDivUI.state.draft.mode = 'sale';
+    context.MacroDivUI.state.legacySaleDraft = true;
+    context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/123/']);
+    context.MacroDivUI.state.queue = { items: [], counts: { total: 0 } };
+    elements['pub-post-mode'].value = 'common';
+    elements['dest-group-list'].value = 'selected';
+    elements['textarea-manual-links'].value = '';
+  };
+  prepareCommonQueue();
+  await context.MacroDivUI.screens.publish.runQueue(true);
+  if (calls.enqueued.length !== 1 || calls.started !== 1) throw Error('Iniciar fila was blocked by the legacy sale flag');
+  if (calls.enqueued[0].mode !== 'common' || calls.enqueued[0].group_urls[0] !== 'https://www.facebook.com/groups/123/') throw Error('Normal group destination was not preserved');
+  prepareCommonQueue();
+  await context.MacroDivUI.screens.publish.runQueue(false);
+  if (calls.enqueued.length !== 2 || calls.started !== 1) throw Error('Adicionar à fila was blocked by the legacy sale flag');
+  if (elements['toast'].textContent.includes('rascunho é de venda')) throw Error('Legacy sale toast blocked the common queue');
+
   elements['btn-support-continue'].listeners.click[0]();
   if (elements['support-popup'].hidden !== true) throw Error('Continue did not close popup');
   console.log('UI_BOOT_PASS');

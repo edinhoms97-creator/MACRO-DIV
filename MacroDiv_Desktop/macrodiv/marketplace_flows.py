@@ -250,6 +250,7 @@ class MarketplaceFlowRunner:
         self._clock = clock
         self._seq_cursor = 0
         self._abort_requested = False
+        self._location_error: str | None = None
 
     def reset_for_new_batch(self) -> None:
         """Make the runner reusable without restarting the desktop app."""
@@ -614,61 +615,72 @@ class MarketplaceFlowRunner:
         return False
 
     def _fill_location_autocomplete(self, page: Any, scope: Any, location: str) -> bool:
+        """Type a location, wait for suggestions and choose the first option.
+
+        A suggestion failure is deliberately non-destructive: never press
+        Escape (which can close a Facebook tab/dialog) and never hide the
+        failure. The caller logs ``loc_ok=False`` and continues with the next
+        item instead of aborting the whole batch.
+        """
+        self._location_error = None
         if not location:
             return True
-        candidates = []
         try:
-            candidates.append(scope.get_by_label("Localização", exact=False))
-        except Exception:
-            pass
-        try:
-            candidates.append(scope.locator('input[aria-label*="Localização" i], input[placeholder*="Cidade" i], input[placeholder*="Localização" i]'))
-        except Exception:
-            pass
-        for candidate in candidates:
+            candidates = []
             try:
-                count = min(self._count(candidate), 10)
-                for index in range(count):
-                    try:
-                        element = candidate.nth(index)
-                    except Exception:
-                        element = candidate.first
-                    if not self._visible(element):
-                        continue
-                    if not self._fill_value(element, ""):
-                        continue
-                    try:
-                        element.type(location, delay=60)
-                    except Exception:
-                        if not self._fill_value(element, location):
-                            continue
-                    self._sleep_for(1.2)
-                    options = page.locator('[role="option"], ul[role="listbox"] li')
-                    visible_options = []
-                    for option_index in range(min(self._count(options), 30)):
-                        try:
-                            option = options.nth(option_index)
-                            if option.is_visible():
-                                visible_options.append(option)
-                        except Exception:
-                            continue
-                    if not visible_options:
-                        return True
-                    wanted = normalize_text(location).split(",")[0].strip()
-                    for option in visible_options:
-                        text = normalize_text(self._text_of(option))
-                        if text == wanted or text.startswith(wanted + " cidade") or text.startswith(wanted + ","):
-                            if self._click(option, 4000):
-                                self._sleep_for(0.4)
-                                return True
-                    try:
-                        page.keyboard.press("Escape")
-                    except Exception:
-                        pass
-                    return False
+                candidates.append(scope.get_by_label("Localização", exact=False))
             except Exception:
-                continue
-        return False
+                pass
+            try:
+                candidates.append(scope.locator('input[aria-label*="Localização" i], input[placeholder*="Cidade" i], input[placeholder*="Localização" i]'))
+            except Exception:
+                pass
+            for candidate in candidates:
+                try:
+                    count = min(self._count(candidate), 10)
+                    for index in range(count):
+                        try:
+                            element = candidate.nth(index)
+                        except Exception:
+                            element = candidate.first
+                        if not self._visible(element):
+                            continue
+                        if not self._fill_value(element, ""):
+                            continue
+                        try:
+                            element.type(location, delay=60)
+                        except Exception:
+                            if not self._fill_value(element, location):
+                                continue
+                        self._sleep_for(3.0)
+                        options = page.locator('[role="option"], [role="listbox"] li')
+                        visible_options = []
+                        for option_index in range(min(self._count(options), 30)):
+                            try:
+                                option = options.nth(option_index)
+                                if option.is_visible():
+                                    visible_options.append(option)
+                            except Exception:
+                                continue
+                        if not visible_options:
+                            self._location_error = "O autocomplete de localização não exibiu opções após 3 segundos."
+                            return False
+                        # The requested behavior is the first visible option,
+                        # not a fuzzy match against the typed text.
+                        if not self._click(visible_options[0], 4000):
+                            self._location_error = "Não foi possível selecionar a primeira opção da localização."
+                            return False
+                        self._sleep_for(0.4)
+                        return True
+                except Exception as exc:
+                    self._location_error = str(exc) or "Falha no autocomplete de localização."
+                    continue
+            if self._location_error is None:
+                self._location_error = "O campo de localização não foi encontrado."
+            return False
+        except Exception as exc:
+            self._location_error = str(exc) or "Falha no autocomplete de localização."
+            return False
 
     def _set_checkbox_by_text(self, scope: Any, texts: Sequence[str], desired: bool) -> bool:
         for text in texts:
@@ -736,7 +748,14 @@ class MarketplaceFlowRunner:
         availability_ok = bool(str(item.disponibilidade or "").strip()) and self._select_combobox_option(
             page, scope, ("Disponibilidade", "Availability"), item.disponibilidade,
         )
-        location_ok = self._fill_location_autocomplete(page, scope, item.localizacao)
+        self._location_error = None
+        try:
+            location_ok = self._fill_location_autocomplete(page, scope, item.localizacao)
+        except Exception as exc:
+            # Even a mocked/legacy runner must not abort the remaining batch
+            # because of a location dropdown exception.
+            location_ok = False
+            self._location_error = str(exc) or "Falha no autocomplete de localização."
         public_ok = self._set_checkbox_by_text(scope, ("Encontro público", "Public meeting"), item.encontro_publico)
         pickup_ok = self._set_checkbox_by_text(scope, ("Retirada", "Pickup"), item.retirada)
         delivery_ok = self._set_checkbox_by_text(scope, ("Entrega", "Delivery"), item.entrega)
@@ -763,6 +782,14 @@ class MarketplaceFlowRunner:
         if mode == "marketplace":
             required.append("cat_ok")
         return [name for name in required if not checks.get(name, False)]
+
+    def _field_failure(self, missing: list[str]) -> tuple[str, str]:
+        """Return a precise, loggable reason without stopping later items."""
+        generic = "Campos obrigatórios não foram preenchidos: " + ", ".join(missing)
+        if "loc_ok" not in missing:
+            return "sale_field_missing", generic
+        detail = self._location_error or "A primeira opção da localização não foi selecionada após 3 segundos."
+        return "location_autocomplete_failed", generic + " Motivo da localização: " + detail
 
     @staticmethod
     def _base_record(submission_id: str, event: str, attempt: int, strategy: str, url: str, group: str) -> Dict[str, Any]:
@@ -876,8 +903,9 @@ class MarketplaceFlowRunner:
             checks = self._fill_item_fields(page, page, item)
             missing = self._missing_fields(checks, item, "marketplace")
             if missing:
+                reason, error = self._field_failure(missing)
                 self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
-                             status="falha", reason="sale_field_missing", error="Campos obrigatórios não foram preenchidos: " + ", ".join(missing),
+                             status="falha", reason=reason, error=error,
                              baseline=checks)
                 continue
             # Marketplace audience is not a group-sale destination. Do not
@@ -1149,8 +1177,9 @@ class MarketplaceFlowRunner:
             checks = self._fill_item_fields(page, form_scope, item)
             missing = self._missing_fields(checks, item, "sale")
             if missing:
+                reason, error = self._field_failure(missing)
                 self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
-                             status="falha", reason="sale_field_missing", error="Campos obrigatórios não foram preenchidos: " + ", ".join(missing),
+                             status="falha", reason=reason, error=error,
                              baseline=checks)
                 continue
 

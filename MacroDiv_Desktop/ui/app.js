@@ -25,6 +25,7 @@
       }
       if (initial && !state.marketplaceDirty) UI.screens.marketplace?.populateDraft?.();
       UI.screens.publish.renderConnection(); UI.screens.publish.renderQueue(); UI.screens.groups.renderScan();
+      UI.screens.marketplace?.renderGroupSummary?.();
       UI.screens.marketplace?.renderOperation?.();
       UI.screens.logs.renderReport();
       if (state.currentView === 'groups') UI.screens.groups.render();

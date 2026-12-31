@@ -140,6 +140,30 @@ class MarketplaceExecutionTests(unittest.TestCase):
         self.assertEqual(self.page.final.clicks, 1)
         self.assertEqual(self.page.url, "https://www.facebook.com/groups/123/posts/123/")
 
+    def test_location_failure_is_logged_and_next_item_continues(self):
+        class LocationFailureRunner(ExecutionRunner):
+            def _fill_item_fields(self, page, scope, item):
+                checks = super()._fill_item_fields(page, scope, item)
+                if item.titulo == "Falha":
+                    checks["loc_ok"] = False
+                    self._location_error = "dropdown de localização atrasado"
+                return checks
+
+        runner = LocationFailureRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        runner.page = self.page
+        first = ItemAnuncio(**{**self.item.__dict__, "titulo": "Falha"})
+        results = runner.publicar_marketplace_item_lote(self.page, [first, self.item], quantidade=2)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["status"], "falha")
+        self.assertEqual(results[0]["reason"], "location_autocomplete_failed")
+        self.assertIn("dropdown de localização atrasado", results[0]["error"])
+        self.assertEqual(results[1]["status"], "sucesso")
+        self.assertEqual(self.page.goto_calls, [MARKETPLACE_URL, MARKETPLACE_URL])
+        txt = (Path(self.temporary.name) / "envios.txt").read_text(encoding="utf-8")
+        jsonl = (Path(self.temporary.name) / "envios.jsonl").read_text(encoding="utf-8")
+        self.assertIn("location_autocomplete_failed", txt)
+        self.assertIn("dropdown de localização atrasado", jsonl)
+
     def test_disabled_final_marketplace_button_is_not_clicked(self):
         self.page.post_button.is_enabled = lambda: False
         results = self.runner.publicar_marketplace_item_lote(self.page, [self.item], quantidade=1)
