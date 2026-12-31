@@ -462,7 +462,10 @@
                   <h2 class="card-title">Grupos de vendas selecionados</h2>
                   <p id="marketplace-selected-groups" class="helper-text">Nenhum grupo selecionado.</p>
                 </div>
-                <button type="button" class="btn btn--primary btn--sm" data-go="meus-grupos">Selecionar em Meus grupos</button>
+                <div class="batch-actions">
+                  <button type="button" class="btn btn--primary btn--sm" data-go="meus-grupos">Selecionar em Meus grupos</button>
+                  <button type="button" id="btn-clear-selected-groups" class="btn btn--secondary btn--sm">Limpar grupos selecionados</button>
+                </div>
               </div>
               <p id="marketplace-group-help" class="helper-text">Antes de preencher, o app verifica Compra e venda, Vender algo ou Criar novo classificado. Se o grupo não aceitar, o motivo group_sale_unsupported será registrado e o próximo grupo será processado.</p>
             </div>
@@ -559,6 +562,7 @@
                 <button type="button" id="btn-select-results" class="btn btn--secondary btn--sm">Selecionar resultados</button>
                 <button type="button" id="btn-select-all-lib" class="btn btn--secondary btn--sm">Selecionar todos</button>
                 <button type="button" id="btn-deselect-all-lib" class="btn btn--secondary btn--sm">Desmarcar todos</button>
+                <button type="button" id="btn-clear-selected-groups-lib" class="btn btn--secondary btn--sm">Limpar grupos selecionados</button>
                 <button type="button" id="btn-use-selected" class="btn btn--primary btn--sm">Usar selecionados na publicação</button>
                 <button type="button" id="btn-clear-saved-results" class="btn btn--secondary btn--sm">Limpar resultados salvos</button>
               </div>

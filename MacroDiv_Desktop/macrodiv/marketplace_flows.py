@@ -584,8 +584,14 @@ class MarketplaceFlowRunner:
         initial_wait: float = 12.0,
         reload_wait: float = 8.0,
         max_reloads: int = 2,
+        reload_action: Callable[[], Any] | None = None,
     ) -> bool:
-        """Wait 12 s, then perform at most two reload/8 s attempts."""
+        """Wait 12 s, then perform at most two reload/8 s attempts.
+
+        ``reload_action`` lets a flow replace a blind ``page.reload()`` when
+        the tab may have landed on another URL (for example the Marketplace
+        hub) and needs an explicit navigation back to the form instead.
+        """
         started = self._clock()
         # The iteration bound also makes a fake clock/sleep safe in unit tests.
         for _ in range(max(1, int(initial_wait / 0.5))):
@@ -602,15 +608,21 @@ class MarketplaceFlowRunner:
         for _ in range(max(0, int(max_reloads))):
             if self._aborted() or self._clock() >= deadline:
                 return False
-            try:
-                page.reload(wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 25000))
-            except TypeError:
+            if reload_action is not None:
                 try:
-                    page.reload(timeout=self._remaining_timeout_ms(deadline, 25000))
+                    reload_action()
                 except Exception:
                     pass
-            except Exception:
-                pass
+            else:
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 25000))
+                except TypeError:
+                    try:
+                        page.reload(timeout=self._remaining_timeout_ms(deadline, 25000))
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
             reloaded = self._clock()
             for _ in range(max(1, int(reload_wait / 0.5))):
                 if self._aborted() or self._clock() >= deadline:
@@ -1086,141 +1098,173 @@ class MarketplaceFlowRunner:
             if self._aborted():
                 break
             submission_id = _new_id()
-            # No rigid 120 s budget: this is a wide safety net for reloads.
-            deadline = self._flow_deadline(budget_seconds_per_item)
-            self._log(self._base_record(submission_id, "inicio", index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL) | {
-                "error": None, "reason": "preparando",
-                "modal": {"open": False, "closed": True, "count": 0, "reason": "marketplace_page"},
-            })
-            if not item.fotos:
-                self._result(results, submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL,
-                             status="falha", reason="upload_missing", error="Marketplace exige ao menos 1 foto.")
-                continue
+            final_click_attempted = False
             try:
+                # No rigid 120 s budget: this is a wide safety net for reloads.
+                deadline = self._flow_deadline(budget_seconds_per_item)
+                self._log(self._base_record(submission_id, "inicio", index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL) | {
+                    "error": None, "reason": "preparando",
+                    "modal": {"open": False, "closed": True, "count": 0, "reason": "marketplace_page"},
+                })
+                if not item.fotos:
+                    self._result(results, submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL,
+                                 status="falha", reason="upload_missing", error="Marketplace exige ao menos 1 foto.")
+                    continue
+                try:
+                    page = self._resolve_active_page(page, context, MARKETPLACE_URL)
+                    page.goto(MARKETPLACE_URL, wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 35000))
+                except Exception:
+                    # The readiness/reload barrier below decides whether the page is usable.
+                    pass
                 page = self._resolve_active_page(page, context, MARKETPLACE_URL)
-                page.goto(MARKETPLACE_URL, wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 35000))
-            except Exception:
-                # The readiness/reload barrier below decides whether the page is usable.
-                pass
-            page = self._resolve_active_page(page, context, MARKETPLACE_URL)
 
-            def ready() -> bool:
-                if not same_marketplace_create(getattr(page, "url", "")):
-                    return False
-                inputs = page.locator('input[type="file"]')
-                return self._count(inputs) > 0
+                pages = {"page": page}
 
-            if not self._wait_and_reload_if_needed(page, ready, deadline, 12.0, 8.0, 2):
-                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
-                             status="falha", reason="page_load_timeout", error="Formulário do Marketplace não carregou dentro do orçamento.")
-                continue
-            # Wait until the scrollable details area is actually present; the
-            # old fixed 1 s sleep advanced before the fields finished mounting.
-            self._wait_until(
-                lambda: self._first_visible(page, (
-                    'label:has-text("Título")', 'label:has-text("Preço")',
-                    'input[type="file"]', '[role="button"]:has-text("Mais detalhes")',
-                )) is not None,
-                8.0,
-            )
-            self._flow_context = context
-            self._flow_destination = MARKETPLACE_URL
-            checks = self._fill_item_fields(page, page, item)
-            page = self._resolve_active_page(page, context, MARKETPLACE_URL)
-            if checks.get("fotos_ok"):
-                self._checkpoint(submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL, "upload_ok")
-            # local_ok is confirmed inside the 3 s suggestion wait even if
-            # another field still fails afterwards.
-            if checks.get("loc_ok"):
-                self._checkpoint(submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL, "local_ok")
-            missing = self._missing_fields(checks, item, "marketplace")
-            if missing:
-                reason, error = self._field_failure(missing)
-                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
-                             status="falha", reason=reason, error=error,
-                             baseline=checks)
-                continue
-            self._checkpoint(submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL, "campos_ok")
-            # Marketplace audience is not a group-sale destination. Do not
-            # inherit legacy extra-group selections in this dedicated flow.
-            next_button = self._first_visible(page, (
-                '[role="button"]:has-text("Avançar")', 'button:has-text("Avançar")',
-                '[role="button"]:has-text("Next")', 'button:has-text("Next")',
-            ))
-            if next_button is None:
-                next_button = self._wait_for_visible(page, (
+                def ready() -> bool:
+                    current = pages["page"]
+                    if not same_marketplace_create(getattr(current, "url", "")):
+                        return False
+                    inputs = current.locator('input[type="file"]')
+                    return self._count(inputs) > 0
+
+                def reopen_marketplace() -> None:
+                    # A blind reload keeps whatever URL the tab landed on
+                    # (usually /marketplace/), which never reaches the form.
+                    current = self._resolve_active_page(pages["page"], context, MARKETPLACE_URL)
+                    pages["page"] = current
+                    if same_marketplace_create(getattr(current, "url", "")):
+                        try:
+                            current.reload(wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 25000))
+                        except TypeError:
+                            current.reload(timeout=self._remaining_timeout_ms(deadline, 25000))
+                        return
+                    current.goto(MARKETPLACE_URL, wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 35000))
+
+                if not self._wait_and_reload_if_needed(page, ready, deadline, 12.0, 8.0, 2, reload_action=reopen_marketplace):
+                    self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(pages["page"], "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                                 status="falha", reason="page_load_timeout", error="Formulário do Marketplace não carregou dentro do orçamento.")
+                    continue
+                page = pages["page"]
+                # Wait until the scrollable details area is actually present; the
+                # old fixed 1 s sleep advanced before the fields finished mounting.
+                self._wait_until(
+                    lambda: self._first_visible(page, (
+                        'label:has-text("Título")', 'label:has-text("Preço")',
+                        'input[type="file"]', '[role="button"]:has-text("Mais detalhes")',
+                    )) is not None,
+                    8.0,
+                )
+                self._flow_context = context
+                self._flow_destination = MARKETPLACE_URL
+                checks = self._fill_item_fields(page, page, item)
+                page = self._resolve_active_page(page, context, MARKETPLACE_URL)
+                if checks.get("fotos_ok"):
+                    self._checkpoint(submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL, "upload_ok")
+                # local_ok is confirmed inside the 3 s suggestion wait even if
+                # another field still fails afterwards.
+                if checks.get("loc_ok"):
+                    self._checkpoint(submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL, "local_ok")
+                missing = self._missing_fields(checks, item, "marketplace")
+                if missing:
+                    reason, error = self._field_failure(missing)
+                    self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                                 status="falha", reason=reason, error=error,
+                                 baseline=checks)
+                    continue
+                self._checkpoint(submission_id, index, "marketplace_item_batch", MARKETPLACE_URL, MARKETPLACE_URL, "campos_ok")
+                # Marketplace audience is not a group-sale destination. Do not
+                # inherit legacy extra-group selections in this dedicated flow.
+                next_button = self._first_visible(page, (
                     '[role="button"]:has-text("Avançar")', 'button:has-text("Avançar")',
                     '[role="button"]:has-text("Next")', 'button:has-text("Next")',
-                ), 6.0, deadline)
-            if next_button is None:
-                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
-                             status="falha", reason="advance_button_missing", error="O botão Avançar não foi encontrado.", baseline=checks)
-                continue
-            try:
-                # This is a preparation step, not the final publication click.
-                # It is deliberately clicked only once; no uncertain retry loop.
-                advanced_click = self._click(next_button, 8000)
-            except Exception:
-                advanced_click = False
-            if not advanced_click:
-                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
-                             status="falha", reason="advance_timeout", error="Não foi possível acionar Avançar com segurança.", baseline=checks)
-                continue
-            # Advance only after the audience step is confirmed (checkpoint).
-            advanced = self._wait_until(
-                lambda: "step=audience" in str(getattr(page, "url", "") or "")
-                or "anunciar nos seus grupos" in normalize_text(self._page_text(page)),
-                8.0,
-            )
-            if not advanced:
-                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
-                             status="falha", reason="advance_timeout", error="Não avançou para a etapa Anunciar nos seus grupos.", baseline=checks)
-                continue
-            self._checkpoint(submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL, "avancar_ok")
+                ))
+                if next_button is None:
+                    next_button = self._wait_for_visible(page, (
+                        '[role="button"]:has-text("Avançar")', 'button:has-text("Avançar")',
+                        '[role="button"]:has-text("Next")', 'button:has-text("Next")',
+                    ), 6.0, deadline)
+                if next_button is None:
+                    self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                                 status="falha", reason="advance_button_missing", error="O botão Avançar não foi encontrado.", baseline=checks)
+                    continue
+                try:
+                    # This is a preparation step, not the final publication click.
+                    # It is deliberately clicked only once; no uncertain retry loop.
+                    advanced_click = self._click(next_button, 8000)
+                except Exception:
+                    advanced_click = False
+                if not advanced_click:
+                    self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                                 status="falha", reason="advance_timeout", error="Não foi possível acionar Avançar com segurança.", baseline=checks)
+                    continue
+                # Advance only after the audience step is confirmed (checkpoint).
+                advanced = self._wait_until(
+                    lambda: "step=audience" in str(getattr(page, "url", "") or "")
+                    or "anunciar nos seus grupos" in normalize_text(self._page_text(page)),
+                    8.0,
+                )
+                if not advanced:
+                    self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                                 status="falha", reason="advance_timeout", error="Não avançou para a etapa Anunciar nos seus grupos.", baseline=checks)
+                    continue
+                self._checkpoint(submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL, "avancar_ok")
 
-            post_button = self._first_visible(page, (
-                '[role="button"]:has-text("Postar")', 'button:has-text("Postar")',
-                '[role="button"]:has-text("Publicar")', 'button:has-text("Publicar")',
-            ))
-            if post_button is None:
-                post_button = self._wait_for_visible(page, (
+                post_button = self._first_visible(page, (
                     '[role="button"]:has-text("Postar")', 'button:has-text("Postar")',
                     '[role="button"]:has-text("Publicar")', 'button:has-text("Publicar")',
-                ), 6.0, deadline)
-            if post_button is None:
+                ))
+                if post_button is None:
+                    post_button = self._wait_for_visible(page, (
+                        '[role="button"]:has-text("Postar")', 'button:has-text("Postar")',
+                        '[role="button"]:has-text("Publicar")', 'button:has-text("Publicar")',
+                    ), 6.0, deadline)
+                if post_button is None:
+                    self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                                 status="falha", reason="button_missing", error="O botão Postar não está disponível na etapa de audiência.", baseline=checks)
+                    continue
+                if not self._is_final_button_enabled(post_button):
+                    self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                                 status="falha", reason="button_disabled", error="O botão Postar está desabilitado; nenhum clique final foi tentado.", baseline=checks)
+                    continue
+                # Mark the attempt before calling Playwright: an exception can still
+                # mean that the browser received the click.
+                final_click_attempted = True
+                try:
+                    post_button.click(timeout=10000)
+                except Exception as exc:
+                    self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
+                                 status="incerto", reason="automation_error", error=str(exc), click_attempted=True, click_known=False, baseline=checks)
+                    break
+                boost_closed = self._dismiss_boost_popup_if_present(page)
+                confirmed = self._wait_marketplace_confirmation(page, 10.0, item)
+                if not confirmed:
+                    boost_closed = self._dismiss_boost_popup_if_present(page) or boost_closed
+                    confirmed = self._wait_marketplace_confirmation(page, 5.0, item)
+                if confirmed:
+                    self._checkpoint(submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL, "publicado_ok")
                 self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
-                             status="falha", reason="button_missing", error="O botão Postar não está disponível na etapa de audiência.", baseline=checks)
-                continue
-            if not self._is_final_button_enabled(post_button):
-                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
-                             status="falha", reason="button_disabled", error="O botão Postar está desabilitado; nenhum clique final foi tentado.", baseline=checks)
-                continue
-            # Mark the attempt before calling Playwright: an exception can still
-            # mean that the browser received the click.
-            try:
-                post_button.click(timeout=10000)
+                             status="sucesso" if confirmed else "incerto",
+                             reason="posted_marketplace_item" if confirmed else "uncertain_confirmation",
+                             error=None if confirmed else "A página de venda/classificados não confirmou a publicação.",
+                             click_attempted=True, click_known=confirmed,
+                             baseline={**checks, "boost_dismissed": boost_closed})
+                if not confirmed:
+                    # Never start another advertisement after an unknown final click.
+                    break
+                if index < len(lote) and not self._aborted():
+                    self._sleep_for(self._batch_interval(low, high))
             except Exception as exc:
-                self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
-                             status="incerto", reason="automation_error", error=str(exc), click_attempted=True, click_known=False, baseline=checks)
-                break
-            boost_closed = self._dismiss_boost_popup_if_present(page)
-            confirmed = self._wait_marketplace_confirmation(page, 10.0, item)
-            if not confirmed:
-                boost_closed = self._dismiss_boost_popup_if_present(page) or boost_closed
-                confirmed = self._wait_marketplace_confirmation(page, 5.0, item)
-            if confirmed:
-                self._checkpoint(submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL, "publicado_ok")
-            self._result(results, submission_id, index, "marketplace_item_batch", str(getattr(page, "url", MARKETPLACE_URL)), MARKETPLACE_URL,
-                         status="sucesso" if confirmed else "incerto",
-                         reason="posted_marketplace_item" if confirmed else "uncertain_confirmation",
-                         error=None if confirmed else "A página de venda/classificados não confirmou a publicação.",
-                         click_attempted=True, click_known=confirmed,
-                         baseline={**checks, "boost_dismissed": boost_closed})
-            if not confirmed:
-                # Never start another advertisement after an unknown final click.
-                break
-            if index < len(lote) and not self._aborted():
-                self._sleep_for(self._batch_interval(low, high))
+                current_url = str(getattr(page, "url", MARKETPLACE_URL) or MARKETPLACE_URL)
+                if final_click_attempted:
+                    self._result(results, submission_id, index, "marketplace_item_batch", current_url, MARKETPLACE_URL,
+                                 status="incerto", reason="marketplace_item_error", error=str(exc) or type(exc).__name__,
+                                 click_attempted=True, click_known=False)
+                    # An exception after the final click is still an unknown outcome.
+                    break
+                self._result(results, submission_id, index, "marketplace_item_batch", current_url, MARKETPLACE_URL,
+                             status="falha", reason="marketplace_item_error", error=str(exc) or type(exc).__name__,
+                             click_attempted=False, click_known=True)
+                continue
         return results
 
     @staticmethod
@@ -1237,9 +1281,34 @@ class MarketplaceFlowRunner:
         try:
             actual = urlsplit(str(url or "")).path.rstrip("/")
             expected = urlsplit(group_base_url(destination)).path.rstrip("/")
-            return bool(expected and actual == expected)
+            if not expected:
+                return False
+            if actual == expected:
+                return True
+            # Groups with a classifieds surface open the sale composer on their
+            # own buy/sell discussion tab (/buy_sell_discussion), not on the feed.
+            return actual == expected + "/buy_sell_discussion"
         except (TypeError, ValueError):
             return False
+
+    def _scroll_group_page(self, page: Any, steps: int = 2) -> None:
+        """Bounded scroll so below-the-fold openers become visible.
+
+        Uses ``page.mouse.wheel`` when available; fake pages without a mouse
+        are left untouched.
+        """
+        try:
+            mouse = getattr(page, "mouse", None)
+            wheel = getattr(mouse, "wheel", None) if mouse is not None else None
+            if wheel is None:
+                return
+            for _ in range(max(1, int(steps))):
+                if self._aborted():
+                    return
+                wheel(0, 700)
+                self._sleep_for(0.4)
+        except Exception:
+            return
 
     def _group_ready(self, page: Any) -> bool:
         text = self._page_text(page)
@@ -1358,166 +1427,191 @@ class MarketplaceFlowRunner:
                 "error": None, "reason": "preparando",
                 "modal": {"open": False, "closed": True, "count": 0, "reason": "not_observed"},
             })
-            if not item.fotos:
-                self._result(results, submission_id, index, "group_sale_item", destination, destination,
-                             status="falha", reason="upload_missing", error="Item de venda exige ao menos 1 foto.")
-                continue
+            final_click_attempted = False
             try:
-                page.goto(destination, wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 35000))
-            except Exception:
-                pass
-            def group_ready() -> bool:
-                return self._is_direct_group_page(getattr(page, "url", ""), destination) and self._group_ready(page)
-
-            if not self._wait_and_reload_if_needed(page, group_ready, deadline, 12.0, 8.0, 2):
-                self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
-                             status="falha", reason="page_load_timeout", error="Grupo não carregou dentro do orçamento.")
-                continue
-
-            # Acceptance is checked before any field or photo is filled.
-            dialog = self._visible_dialog(page, "Criar novo classificado")
-            sale_type = self._first_visible(page, (
-                '[role="dialog"] [role="button"]:has-text("Item para venda")',
-                '[role="dialog"] button:has-text("Item para venda")',
-                '[role="button"]:has-text("Item para venda")',
-            ))
-            if sale_type is None:
-                opener = self._first_visible(page, (
-                    '[role="button"]:has-text("Vender algo")',
-                    'button:has-text("Vender algo")',
-                    'a:has-text("Compra e venda")',
-                    '[role="link"]:has-text("Compra e venda")',
-                    '[role="button"]:has-text("Compra e venda")',
-                    'button:has-text("Compra e venda")',
-                    '[role="button"]:has-text("Criar novo classificado")',
-                    'button:has-text("Criar novo classificado")',
-                    'a:has-text("Criar novo classificado")',
-                ))
-                if opener is None:
-                    self._group_sale_unsupported(results, submission_id, index, destination, page,
-                                                 "Este grupo não expôs Vender algo, Compra e venda ou Criar novo classificado.")
+                if not item.fotos:
+                    self._result(results, submission_id, index, "group_sale_item", destination, destination,
+                                 status="falha", reason="upload_missing", error="Item de venda exige ao menos 1 foto.")
                     continue
-                if not self._click(opener, 8000):
+                try:
+                    page.goto(destination, wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 35000))
+                except Exception:
+                    pass
+                def group_ready() -> bool:
+                    return self._is_direct_group_page(getattr(page, "url", ""), destination) and self._group_ready(page)
+
+                if not self._wait_and_reload_if_needed(page, group_ready, deadline, 12.0, 8.0, 2):
                     self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
-                                 status="falha", reason="composer_open_timeout_error", error="Não foi possível abrir o formulário de venda.")
+                                 status="falha", reason="page_load_timeout", error="Grupo não carregou dentro do orçamento.")
                     continue
-                self._sleep_for(1.2)
-                dialog = self._visible_dialog(page, "Criar novo classificados") or self._visible_dialog(page, "Criar novo classificado")
+
+                # Acceptance is checked before any field or photo is filled.
+                dialog = self._visible_dialog(page, "Criar novo classificado")
                 sale_type = self._first_visible(page, (
                     '[role="dialog"] [role="button"]:has-text("Item para venda")',
                     '[role="dialog"] button:has-text("Item para venda")',
                     '[role="button"]:has-text("Item para venda")',
                 ))
                 if sale_type is None:
-                    create = self._first_visible(page, (
-                        '[role="dialog"] [role="button"]:has-text("Criar novo classificado")',
-                        '[role="dialog"] button:has-text("Criar novo classificado")',
+                    opener_selectors = (
+                        '[role="button"]:has-text("Vender algo")',
+                        'button:has-text("Vender algo")',
+                        'a:has-text("Compra e venda")',
+                        '[role="link"]:has-text("Compra e venda")',
+                        '[role="button"]:has-text("Compra e venda")',
+                        'button:has-text("Compra e venda")',
                         '[role="button"]:has-text("Criar novo classificado")',
                         'button:has-text("Criar novo classificado")',
+                        'a:has-text("Criar novo classificado")',
+                    )
+                    opener = self._first_visible(page, opener_selectors)
+                    # The opener is often below the fold: scroll a bounded number
+                    # of times before declaring the group unsupported.
+                    for _ in range(3):
+                        if opener is not None or self._aborted():
+                            break
+                        self._scroll_group_page(page)
+                        opener = self._first_visible(page, opener_selectors)
+                        if opener is None:
+                            self._sleep_for(0.5)
+                    if opener is None:
+                        self._group_sale_unsupported(results, submission_id, index, destination, page,
+                                                     "Este grupo não expôs Vender algo, Compra e venda ou Criar novo classificado.")
+                        continue
+                    if not self._click(opener, 8000):
+                        self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                                     status="falha", reason="composer_open_timeout_error", error="Não foi possível abrir o formulário de venda.")
+                        continue
+                    self._sleep_for(1.2)
+                    dialog = self._visible_dialog(page, "Criar novo classificados") or self._visible_dialog(page, "Criar novo classificado")
+                    sale_type = self._first_visible(page, (
+                        '[role="dialog"] [role="button"]:has-text("Item para venda")',
+                        '[role="dialog"] button:has-text("Item para venda")',
+                        '[role="button"]:has-text("Item para venda")',
                     ))
-                    if create is not None and self._click(create, 6000):
-                        self._sleep_for(1.2)
-                        sale_type = self._first_visible(page, (
-                            '[role="dialog"] [role="button"]:has-text("Item para venda")',
-                            '[role="button"]:has-text("Item para venda")',
+                    if sale_type is None:
+                        create = self._first_visible(page, (
+                            '[role="dialog"] [role="button"]:has-text("Criar novo classificado")',
+                            '[role="dialog"] button:has-text("Criar novo classificado")',
+                            '[role="button"]:has-text("Criar novo classificado")',
+                            'button:has-text("Criar novo classificado")',
                         ))
-                if sale_type is None:
+                        if create is not None and self._click(create, 6000):
+                            self._sleep_for(1.2)
+                            sale_type = self._first_visible(page, (
+                                '[role="dialog"] [role="button"]:has-text("Item para venda")',
+                                '[role="button"]:has-text("Item para venda")',
+                            ))
+                    if sale_type is None:
+                        self._group_sale_unsupported(results, submission_id, index, destination, page,
+                                                     "O grupo não apresentou Item para venda/Criar novo classificado.")
+                        continue
+                if sale_type is not None:
+                    if not self._click(sale_type, 6000):
+                        self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                                     status="falha", reason="composer_open_timeout_error", error="Não foi possível selecionar Item para venda.")
+                        continue
+                    self._sleep_for(1.2)
+                actual_group = group_base_url(str(getattr(page, "url", "") or ""))
+                if actual_group != group_base_url(destination):
                     self._group_sale_unsupported(results, submission_id, index, destination, page,
-                                                 "O grupo não apresentou Item para venda/Criar novo classificado.")
+                                                 "O formulário aberto não pertence ao grupo selecionado; nenhum campo foi preenchido.")
                     continue
-            if sale_type is not None:
-                if not self._click(sale_type, 6000):
-                    self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
-                                 status="falha", reason="composer_open_timeout_error", error="Não foi possível selecionar Item para venda.")
-                    continue
-                self._sleep_for(1.2)
-            actual_group = group_base_url(str(getattr(page, "url", "") or ""))
-            if actual_group != group_base_url(destination):
-                self._group_sale_unsupported(results, submission_id, index, destination, page,
-                                             "O formulário aberto não pertence ao grupo selecionado; nenhum campo foi preenchido.")
-                continue
-            dialog = self._visible_dialog(page) or dialog
-            # The item type can be inline on the group page or inside the
-            # classifieds dialog. Never fill an unrelated page after navigation.
-            form_scope = dialog or page
-            self._flow_context = context
-            self._flow_destination = destination
-            checks = self._fill_item_fields(page, form_scope, item)
-            page = self._resolve_active_page(page, context, destination)
-            if checks.get("fotos_ok"):
-                self._checkpoint(submission_id, index, "group_sale_item", destination, destination, "upload_ok")
-            if checks.get("loc_ok"):
-                self._checkpoint(submission_id, index, "group_sale_item", destination, destination, "local_ok")
-            missing = self._missing_fields(checks, item, "sale")
-            if missing:
-                reason, error = self._field_failure(missing)
-                self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
-                             status="falha", reason=reason, error=error,
-                             baseline=checks)
-                continue
-            self._checkpoint(submission_id, index, "group_sale_item", destination, destination, "campos_ok")
-
-            # Avançar may lead to a review step.  Postar/Publicar is the only
-            # final publication click and is attempted at most once.
-            advance = self._first_visible(dialog, (
-                '[role="button"]:has-text("Avançar")', 'button:has-text("Avançar")',
-            ))
-            if advance is not None:
-                if not self._click(advance, 8000):
-                    self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
-                                 status="falha", reason="advance_timeout", error="Não foi possível acionar Avançar no grupo.", baseline=checks)
-                    continue
-                # Only advance after the review step is confirmed.
-                self._wait_until(
-                    lambda: self._visible_dialog(page) is None
-                    or self._first_visible(page, (
-                        '[role="button"]:has-text("Postar")', 'button:has-text("Postar")',
-                        '[role="button"]:has-text("Publicar")', 'button:has-text("Publicar")',
-                    )) is not None,
-                    8.0,
-                )
                 dialog = self._visible_dialog(page) or dialog
-                self._checkpoint(submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination, "avancar_ok")
-            final_button = self._first_visible(dialog, (
-                '[role="button"]:has-text("Postar")', 'button:has-text("Postar")',
-                '[role="button"]:has-text("Publicar")', 'button:has-text("Publicar")',
-            ))
-            if final_button is None and advance is not None:
-                final_button = self._first_visible(page, (
-                    '[role="dialog"] [role="button"]:has-text("Postar")',
-                    '[role="dialog"] button:has-text("Publicar")',
+                # The item type can be inline on the group page or inside the
+                # classifieds dialog. Never fill an unrelated page after navigation.
+                form_scope = dialog or page
+                self._flow_context = context
+                self._flow_destination = destination
+                checks = self._fill_item_fields(page, form_scope, item)
+                page = self._resolve_active_page(page, context, destination)
+                if checks.get("fotos_ok"):
+                    self._checkpoint(submission_id, index, "group_sale_item", destination, destination, "upload_ok")
+                if checks.get("loc_ok"):
+                    self._checkpoint(submission_id, index, "group_sale_item", destination, destination, "local_ok")
+                missing = self._missing_fields(checks, item, "sale")
+                if missing:
+                    reason, error = self._field_failure(missing)
+                    self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                                 status="falha", reason=reason, error=error,
+                                 baseline=checks)
+                    continue
+                self._checkpoint(submission_id, index, "group_sale_item", destination, destination, "campos_ok")
+
+                # Avançar may lead to a review step.  Postar/Publicar is the only
+                # final publication click and is attempted at most once.
+                advance = self._first_visible(dialog, (
+                    '[role="button"]:has-text("Avançar")', 'button:has-text("Avançar")',
                 ))
-            if final_button is None:
+                if advance is not None:
+                    if not self._click(advance, 8000):
+                        self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                                     status="falha", reason="advance_timeout", error="Não foi possível acionar Avançar no grupo.", baseline=checks)
+                        continue
+                    # Only advance after the review step is confirmed.
+                    self._wait_until(
+                        lambda: self._visible_dialog(page) is None
+                        or self._first_visible(page, (
+                            '[role="button"]:has-text("Postar")', 'button:has-text("Postar")',
+                            '[role="button"]:has-text("Publicar")', 'button:has-text("Publicar")',
+                        )) is not None,
+                        8.0,
+                    )
+                    dialog = self._visible_dialog(page) or dialog
+                    self._checkpoint(submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination, "avancar_ok")
+                final_button = self._first_visible(dialog, (
+                    '[role="button"]:has-text("Postar")', 'button:has-text("Postar")',
+                    '[role="button"]:has-text("Publicar")', 'button:has-text("Publicar")',
+                ))
+                if final_button is None and advance is not None:
+                    final_button = self._first_visible(page, (
+                        '[role="dialog"] [role="button"]:has-text("Postar")',
+                        '[role="dialog"] button:has-text("Publicar")',
+                    ))
+                if final_button is None:
+                    self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                                 status="falha", reason="button_missing", error="O botão Postar/Publicar final não foi encontrado.", baseline=checks)
+                    continue
+                if not self._is_final_button_enabled(final_button):
+                    self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                                 status="falha", reason="button_disabled", error="O botão Postar/Publicar está desabilitado; nenhum clique final foi tentado.", baseline=checks)
+                    continue
+                final_click_attempted = True
+                try:
+                    final_button.click(timeout=8000)
+                except Exception as exc:
+                    self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
+                                 status="incerto", reason="automation_error", error=str(exc), click_attempted=True, click_known=False, baseline=checks)
+                    break
+                confirmed = self._wait_group_confirmation(page, destination, item, 8.0)
+                if not confirmed:
+                    confirmed = self._wait_group_confirmation(page, destination, item, 4.0)
+                if confirmed:
+                    self._checkpoint(submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination, "publicado_ok")
+                dialog_open = self._visible_dialog(page) is not None
                 self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
-                             status="falha", reason="button_missing", error="O botão Postar/Publicar final não foi encontrado.", baseline=checks)
-                continue
-            if not self._is_final_button_enabled(final_button):
-                self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
-                             status="falha", reason="button_disabled", error="O botão Postar/Publicar está desabilitado; nenhum clique final foi tentado.", baseline=checks)
-                continue
-            try:
-                final_button.click(timeout=8000)
+                             status="sucesso" if confirmed else "incerto",
+                             reason="posted_group_sale_item" if confirmed else "uncertain_confirmation",
+                             error=None if confirmed else "A confirmação/exibição final do post não foi observada.",
+                             click_attempted=True, click_known=confirmed, baseline=checks,
+                             modal={"open": dialog_open, "closed": not dialog_open, "count": 1 if dialog_open else 0,
+                                    "reason": "dialog_open" if dialog_open else "dialog_closed"})
+                if not confirmed:
+                    break
+                if index < len(destinations) and not self._aborted():
+                    self._sleep_for(self._batch_interval(low, high))
             except Exception as exc:
-                self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
-                             status="incerto", reason="automation_error", error=str(exc), click_attempted=True, click_known=False, baseline=checks)
-                break
-            confirmed = self._wait_group_confirmation(page, destination, item, 8.0)
-            if not confirmed:
-                confirmed = self._wait_group_confirmation(page, destination, item, 4.0)
-            if confirmed:
-                self._checkpoint(submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination, "publicado_ok")
-            dialog_open = self._visible_dialog(page) is not None
-            self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
-                         status="sucesso" if confirmed else "incerto",
-                         reason="posted_group_sale_item" if confirmed else "uncertain_confirmation",
-                         error=None if confirmed else "A confirmação/exibição final do post não foi observada.",
-                         click_attempted=True, click_known=confirmed, baseline=checks,
-                         modal={"open": dialog_open, "closed": not dialog_open, "count": 1 if dialog_open else 0,
-                                "reason": "dialog_open" if dialog_open else "dialog_closed"})
-            if not confirmed:
-                break
-            if index < len(destinations) and not self._aborted():
-                self._sleep_for(self._batch_interval(low, high))
+                current_url = str(getattr(page, "url", destination) or destination)
+                if final_click_attempted:
+                    self._result(results, submission_id, index, "group_sale_item", current_url, destination,
+                                 status="incerto", reason="group_sale_item_error", error=str(exc) or type(exc).__name__,
+                                 click_attempted=True, click_known=False)
+                    # An exception after the final click is still an unknown outcome.
+                    break
+                self._result(results, submission_id, index, "group_sale_item", current_url, destination,
+                             status="falha", reason="group_sale_item_error", error=str(exc) or type(exc).__name__,
+                             click_attempted=False, click_known=True)
+                continue
         return results
 
 

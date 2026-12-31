@@ -520,5 +520,13 @@ class MarketplaceFlowTests(unittest.TestCase):
                 api.close()
 
 
+    def test_group_sale_accepts_buy_sell_discussion_subpage(self):
+        destination = "https://www.facebook.com/groups/123/"
+        self.assertTrue(MarketplaceFlowRunner._is_direct_group_page("https://www.facebook.com/groups/123/", destination))
+        self.assertTrue(MarketplaceFlowRunner._is_direct_group_page("https://www.facebook.com/groups/123/buy_sell_discussion", destination))
+        self.assertFalse(MarketplaceFlowRunner._is_direct_group_page("https://www.facebook.com/groups/123/other", destination))
+        self.assertFalse(MarketplaceFlowRunner._is_direct_group_page("https://www.facebook.com/groups/999/", destination))
+
+
 if __name__ == "__main__":
     unittest.main()

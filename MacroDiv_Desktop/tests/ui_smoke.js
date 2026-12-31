@@ -167,7 +167,22 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   let intervalError = '';
   try { context.MacroDivUI.screens.marketplace.validate(badIntervalPayload); } catch (error) { intervalError = error.message; }
   if (!intervalError.includes('intervalo mínimo')) throw Error('Marketplace interval order was not validated');
-  elements['marketplace-interval-min'].value = '45';
+  // Clearing the selected groups resets the live and persisted selection and
+  // both counters, without touching message items or the library.
+  context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/123/']);
+  context.MacroDivUI.state.draft.selected_group_urls = ['https://www.facebook.com/groups/123/'];
+  context.MacroDivUI.state.marketplaceDraft = { mode: 'sale', quantity: 1, rotation: 'sequential', items: [{ titulo: 'T', preco: '1', condicao: 'good', categoria: 'C', descricao: 'D', disponibilidade: 'Anunciar como item único', localizacao: 'S', fotos: [], encontro_publico: false, retirada: false, entrega: false }], group_urls: ['https://www.facebook.com/groups/123/'] };
+  elements['textarea-manual-links'].value = 'https://www.facebook.com/groups/999/';
+  elements['marketplace-mode'].value = 'sale';
+  context.MacroDivUI.screens.publish.clearSelectedGroups();
+  if (context.MacroDivUI.state.selected.size !== 0) throw Error('Clear selected groups kept the live selection');
+  if (context.MacroDivUI.state.draft.selected_group_urls.length !== 0) throw Error('Clear selected groups kept the saved draft selection');
+  if (context.MacroDivUI.state.marketplaceDraft.group_urls.length !== 0) throw Error('Clear selected groups kept the sale draft destinations');
+  if (!elements['marketplace-selected-groups'].textContent.startsWith('Nenhum grupo selecionado')) throw Error('Group counter was not cleared');
+  if (elements['textarea-manual-links'].value !== '') throw Error('Manual group links were not cleared');
+  if (context.MacroDivUI.state.marketplaceDraft.items.length !== 1) throw Error('Clearing groups removed the sale item');
+  if (!html.includes('id="btn-clear-selected-groups"') || !html.includes('Limpar grupos selecionados')) throw Error('Clear selected groups button is missing');
+    elements['marketplace-interval-min'].value = '45';
   elements['marketplace-interval-max'].value = '105';
   if (!html.includes('id="marketplace-export-json"') || !html.includes('id="marketplace-load-json"') || !html.includes('id="importMarketplaceMessages"')) throw Error('Marketplace JSON controls are missing');
   if (!html.includes('id="salePublic" />') || html.includes('id="salePublic" checked')) throw Error('Legacy meeting preferences are still checked');

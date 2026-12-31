@@ -196,6 +196,23 @@
     $('previewDestination').textContent = count ? `${count} destino(s) na fila` : 'Selecione um grupo';
   }
 
+  function clearSelectedGroups() {
+    // Clear the live selection and the persisted draft lists; message text,
+    // variations, listing fields and the group library stay untouched.
+    state.selected = new Set();
+    $('textarea-manual-links').value = '';
+    if ($('dest-group-list')) $('dest-group-list').value = 'selected';
+    if (state.draft) state.draft.selected_group_urls = [];
+    if (state.marketplaceDraft) {
+      state.marketplaceDraft = { ...state.marketplaceDraft, group_urls: [] };
+    }
+    state.groupSelectionTouched = false;
+    UI.screens.groups?.render?.();
+    updateSelectedSummary();
+    scheduleSave();
+    return true;
+  }
+
   function addVariation() {
     let index = -1;
     for (let candidate = 1; candidate <= 5; candidate += 1) {
@@ -583,7 +600,7 @@
 
   UI.screens.publish = {
     bind, populateDraft, toggleConnectionFields, toggleMode, updateCdpCommand, scheduleSave, persistDraft,
-    scheduleSettingsSave, variationsForSave, listingForSave, selectedUrls, updateSelectedSummary,
+    scheduleSettingsSave, variationsForSave, listingForSave, selectedUrls, updateSelectedSummary, clearSelectedGroups,
     renderVariations, renderMediaPreview, removeMedia, removeCurrentMedia, updatePreview, queuePayload, runQueue,
     startSavedQueue, stopQueue, pauseQueue, resumeQueue, abortQueue, requeueFailed,
     clearFailed, clearCompleted, clearQueue, renderQueue, refreshQueueView, connectBrowser, disconnectBrowser, renderConnection, suggestCities,

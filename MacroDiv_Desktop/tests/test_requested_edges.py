@@ -390,5 +390,60 @@ class RequestedEdgeTests(unittest.TestCase):
             api.close()
 
 
+    def test_finish_startup_clears_stale_queue_and_saved_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, defer_startup=True)
+            api.save_draft({
+                'mode': 'common', 'message': 'Mensagem mantida',
+                'variations': [{'id': 'draft', 'text': 'Mensagem mantida'}],
+                'selected_group_urls': ['https://www.facebook.com/groups/1/'], 'listing': {},
+            })
+            api.save_marketplace_draft({
+                'mode': 'sale', 'quantity': 1, 'rotation': 'sequential',
+                'interval_min': 45, 'interval_max': 105,
+                'items': [{'titulo': 'Item', 'preco': '10', 'condicao': 'good', 'categoria': 'C',
+                           'descricao': 'D', 'disponibilidade': 'Anunciar como item único',
+                           'localizacao': 'S', 'fotos': []}],
+                'group_urls': ['https://www.facebook.com/groups/1/'],
+            })
+            queue = api.repository.get('queue.json')
+            queue['items'] = [
+                {'id': 'q1', 'submission_id': 'q1', 'status': 'queued', 'group_url': 'https://www.facebook.com/groups/1/'},
+                {'id': 'q2', 'submission_id': 'q2', 'status': 'sucesso', 'group_url': 'https://www.facebook.com/groups/2/'},
+                {'id': 'q3', 'submission_id': 'q3', 'status': 'falha', 'group_url': 'https://www.facebook.com/groups/3/'},
+                {'id': 'q4', 'submission_id': 'q4', 'status': 'incerto', 'group_url': 'https://www.facebook.com/groups/4/'},
+                {'id': 'q5', 'submission_id': 'q5', 'status': 'running', 'group_url': 'https://www.facebook.com/groups/5/'},
+            ]
+            queue['next_at'] = 123
+            api.repository.set('queue.json', queue)
+            finished = api.finish_startup()
+            self.assertTrue(finished['ok'], finished)
+            state = finished['state']
+            self.assertEqual([item['status'] for item in state['queue']['items']], ['incerto', 'incerto'])
+            self.assertIsNone(state['queue']['next_at'])
+            self.assertTrue({'q1', 'q2', 'q3', 'q4', 'q5'} <= set(state['queue']['history']))
+            self.assertEqual(state['draft']['message'], 'Mensagem mantida')
+            self.assertEqual(state['draft']['selected_group_urls'], [])
+            self.assertEqual(state['marketplace_draft']['group_urls'], [])
+            self.assertEqual(len(state['marketplace_draft']['items']), 1)
+            api.close()
+
+    def test_queue_startup_cleanup_is_idempotent_and_keeps_uncertain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, defer_startup=True)
+            queue = api.repository.get('queue.json')
+            queue['items'] = [
+                {'id': 'only', 'submission_id': 'only', 'status': 'incerto', 'group_url': 'https://www.facebook.com/groups/1/'},
+            ]
+            api.repository.set('queue.json', queue)
+            first = api.queue.clear_for_startup()
+            second = api.queue.clear_for_startup()
+            self.assertEqual(first['cleared'], 0)
+            self.assertEqual(second['cleared'], 0)
+            self.assertEqual(second['preserved'], 1)
+            self.assertEqual(api.repository.get('queue.json')['items'][0]['id'], 'only')
+            api.close()
+
+
 if __name__ == '__main__':
     unittest.main()

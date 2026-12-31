@@ -87,7 +87,11 @@ class DesktopAPI:
     def finish_startup(self) -> dict[str, Any]:
         """Recover persisted state after the UI loads, without auto-connecting."""
         try:
+            # First turn an interrupted run into ``incerto`` so the cleanup
+            # below never drops an unknown final click.
             self.queue.recover_interrupted()
+            self.queue.clear_for_startup()
+            self._clear_saved_group_selection()
             self._startup_deferred = False
             # Do not silently launch Chrome or attach to a CDP endpoint during
             # boot. The lightweight UI loads first; the user explicitly chooses
@@ -98,6 +102,25 @@ class DesktopAPI:
             # Keep the UI usable for settings/cookies import even if a saved CDP
             # endpoint is no longer available.
             return {"ok": False, "error": str(exc), "erro": str(exc)}
+
+    def _clear_saved_group_selection(self) -> None:
+        """Forget the group selection saved in previous sessions.
+
+        The message/variations, the Marketplace items and the listing fields
+        are preserved; only the destination lists reset so each opening starts
+        with Meus grupos uncrossed.  ``groups.json``/``discovery.json`` stay
+        intact.
+        """
+        draft = self.repository.get("draft.json")
+        if draft.get("selected_group_urls"):
+            draft["selected_group_urls"] = []
+            draft["updated_at"] = utc_now()
+            self.repository.set("draft.json", draft)
+        marketplace = self.repository.get("marketplace.json")
+        if marketplace.get("group_urls"):
+            marketplace["group_urls"] = []
+            marketplace["updated_at"] = utc_now()
+            self.repository.set("marketplace.json", marketplace)
 
     def _get_settings(self) -> dict[str, Any]:
         settings = self.repository.get("settings.json")

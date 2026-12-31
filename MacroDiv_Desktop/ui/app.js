@@ -56,6 +56,7 @@
       const boot = unwrap(await invoke('get_boot_state'));
       state.settings = boot.settings || state.settings; state.draft = boot.draft || state.draft;
       state.marketplaceDraft = boot.marketplace_draft || state.marketplaceDraft;
+      UI.screens.publish.clearSelectedGroups?.();
       UI.screens.publish.populateDraft(); UI.screens.marketplace?.populateDraft?.(); UI.screens.publish.renderConnection(); UI.screens.publish.renderQueue(); UI.screens.groups.renderScan();
       loaded = true;
     } catch (_) {

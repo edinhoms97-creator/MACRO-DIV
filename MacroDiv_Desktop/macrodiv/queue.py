@@ -379,7 +379,11 @@ class QueueManager:
                 if self._pause_event.is_set() or state.get("paused"):
                     self._wait_for_next(0.5)
                     continue
-                if any(entry.get("status") == "queued" for entry in state.get("items", [])):
+                # The configured interval separates a confirmed publication from
+                # the next destination.  Fast failures/discards advance immediately
+                # instead of waiting as if something had been posted.
+                succeeded = result.get("status") == "sucesso"
+                if succeeded and any(entry.get("status") == "queued" for entry in state.get("items", [])):
                     low, high = int(state.get("delay_min", 45)), int(state.get("delay_max", 105))
                     delay = self.random_uniform(low, high)
                     next_at = utc_now()
@@ -389,6 +393,11 @@ class QueueManager:
                     self.repository.set("queue.json", state)
                     if not self._wait_for_next(delay):
                         break
+                elif state.get("next_at") is not None:
+                    state["next_at"] = None
+                    state["next_at_iso"] = None
+                    state["updated_at"] = utc_now()
+                    self.repository.set("queue.json", state)
         finally:
             with self._lock:
                 state = self.repository.get("queue.json")
@@ -704,6 +713,43 @@ class QueueManager:
             result = copy.deepcopy(state)
             result["cleared"] = cleared
             result["protected"] = len(kept)
+            return result
+
+    def clear_for_startup(self) -> dict[str, Any]:
+        """Drop stale queue rows kept from previous sessions.
+
+        Runs once when the app opens: pending rows, old failures and confirmed
+        successes are discarded so the next run starts clean.  ``incerto``
+        rows are preserved because they may represent a click whose outcome is
+        still unknown.  ``history`` is kept so preserved/removed submission IDs
+        can never be executed again.  Settings, cookies, groups and logs are
+        not touched.
+        """
+        self._ensure_recovered()
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                raise RuntimeError("Aguarde a fila terminar antes de limpá-la.")
+            state = self.repository.get("queue.json")
+            items = list(state.get("items") or [])
+            kept = [item for item in items if item.get("status") in {"incerto", "running"}]
+            removed = len(items) - len(kept)
+            history = list(dict.fromkeys(state.get("history") or []))
+            for item in items:
+                submission_id = item.get("submission_id")
+                if submission_id and submission_id not in history:
+                    history.append(submission_id)
+            if removed or state.get("running") or state.get("interrupted") or state.get("paused") or state.get("next_at") is not None:
+                state.update({
+                    "items": kept, "history": history, "running": False,
+                    "interrupted": False, "paused": False, "stop_requested": False,
+                    "next_at": None, "updated_at": utc_now(),
+                })
+                self.repository.set("queue.json", state)
+                self._stop_event.clear()
+                self._pause_event.clear()
+            result = copy.deepcopy(state)
+            result["cleared"] = removed
+            result["preserved"] = len(kept)
             return result
 
     def clear(self, include_uncertain: bool = False, confirm_uncertain: bool = False, clear_history: bool = True) -> dict[str, Any]:

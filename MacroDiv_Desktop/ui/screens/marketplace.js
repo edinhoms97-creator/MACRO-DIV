@@ -91,6 +91,10 @@
     }
     const items = Array.isArray(draft.items) ? draft.items.slice(0, 6).map(normalizeSlot) : [];
     slots = items.length ? items : [blankSlot()];
+    if (draft.mode === 'sale' && !state.groupSelectionTouched && !(state.selected || new Set()).size) {
+      state.marketplaceDraft = { ...draft, group_urls: [] };
+      draft = state.marketplaceDraft;
+    }
     if ($('marketplace-mode')) $('marketplace-mode').value = draft.mode === 'sale' ? 'sale' : 'marketplace';
     if ($('marketplace-quantity')) $('marketplace-quantity').value = String(Math.max(1, Math.min(6, Number(draft.quantity) || 1)));
     if ($('marketplace-rotation')) $('marketplace-rotation').value = ['sequential', 'random', 'off'].includes(draft.rotation) ? draft.rotation : 'sequential';

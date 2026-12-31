@@ -161,6 +161,8 @@
     on('btn-fetch-my-groups', 'click', () => collectGroups('mine')); on('btn-search-fb-groups', 'click', () => collectGroups('discovery'));
     on('btn-stop-scan', 'click', stopGroupCollection); on('btn-verify-types', 'click', inspectTypes); on('btn-lib-filter', 'click', applyGroupFilters);
     on('btn-select-results', 'click', selectFiltered); on('btn-select-all-lib', 'click', () => selectMany(state.groups)); on('btn-deselect-all-lib', 'click', clearSelection);
+    on('btn-clear-selected-groups', 'click', () => UI.screens.publish.clearSelectedGroups());
+    on('btn-clear-selected-groups-lib', 'click', () => UI.screens.publish.clearSelectedGroups());
     on('btn-select-discovery', 'click', () => selectMany(visibleDiscovery())); on('btn-select-all-discovery', 'click', () => selectMany(state.discovery)); on('btn-clear-discovery', 'click', clearDiscoverySelection);
     on('btn-use-selected', 'click', useSelectedGroups); on('btn-clear-saved-results', 'click', clearGroupResults); on('btn-add-manual-links', 'click', saveManualUrls);
     on('tbody-library', 'change', groupSelectionChanged); on('tbody-search-results', 'change', groupSelectionChanged);
