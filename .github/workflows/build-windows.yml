@@ -9,6 +9,9 @@ on:
       - 'MacroDiv_Desktop/**'
       - '.github/workflows/build-windows.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -57,3 +60,17 @@ jobs:
           path: MacroDiv_Desktop/release/**
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish public GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd MacroDiv_Desktop
+          TAG="desktop-${GITHUB_SHA::7}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/MacroDiv_Desktop.exe dist/MacroDiv_Desktop.exe.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/MacroDiv_Desktop.exe dist/MacroDiv_Desktop.exe.sha256 --repo "$GITHUB_REPOSITORY" --title "Macro Div Desktop $TAG" --notes "Build Windows gerado pelo GitHub Actions para o commit $GITHUB_SHA."
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets
