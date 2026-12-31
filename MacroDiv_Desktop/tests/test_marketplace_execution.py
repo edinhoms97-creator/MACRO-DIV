@@ -56,6 +56,10 @@ class ExecutionPage:
     def inner_text(self, _selector):
         if self.stage == "audience":
             return "Anunciar nos seus grupos"
+        if self.stage == "chooser":
+            return "Escolha o tipo de classificado\nItem para venda\nVeículo para venda\nImóvel residencial para venda ou locação\nEvento de venda"
+        if self.stage == "form":
+            return "Fotos · 0/42\nTítulo\nPreço\nCondição"
         return "Grupo de vendas carregado"
 
     def _advance(self):
@@ -216,6 +220,26 @@ class MarketplaceExecutionTests(unittest.TestCase):
         self.assertEqual(self.page.advance.clicks, 1)
         self.assertEqual(self.page.final.clicks, 1)
         self.assertEqual(self.page.url, "https://www.facebook.com/groups/123/posts/123/")
+
+    def test_group_chooser_modal_always_clicks_item_para_venda(self):
+        page = self.page
+        page.stage = "group"
+        page.url = "https://www.facebook.com/groups/123/"
+        original_open = page.opener.callback
+
+        def open_chooser():
+            page.stage = "chooser"
+
+        page.opener.callback = open_chooser
+        url = "https://www.facebook.com/groups/123/"
+        results = self.runner.publicar_grupo_venda_item(page, [url], [self.item])
+        self.assertEqual(results[0]["status"], "sucesso")
+        # The chooser modal is never accepted as the item form: "Item para
+        # venda" must be clicked before filling the fields.
+        self.assertEqual(page.sale_type.clicks, 1)
+        self.assertEqual(page.final.clicks, 1)
+        log = (Path(self.temporary.name) / "envios.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"reason": "posted_group_sale_item"', log)
 
     def test_location_failure_is_logged_and_next_item_continues(self):
         class LocationFailureRunner(ExecutionRunner):

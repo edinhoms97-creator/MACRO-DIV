@@ -833,5 +833,71 @@ class MarketplaceFlowTests(unittest.TestCase):
         self.assertEqual(option.clicks, 1)
 
 
+    def test_category_and_condition_fill_in_dom_order_before_location(self):
+        class Trigger:
+            def __init__(self, label, y):
+                self.label = label
+                self.y = y
+                self.text = label
+
+            def count(self):
+                return 1
+
+            def nth(self, _index):
+                return self
+
+            @property
+            def first(self):
+                return self
+
+            def is_visible(self):
+                return True
+
+            def is_enabled(self):
+                return True
+
+            def wait_for(self, **_kwargs):
+                return None
+
+            def inner_text(self):
+                return self.text
+
+            def click(self, **_kwargs):
+                return None
+
+            def bounding_box(self):
+                return {"x": 0, "y": self.y, "width": 100, "height": 20}
+
+        class Scope:
+            def __init__(self, triggers):
+                self.triggers = triggers
+
+            def locator(self, selector):
+                for label, trigger in self.triggers.items():
+                    if label in str(selector):
+                        return trigger
+                return EmptyLocator()
+
+            def get_by_label(self, *_args, **_kwargs):
+                return EmptyLocator()
+
+        condition = Trigger("Condição", 300)
+        category = Trigger("Categoria", 200)
+        scope = Scope({"Categoria": category, "Condição": condition})
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        order = runner._order_choice_fields(scope, [
+            ("cat", ("Categoria", "Category"), "Diversos"),
+            ("cond", ("Condição", "Estado", "Condition"), "Novo"),
+        ])
+        self.assertEqual([entry[0] for entry in order], ["cat", "cond"])
+        # With the condition above the category, that order is respected.
+        condition.y, category.y = 150, 300
+        order = runner._order_choice_fields(scope, [
+            ("cat", ("Categoria", "Category"), "Diversos"),
+            ("cond", ("Condição", "Estado", "Condition"), "Novo"),
+        ])
+        self.assertEqual([entry[0] for entry in order], ["cond", "cat"])
+
+
 if __name__ == "__main__":
     unittest.main()
