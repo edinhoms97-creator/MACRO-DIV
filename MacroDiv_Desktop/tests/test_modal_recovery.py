@@ -1,7 +1,6 @@
 import json
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from macrodiv.automation import Publisher, PublishError
@@ -11,61 +10,13 @@ from macrodiv.readiness import PageLoadTimeout, wait_for_page_ready
 
 
 class ModalRecoveryTests(unittest.TestCase):
-    def test_identity_fallback_is_not_a_second_validation_barrier(self):
+    def test_missing_identity_stops_before_click(self):
         publisher = Publisher()
         page = Mock()
         page.url = "https://www.facebook.com/groups/123/"
-        page.evaluate.side_effect = lambda expression, argument=None: (
-            {"blocked": False} if "preflight" in expression else
-            {"count": 2, "open": True, "activeComposer": True, "composerCount": 1, "blockingComposerCount": 1}
-        )
-        root = Mock(spec=["evaluate"])
-        root.evaluate.side_effect = lambda expression, argument=None: (
-            False if "busy" in expression else
-            True if any(text in expression for text in ("isConnected", "closest", "activeComposerDialog")) else
-            None
-        )
-        editor = Mock(spec=["evaluate"])
-        button = Mock(spec=["evaluate", "is_visible", "is_enabled", "get_attribute"])
-        button.evaluate.return_value = False
-        button.is_visible.return_value = True
-        button.is_enabled.return_value = True
-        button.get_attribute.return_value = None
-        publisher._composer = Mock(return_value=(root, editor))
-        fallback_token = ("root", "editor")
-        publisher._composer_token = Mock(return_value=fallback_token)
-        publisher._root_handle = Mock(return_value=button)
-        publisher.editor_writer = SimpleNamespace(read=lambda _editor: "mensagem")
-        publisher._identity = Mock(side_effect=AssertionError("identity must not block fallback"))
-
-        context = publisher._validate_common(
-            page, {}, "mensagem", page.url, None, {"preview_required": False},
-            allow_identity_fallback=True, identity_fallback_token=fallback_token,
-        )
-        self.assertEqual(context[-1], button)
-        publisher._identity.assert_not_called()
-
-        publisher._composer_token.return_value = ("replacement", "editor")
-        with self.assertRaises(PublishError) as caught:
-            publisher._validate_common(
-                page, {}, "mensagem", page.url, None, {"preview_required": False},
-                allow_identity_fallback=True, identity_fallback_token=fallback_token,
-            )
-        self.assertEqual(caught.exception.reason, "identity_missing")
-
-    def test_identity_warning_allows_common_send_to_continue(self):
-        log = Mock()
-        publisher = Publisher(log_manager=log)
-        page = Mock()
-        page.url = "https://www.facebook.com/groups/123/"
-        page.evaluate.side_effect = lambda expression, argument=None: (
-            {"count": 2, "open": True} if "dialogState" in expression else {
-                "modal_count": 2, "dialog_labels": ["Criar post"],
-                "composer_found": True, "post_btn_enabled": True,
-                "active_composer": True, "dialog_open": True,
-            }
-        )
-        root, editor, button = object(), object(), object()
+        root, editor = Mock(), Mock()
+        root.evaluate.return_value = True
+        editor.evaluate.return_value = True
         publisher._open_common_composer = Mock(return_value=(root, editor))
         publisher._write_common_message = Mock()
         publisher._wait_composer = Mock(return_value=(root, editor))
@@ -73,24 +24,25 @@ class ModalRecoveryTests(unittest.TestCase):
             "kind": "none", "photos": 0, "video": 0, "preview_required": False,
         })
         publisher._wait_identity = Mock(side_effect=PublishError("identity_missing", "sem autor"))
-        publisher._identity_fallback_allowed = Mock(return_value=True)
-        publisher._arm_baseline = Mock(return_value={"baseline": {"complete": True}, "verification": {}})
-        publisher._validate_common = Mock(return_value=(root, editor, button))
+        publisher._click_and_observe = Mock()
+        with self.assertRaises(PublishError) as caught:
+            publisher._publish_common(
+                page, {"submission_id": "s", "group_url": page.url, "mode": "common"},
+                {"url": page.url}, "mensagem", page.url, None,
+            )
+        self.assertEqual(caught.exception.reason, "identity_missing")
+        publisher._click_and_observe.assert_not_called()
+        self.assertFalse(hasattr(publisher, "_identity_fallback_allowed"))
 
-        def click(page, item, state, validator, baseline, media, destination, timeout_ms, final_validator=None):
-            validator()
-            final_validator()
-            return {"status": "incerto", "reason": "click_outcome_unconfirmed"}
-
-        publisher._click_and_observe = Mock(side_effect=click)
-        item = {"submission_id": "s", "group_url": page.url, "mode": "common"}
-        state = {"url": page.url}
-        result = publisher._publish_common(page, item, state, "mensagem", page.url, None)
-        self.assertEqual(result["status"], "incerto")
-        self.assertTrue(state["identity_fallback"])
-        self.assertIsNone(publisher._arm_baseline.call_args.args[5])
-        self.assertTrue(publisher._validate_common.call_args.kwargs["allow_identity_fallback"])
-        self.assertTrue(any(call.args[1] == "aviso" for call in log.record.call_args_list))
+    def test_missing_active_dialog_does_not_use_stale_root(self):
+        publisher = Publisher()
+        page, root = Mock(), Mock()
+        publisher._active_dialog_root = Mock(return_value=None)
+        publisher._identity = Mock()
+        with self.assertRaises(PublishError) as caught:
+            publisher._wait_identity(page, root, attempts=1)
+        self.assertEqual(caught.exception.reason, "modal_missing")
+        publisher._identity.assert_not_called()
 
     def test_opener_error_rechecks_and_retries_only_the_trigger(self):
         publisher = Publisher()

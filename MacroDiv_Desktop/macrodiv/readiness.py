@@ -32,11 +32,25 @@ PAGE_READY_SCRIPT = r"""
   const opener = hasControl(/^(escreva algo|write something|crie(?: uma)? publicacao|criar (?:uma )?(?:publicacao|post)|nova publicacao|novo post|create post|no que voce esta pensando|what's on your mind|adicionar publicacao|add post)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/);
   const discussion = hasControl(/^(discussao|discussion)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/);
   const sale = hasControl(/^(vender algo|vender item|vender um item|sell something|sell an item|criar anuncio|create listing)$/);
+  const editorExcluded = '[role="article"],[role="comment"],[data-testid*="comment" i],[aria-label^="Comentário de" i],[aria-label^="Comment by" i],nav,[role="navigation"]';
+  const createPostTitle = /^(?:criar post|create post|nova publicacao|novo post|criar publicacao|criar uma publicacao)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
+  const createPostDialog = dialog => {
+    const nodes = [dialog, ...[...(dialog.querySelectorAll?.('div,span,p,h1,h2,h3,[role="heading"],[aria-label]') || [])]];
+    return nodes.some(node => {
+      if (!visible(node)) return false;
+      if (node !== dialog && (node.matches?.('[contenteditable="true"],textarea,input') || node.querySelector?.('input,textarea,[contenteditable="true"],button,[role="button"],a[href]'))) return false;
+      if ([node.getAttribute?.('aria-label'), node.getAttribute?.('title')].some(value => createPostTitle.test(norm(value)))) return true;
+      if (String(node.textContent || '').length > 150) return false;
+      return [node.innerText, node.textContent].some(value => createPostTitle.test(norm(value)));
+    });
+  };
   const editor = [...document.querySelectorAll('[contenteditable="true"],textarea')].filter(visible).some(element => {
-    if (element.closest('[role="article"],[role="comment"],nav,[role="navigation"]')) return false;
-    if (element.closest('[role="dialog"]')) return true;
-    const root = element.closest('main,[role="main"]');
-    return !!root && !!root.querySelector('input[type="file"],button,[role="button"],a[href]');
+    if (element.closest(editorExcluded)) return false;
+    // A feed/comment editor is never a composer-ready signal. The opener above
+    // may still open the dialog; only its active Criar post dialog can supply
+    // the editor used by the publisher.
+    const dialog = element.closest('[role="dialog"]');
+    return !!dialog && createPostDialog(dialog);
   });
   const composer = editor || opener;
   const saleEditor = dialogs.some(dialog => dialog.querySelector('input[type="file"],textarea,input[type="text"]'));

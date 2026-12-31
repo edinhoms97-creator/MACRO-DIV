@@ -3,7 +3,7 @@
    with ElementHandle.click(), after all guards have passed. */
 (() => {
   'use strict';
-  const runtimeVersion = 'modal-recovery-v1';
+  const runtimeVersion = 'active-dialog-v2';
   const norm = value => String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
   const exactText = value => String(value ?? '').replace(/\r\n?/g, '\n');
   const textOf = element => String(element?.innerText || element?.textContent || '');
@@ -17,7 +17,7 @@
   // An editor is the element we are looking for, never an ancestor that
   // disqualifies it.  Keep the contenteditable exclusion for interactive
   // controls, but use a separate ancestor selector while scanning editors.
-  const editorExcluded = '[role="article"],[role="comment"],[data-testid*="comment" i],nav,[role="navigation"],[data-ad-preview],[data-ad-comet-preview]';
+  const editorExcluded = '[role="article"],[role="comment"],[data-testid*="comment" i],[aria-label^="Comentário de" i],[aria-label^="Comment by" i],nav,[role="navigation"],[data-ad-preview],[data-ad-comet-preview]';
   const excluded = `${editorExcluded},[contenteditable="true"]`;
   const interactive = 'button,a[href],[role="button"],[role="link"],[tabindex="0"]';
   const publishPattern = /^(publicar|postar|post|publish|publicar agora|post now)(?:\s*\d+)?$/;
@@ -41,7 +41,7 @@
   function resolveInteractive(node, root) {
     const target = node?.closest?.(interactive) || (node?.matches?.(interactive) ? node : null);
     if (!target || target === root || (root && !root.contains(target))) return null;
-    if (target.closest('[role="article"],[role="comment"],nav,[role="navigation"],[contenteditable="true"],textarea')) return null;
+    if (target.closest(`${editorExcluded},[contenteditable="true"],textarea`)) return null;
     return target;
   }
   function hasSaleFields(root) {
@@ -50,22 +50,10 @@
     const has = pattern => controls.some(element => labels(element).some(label => pattern.test(label)));
     return has(fieldPatterns.title) && has(fieldPatterns.price);
   }
-  function rootForEditor(editor) {
-    const dialog = editor.closest('[role="dialog"]');
-    if (dialog) return dialog;
-    let node = editor.parentElement;
-    let fallback = editor.parentElement || editor;
-    for (let depth = 0; node && depth < 16; depth++, node = node.parentElement) {
-      if (node.querySelector?.('input[type="file"]') || findPublish(node, false)) return node;
-      const hasOpener = [...(node.querySelectorAll?.('button,[role="button"],a[href],[role="link"]') || [])].some(element => {
-        if (element.closest('[role="article"],[role="comment"],nav,[contenteditable="true"]')) return false;
-        return labels(element).some(label => openerPattern.test(label));
-      });
-      if (hasOpener) return node;
-      if (node.matches?.('form,[role="group"],[data-testid*="composer" i]')) fallback = node;
-      if (node.matches?.('main,[role="main"]')) return node;
-    }
-    return fallback;
+  function dialogForElement(element) {
+    if (!element) return null;
+    if (element.matches?.('[role="dialog"]')) return element;
+    return element.closest?.('[role="dialog"]') || null;
   }
   function editorDescribed(editor) {
     return labels(editor).some(label => /^(escreva algo|write something|crie(?: uma)? publicacao|criar publicacao|nova publicacao|novo post|create post|no que voce esta pensando|what's on your mind|mensagem|descricao|description)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/.test(label));
@@ -75,8 +63,12 @@
     const editors = [...dialog.querySelectorAll('[contenteditable="true"],textarea')];
     editors.push(...dialog.querySelectorAll('input[type="text"]'));
     return [...new Set(editors)].filter(editor =>
-      visible(editor) && !disabled(editor) && !editor.closest(editorExcluded)
+      visible(editor) && !disabled(editor) && !editor.closest(editorExcluded) &&
+      (editor.matches('[contenteditable="true"],textarea') || editorDescribed(editor))
     );
+  }
+  function editorInDialog(editor, dialog) {
+    return !!dialog && dialogEditors(dialog).includes(editor);
   }
   function dialogLabels(dialog) {
     const nodes = [dialog];
@@ -144,7 +136,10 @@
     return candidates;
   }
   function activeComposerDialog() {
-    const candidates = composerDialogCandidates();
+    // A common post is authorized only by the explicitly titled Criar post
+    // dialog. Other dialogs remain visible in diagnostics, but cannot supply
+    // an editor, attachment field, identity or final button.
+    const candidates = composerDialogCandidates().filter(candidate => candidate.titled);
     if (!candidates.length) return null;
     const active = document.activeElement;
     // A filled editor with an enabled Postar button is the strongest signal
@@ -173,67 +168,40 @@
     if (titledCandidates.length === 1 && publishCandidates.length === 1 && titledCandidates[0] === publishCandidates[0]) return titledCandidates[0].dialog;
     return candidates.length === 1 ? candidates[0].dialog : null;
   }
-  function editorCandidates() {
-    const editors = [...document.querySelectorAll('[contenteditable="true"],textarea,input[type="text"]')];
-    return editors.filter(editor => {
-      // closest() includes the element itself.  Using `excluded` here would
-      // therefore discard every contenteditable editor before it could be
-      // focused or filled.  Only unrelated ancestor regions are excluded.
-      if (!visible(editor) || disabled(editor) || editor.closest(editorExcluded)) return false;
-      const root = rootForEditor(editor);
-      if (!root || root === document.body || hasSaleFields(root)) return false;
-      const described = labels(editor).some(label => /^(escreva algo|write something|crie(?: uma)? publicacao|criar publicacao|nova publicacao|novo post|create post|no que voce esta pensando|what's on your mind|mensagem|descricao|description)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/.test(label));
-      const textbox = editor.matches('[contenteditable="true"][role="textbox"]');
-      const dialog = editor.closest('[role="dialog"]');
-      const composerEditor = editor.matches('[contenteditable="true"],textarea');
-      // An already-open or already-filled dialog can have no editor label,
-      // publish button, or file input mounted yet. Require composer context in
-      // that dialog, rather than accepting any contenteditable in any modal.
-      const dialogComposer = !!dialog && composerEditor && (
-        textbox || described || labels(dialog).some(label => openerPattern.test(label)) ||
-        !!findPublish(dialog, false) || !!findOpener(dialog, false) || !!dialog.querySelector('input[type="file"]')
-      );
-      const context = dialogComposer || described || textbox || !!findPublish(root, false) || !!findOpener(root, false) || !!root.querySelector('input[type="file"]');
-      if (!context) return false;
-      const siblings = editors.filter(other => root.contains(other) && visible(other) && !other.closest(editorExcluded));
-      return !root.matches('main,[role="main"]') || siblings.length === 1;
-    });
+  function isActiveComposerRoot(root) {
+    const dialog = dialogForElement(root);
+    return !!dialog && root === dialog && visible(dialog) && activeComposerDialog() === dialog;
+  }
+  function isActiveComposerEditor(editor) {
+    const dialog = dialogForElement(editor);
+    if (!dialog || !visible(dialog) || activeComposerDialog() !== dialog) return false;
+    // Do not accept a stale handle merely because it is still in the dialog:
+    // it must be the editor selected by the same active-composer snapshot.
+    const composer = findComposer();
+    return !!composer && composer.root === dialog && composer.editor === editor;
+  }
+  function isActiveComposerControl(element) {
+    const dialog = dialogForElement(element);
+    return !!dialog && visible(dialog) && activeComposerDialog() === dialog && dialog.contains(element) &&
+      !element.closest(`${editorExcluded},[contenteditable="true"],textarea`);
   }
   function findComposer() {
-    const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(visible);
     const activeDialog = activeComposerDialog();
-    if (activeDialog) {
-      const editors = dialogEditors(activeDialog);
-      const active = document.activeElement;
-      const focused = editors.find(editor => active && (editor === active || editor.contains(active)));
-      const editor = focused || editors.find(editorDescribed) ||
-        editors.find(element => element.matches('[contenteditable="true"][role="textbox"]')) || editors[0];
-      // Never pair an editor from one dialog with the root of another during
-      // a React remount. If the active dialog is not readable yet, wait.
-      return editor ? { editor, root: activeDialog } : null;
-    }
-    // An unrecognized, ambiguous or empty modal must not make us fall back to
-    // an editor in the feed behind a visible dialog. Only a dialog-backed
-    // activeComposerDialog() can authorize the modal path.
-    if (dialogs.length) return null;
-    const candidates = editorCandidates()
-      .filter(editor => !editor.closest('[role="dialog"]'))
-      .map((editor, index) => {
-        const root = rootForEditor(editor);
-        let score = index;
-        if (findPublish(root, false)) score -= 5;
-        if (editor.matches('[contenteditable="true"][role="textbox"]')) score -= 2;
-        return { editor, root, score };
-      });
-    candidates.sort((left, right) => left.score - right.score);
-    return candidates[0] || null;
+    if (!activeDialog) return null;
+    const editors = dialogEditors(activeDialog);
+    const active = document.activeElement;
+    const focused = editors.find(editor => active && (editor === active || editor.contains(active)));
+    const editor = focused || editors.find(editorDescribed) ||
+      editors.find(element => element.matches('[contenteditable="true"][role="textbox"]')) || editors[0];
+    // There is deliberately no feed, comment, inline-contenteditable or
+    // outside-dialog fallback. If the active dialog is not readable, fail closed.
+    return editor && editorInDialog(editor, activeDialog) ? { editor, root: activeDialog } : null;
   }
   function composerRoot(editor) {
-    // Derive the root from this exact editor handle. Re-running findComposer()
-    // here can pair a new dialog with an old editor during a React remount.
-    if (!editor?.isConnected) return null;
-    const root = rootForEditor(editor);
-    return root && root !== document.body ? root : null;
+    // Bind the root to this exact editor and to the dialog that is active now.
+    // A stale handle from a feed or a previous dialog is never promoted.
+    if (!editor?.isConnected || !isActiveComposerEditor(editor)) return null;
+    return dialogForElement(editor);
   }
   function findOpener(root = document, requireEnabled = true) {
     // Never click a feed opener behind an open dialog: that could create a
@@ -243,7 +211,8 @@
     for (const node of root.querySelectorAll('button,[role="button"],a[href],[role="link"]')) {
       const target = resolveInteractive(node, root);
       if (!target || (requireEnabled ? !enabled(target) : !visible(target)) || target.closest(excluded)) continue;
-      if (hasSaleFields(target.closest('[role="dialog"]') || rootForEditor(target))) continue;
+      const formRoot = target.closest('[role="dialog"],form,[role="group"],main,[role="main"]');
+      if (hasSaleFields(formRoot)) continue;
       if (labels(target).some(label => openerPattern.test(label))) candidates.push(target);
     }
     return candidates[0] || null;
@@ -404,19 +373,20 @@
     const blocking = '[role="progressbar"],[aria-busy="true"],[data-testid*="skeleton" i],[data-testid*="spinner" i],[class*="skeleton" i],[class*="spinner" i]';
     return !!root && (root.getAttribute('aria-busy') === 'true' || [...root.querySelectorAll(blocking)].some(visible));
   }
-  function fileInputs(kind, root = null) {
+  function fileInputs(kind, root = null, requireDialog = false) {
     const pattern = kind === 'video' ? /video|\.(?:mp4|mov|m4v|webm)/i : /image|\.(?:jpe?g|png|webp|heic|avif)/i;
-    const rootDialog = root?.closest?.('[role="dialog"]') || null;
+    const rootDialog = dialogForElement(root);
+    if (requireDialog && (!rootDialog || root !== rootDialog || activeComposerDialog() !== rootDialog)) return [];
     return [...document.querySelectorAll('input[type="file"]')].filter(input => {
-      if (input.disabled || /perfil|profile|avatar/i.test(input.getAttribute('aria-label') || '')) return false;
+      if (input.disabled || input.closest(editorExcluded) || /perfil|profile|avatar/i.test(input.getAttribute('aria-label') || '')) return false;
       if (!input.accept || !pattern.test(input.accept)) return false;
       if (root) {
-        // Facebook can portal an input beside the composer.  Accept it only
-        // when it belongs to the same dialog; never upload into another open
-        // modal or into an unrelated page input.
-        const inputDialog = input.closest('[role="dialog"]');
+        // Facebook can portal an input beside the composer. Accept it only
+        // when it belongs to the same dialog; the common post path requires
+        // that dialog to be the active Criar post dialog.
+        const inputDialog = dialogForElement(input);
         const local = !!root.contains(input) || (!!rootDialog && inputDialog === rootDialog);
-        if (!local) return false;
+        if (!local || (requireDialog && inputDialog !== rootDialog)) return false;
       } else {
         const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(visible);
         if (dialogs.length && !dialogs.some(dialog => dialog.contains(input))) return false;
@@ -450,7 +420,7 @@
   globalThis.MacroDiv = {
     runtimeVersion,
     norm, exactText, textOf, visible, enabled, disabled, labels, findComposer, composerRoot, findOpener,
-    activeComposerDialog, findDiscussion, findPublish, findNext, editorValue, writeEditor, dialogState, modalDiagnostics, saleDialog, findSaleRoot,
+    activeComposerDialog, isActiveComposerRoot, isActiveComposerEditor, isActiveComposerControl, findDiscussion, findPublish, findNext, editorValue, writeEditor, dialogState, modalDiagnostics, saleDialog, findSaleRoot,
     mediaCounts, busy, fileInputs, addMediaButton, field, noticeTexts, preflight, hasSaleFields,
   };
 })();

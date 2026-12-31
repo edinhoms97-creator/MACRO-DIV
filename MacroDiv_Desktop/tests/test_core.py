@@ -62,7 +62,7 @@ class CoreTests(unittest.TestCase):
         values = validate_variations([{'id': 'a', 'text': 'Olá', 'photos': [{'id': 'abc123', 'kind': 'image', 'size': 10, 'name': 'foto.png'}]}])
         self.assertEqual(values[0]['photos'][0]['name'], 'foto.png')
 
-    def test_logs_are_incremental_and_exportable(self):
+    def test_logs_are_incremental_and_automatically_persisted(self):
         with tempfile.TemporaryDirectory() as directory:
             logs = LogManager(directory)
             logs.record('sub-1', 'inicio', url='https://www.facebook.com/groups/1/', reason='preparando', modal={'open': True, 'count': 1})
@@ -70,10 +70,11 @@ class CoreTests(unittest.TestCase):
             entries = logs.read_jsonl()
             self.assertEqual(len(entries), 2)
             self.assertEqual(entries[1]['submission_id'], 'sub-1')
-            self.assertIn('click_unknown', logs.txt_path.read_text(encoding='utf-8'))
-            target = Path(directory) / 'copy.jsonl'
-            logs.export('jsonl', target)
-            self.assertEqual(target.read_bytes(), logs.jsonl_path.read_bytes())
+            text = logs.txt_path.read_text(encoding='utf-8')
+            self.assertIn('click_unknown', text)
+            self.assertIn('modal_open=True', text)
+            self.assertIn('modal_count=1', text)
+            self.assertEqual(logs.jsonl_path.read_text(encoding='utf-8').count('\n'), 2)
 
     def test_repository_and_media_persist_locally(self):
         with tempfile.TemporaryDirectory() as directory:

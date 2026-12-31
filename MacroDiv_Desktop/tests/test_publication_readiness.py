@@ -250,7 +250,10 @@ class PublisherBarrierTests(unittest.TestCase):
 
     def test_editor_write_timeout_has_specific_reason(self):
         publisher = Publisher()
-        publisher._wait_composer = lambda *args: (object(), object())
+        root, editor = Mock(), Mock()
+        root.evaluate.return_value = True
+        editor.evaluate.return_value = True
+        publisher._wait_composer = lambda *args: (root, editor)
         publisher.editor_writer = SimpleNamespace(read=lambda editor: "")
         publisher._write_editor = Mock(side_effect=TimeoutError("Timeout 5000ms exceeded"))
         with self.assertRaises(PublishError) as caught:
@@ -268,7 +271,8 @@ class PublisherBarrierTests(unittest.TestCase):
 
     def test_identity_wait_retries_the_active_dialog(self):
         publisher = Publisher()
-        root = object()
+        root = Mock()
+        root.evaluate.return_value = True
         publisher._active_dialog_root = lambda page: root
         publisher._wait = lambda *args: None
         publisher._identity = Mock(side_effect=[

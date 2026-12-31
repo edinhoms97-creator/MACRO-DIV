@@ -714,22 +714,6 @@ class DesktopAPI:
         except Exception as exc:
             return self._error(exc)
 
-    def download_log(self, format_name: str = "txt"):
-        try:
-            format_name = str(format_name or "").strip().lower()
-            if format_name not in {"txt", "jsonl"}:
-                raise ValueError("Formato inválido. Use txt ou jsonl.")
-            filename = "macro-div-" + datetime.now().strftime("%Y%m%d-%H%M%S") + "." + format_name
-            destination = self._save_file_path(filename)
-            if destination is None:
-                return {"ok": False, "error": "Download cancelado.", "erro": "Download cancelado.", "cancelled": True}
-            target = self.logs.export(format_name, destination)
-            if not target.is_file():
-                raise IOError("O log foi processado, mas o arquivo salvo não foi encontrado.")
-            return {"ok": True, "path": str(target), "format": format_name}
-        except Exception as exc:
-            return self._error(RuntimeError(f"Não foi possível salvar o log: {exc}"))
-
     def open_log_folder(self) -> dict[str, Any]:
         try:
             self.logs.open_folder()

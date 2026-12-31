@@ -77,7 +77,7 @@ class Publisher:
         return self._runtime_cache[name]
 
     def _inject(self, page) -> None:
-        ready_expression = "!!(globalThis.MacroDiv && globalThis.IIEvidence && globalThis.IIFeedReader && globalThis.IIVerification && globalThis.MacroDiv.runtimeVersion === 'modal-recovery-v1' && globalThis.IIEvidence.runtimeVersion === 'identity-fallback-v1' && typeof globalThis.MacroDiv.activeComposerDialog === 'function' && typeof globalThis.MacroDiv.modalDiagnostics === 'function')"
+        ready_expression = "!!(globalThis.MacroDiv && globalThis.IIEvidence && globalThis.IIFeedReader && globalThis.IIVerification && globalThis.MacroDiv.runtimeVersion === 'active-dialog-v2' && globalThis.IIEvidence.runtimeVersion === 'identity-active-dialog-v2' && typeof globalThis.MacroDiv.activeComposerDialog === 'function' && typeof globalThis.MacroDiv.modalDiagnostics === 'function')"
         try:
             ready = page.evaluate(ready_expression)
         except Exception:
@@ -220,51 +220,6 @@ class Publisher:
         self._click_before_send(fresh, reason, message)
         return self._wait_composer(page, 40)
 
-    def _identity_fallback_allowed(self, page, message: str, state: dict[str, Any] | None = None) -> bool:
-        """Allow identity fallback only for a ready, filled active composer."""
-        try:
-            diagnostics = self._modal_diagnostics(page)
-            if not (
-                diagnostics.get("active_composer") is True
-                and diagnostics.get("dialog_open") is True
-                and diagnostics.get("composer_found") is True
-                and diagnostics.get("post_btn_enabled") is True
-            ):
-                return False
-            composer = self._composer(page)
-            if not composer or not self._composer_ready(composer):
-                return False
-            root, editor = composer
-            # The fallback is only for the already-open active dialog. Never
-            # borrow a ready composer from behind an unrelated overlay.
-            if not root.evaluate("""el => {
-              const dialog = el.closest('[role="dialog"]');
-              return !!dialog && window.MacroDiv.activeComposerDialog() === dialog;
-            }"""):
-                return False
-            if not same_editor_text(self.editor_writer.read(editor), message):
-                return False
-            if state is not None:
-                # Bind the non-blocking fallback to this exact root/editor pair.
-                # A later validator must not apply it to a different composer.
-                state["identity_fallback_token"] = self._mark_composer(composer, uuid.uuid4().hex)
-            return True
-        except Exception:
-            return False
-
-    def _log_identity_warning(self, item: dict[str, Any], state: dict[str, Any], error: BaseException) -> None:
-        if not self.log:
-            return
-        try:
-            self.log.record(
-                item.get("submission_id") or uuid.uuid4().hex, "aviso", attempt=1,
-                strategy=None, url=state.get("url") or item.get("group_url"),
-                grupo_url=item.get("group_url"), error=str(error), reason="identity_missing",
-                modal=state.get("modal"), status="aviso", identity_fallback=True,
-            )
-        except Exception as exc:
-            state["identity_warning_log_error"] = str(exc)
-
     def _capture_modal(self, page, state: dict[str, Any]) -> dict[str, Any]:
         """Keep the last real dialog snapshot available to error reporting."""
         try:
@@ -295,6 +250,56 @@ class Publisher:
         if hasattr(root, "evaluate_handle"):
             return root.evaluate_handle(expression).as_element()
         return self._element(None, expression)
+
+    @staticmethod
+    def _active_common_root(root) -> bool:
+        try:
+            return bool(root.evaluate("el => window.MacroDiv.isActiveComposerRoot(el)"))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _active_common_editor(editor) -> bool:
+        try:
+            return bool(editor.evaluate("el => window.MacroDiv.isActiveComposerEditor(el)"))
+        except Exception:
+            return False
+
+    def _require_common_root(self, root) -> Any:
+        if root is None or not self._active_common_root(root):
+            raise PublishError(
+                "modal_missing",
+                "O dialog ativo de Criar post não está disponível; nenhum clique ou envio foi acionado.",
+            )
+        return root
+
+    def _require_common_composer(self, composer):
+        if not composer:
+            raise PublishError(
+                "modal_missing",
+                "O composer está fora do dialog ativo de Criar post; nenhum editor ou clique foi usado.",
+            )
+        root, editor = composer
+        self._require_common_root(root)
+        if not self._active_common_editor(editor):
+            raise PublishError(
+                "modal_missing",
+                "O editor não pertence mais ao dialog ativo de Criar post; nenhum texto foi escrito.",
+            )
+        return composer
+
+    def _require_common_click_target(self, context) -> None:
+        root, editor, button = context
+        self._require_common_composer((root, editor))
+        try:
+            inside_active_dialog = bool(button.evaluate("el => window.MacroDiv.isActiveComposerControl(el)"))
+        except Exception:
+            inside_active_dialog = False
+        if not inside_active_dialog:
+            raise PublishError(
+                "modal_changed",
+                "O botão de publicação não pertence mais ao dialog ativo; nenhum clique foi feito.",
+            )
 
     def _cancelled(self, cancel_event, state: dict[str, Any]) -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -570,14 +575,15 @@ class Publisher:
         particular, a successful DOM write is not treated as a confirmed post.
         """
         message = self.prepare_message(message)
-        composer = self._wait_composer(page, 1)
-        if not composer:
-            raise PublishError("editor_missing", "Nenhum editor comum foi localizado; nenhum modo de venda foi usado.")
+        composer = self._require_common_composer(self._wait_composer(page, 1))
         _root, editor = composer
         current = self.editor_writer.read(editor)
         if not same_editor_text(current, message):
             if str(current or "").strip():
                 raise PublishError("editor_not_empty", "O editor já contém outro texto. Revise-o antes de publicar.")
+            # Re-check immediately before the write. A feed/comment editor or a
+            # closed dialog must never become a fallback write target.
+            self._require_common_composer(composer)
             try:
                 self._write_editor(editor, message)
             except EditorWriteError as exc:
@@ -587,14 +593,23 @@ class Publisher:
                     raise PublishError("editor_write_timeout", "O Facebook não aceitou o texto no editor a tempo; nenhum clique de publicação foi feito.") from exc
                 raise
         deadline = time.monotonic() + 5
+        modal_missing = False
         while time.monotonic() < deadline:
             current_composer = self._composer(page)
-            if current_composer:
-                # Re-acquire the editor on every iteration: React may have
-                # replaced the original handle after the input event.
-                if self._confirm_editor(current_composer[1], message):
-                    return
+            if not current_composer:
+                modal_missing = True
+                self._wait(page, 200)
+                continue
+            modal_missing = False
+            # Re-acquire the editor on every iteration: React may have
+            # replaced the original handle after the input event. Never confirm
+            # text in a different dialog or in the feed behind it.
+            current_composer = self._require_common_composer(current_composer)
+            if self._confirm_editor(current_composer[1], message):
+                return
             self._wait(page, 200)
+        if modal_missing:
+            raise PublishError("modal_missing", "O dialog de Criar post fechou antes de confirmar a mensagem; nenhum clique foi feito.")
         raise PublishError("message_not_confirmed", "O Facebook não manteve a mensagem completa no editor, incluindo parágrafos e links.")
 
     def _media_paths(self, item: dict[str, Any]) -> tuple[list[str], str | None]:
@@ -615,12 +630,14 @@ class Publisher:
             raise PublishError("media_invalid", "O vídeo deve ter até 200 MB.")
         return paths, video
 
-    def _wait_existing_media(self, page, root, kind: str, expected: int, before: dict[str, Any]) -> dict[str, Any]:
+    def _wait_existing_media(self, page, root, kind: str, expected: int, before: dict[str, Any], require_dialog: bool = False) -> dict[str, Any]:
         """Reuse an exactly matching attachment set without uploading it again."""
         deadline = time.monotonic() + (180 if kind == "video" else 30)
         stable = 0
         counts = before
         while time.monotonic() < deadline:
+            if require_dialog:
+                self._require_common_root(root)
             if not root.evaluate("el => el.isConnected"):
                 raise PublishError("media_root_changed", "O formulário foi substituído durante a leitura da mídia.")
             counts = root.evaluate("(root, kind) => window.MacroDiv.mediaCounts(root, kind)", kind) or {}
@@ -641,7 +658,7 @@ class Publisher:
             self._wait(page, 400)
         raise PublishError("media_preview", "A mídia já anexada não apresentou todas as pré-visualizações; nenhum clique de publicação foi feito.")
 
-    def _attach_media(self, page, item: dict[str, Any], root, supplied: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _attach_media(self, page, item: dict[str, Any], root, supplied: dict[str, Any] | None = None, require_dialog: bool = False) -> dict[str, Any]:
         if supplied is not None:
             return supplied
         paths, video = self._media_paths(item)
@@ -649,6 +666,8 @@ class Publisher:
             # media === "none": there is deliberately no visual-preview gate.
             # In particular, a stale preview error must not block a text-only POST.
             return {"kind": "none", "expected": 0, "photos": 0, "video": 0, "preview_required": False}
+        if require_dialog:
+            self._require_common_root(root)
         kind = "video" if video else "image"
         files = [video] if video else paths
         expected = len(files)
@@ -659,9 +678,9 @@ class Publisher:
         if existing:
             # A composer reopened with the requested attachment set must not be
             # uploaded a second time. Any count mismatch is left for review.
-            return self._wait_existing_media(page, root, kind, expected, before)
-        input_expression = "(root, kind) => window.MacroDiv.fileInputs(kind, root)[0]?.input || null"
-        input_handle = root.evaluate_handle(input_expression, kind)
+            return self._wait_existing_media(page, root, kind, expected, before, require_dialog=require_dialog)
+        input_expression = "(root, options) => window.MacroDiv.fileInputs(options.kind, root, options.requireDialog)[0]?.input || null"
+        input_handle = root.evaluate_handle(input_expression, {"kind": kind, "requireDialog": require_dialog})
         file_input = input_handle.as_element()
         chooser_used = False
         upload_error = None
@@ -669,19 +688,45 @@ class Publisher:
             add = root.evaluate_handle("root => window.MacroDiv.addMediaButton(root)")
             add_button = add.as_element()
             if add_button is not None:
+                if require_dialog:
+                    self._require_common_root(root)
+                    try:
+                        add_button_in_active_dialog = bool(add_button.evaluate("el => window.MacroDiv.isActiveComposerControl(el)"))
+                    except Exception:
+                        add_button_in_active_dialog = False
+                    if not add_button_in_active_dialog:
+                        raise PublishError("media_root_changed", "O controle de anexo saiu do dialog ativo; nenhum arquivo foi enviado.")
                 # Some Facebook composers expose only a dropzone.  A native
                 # file chooser is a real upload path too; do not substitute a
                 # synthetic image or claim success without a visual preview.
                 try:
                     with page.expect_file_chooser(timeout=5000) as chooser_info:
                         add_button.click(force=False, timeout=5000)
+                    if require_dialog:
+                        self._require_common_root(root)
+                        try:
+                            add_button_in_active_dialog = bool(add_button.evaluate("el => window.MacroDiv.isActiveComposerControl(el)"))
+                        except Exception:
+                            add_button_in_active_dialog = False
+                        if not add_button_in_active_dialog:
+                            raise PublishError("media_root_changed", "O dialog de anexo mudou antes da seleção; nenhum arquivo foi enviado.")
                     chooser_info.value.set_files(files, timeout=10000)
                     chooser_used = True
+                except PublishError:
+                    raise
                 except Exception as exc:
                     upload_error = exc
-                input_handle = root.evaluate_handle(input_expression, kind)
+                input_handle = root.evaluate_handle(input_expression, {"kind": kind, "requireDialog": require_dialog})
                 file_input = input_handle.as_element()
         if file_input is not None:
+            if require_dialog:
+                self._require_common_root(root)
+                try:
+                    input_in_active_dialog = bool(file_input.evaluate("el => window.MacroDiv.isActiveComposerControl(el)"))
+                except Exception:
+                    input_in_active_dialog = False
+                if not input_in_active_dialog:
+                    raise PublishError("media_root_changed", "O campo de anexo saiu do dialog ativo; nenhum arquivo foi enviado.")
             if len(files) > 1 and not file_input.evaluate("el => el.multiple"):
                 raise PublishError("media_multiple", "Este formulário aceita uma foto por seleção; os anexos não foram concluídos.")
             if not chooser_used:
@@ -699,6 +744,8 @@ class Publisher:
             current_root = root if root.evaluate("el => el.isConnected") else None
             if current_root is None:
                 raise PublishError("media_root_changed", "O formulário foi substituído durante o upload da mídia.")
+            if require_dialog:
+                self._require_common_root(current_root)
             counts = current_root.evaluate("(root, kind) => window.MacroDiv.mediaCounts(root, kind)", kind) or {}
             busy = current_root.evaluate("root => window.MacroDiv.busy(root)")
             ready = not busy and counts.get("attachments", 0) >= before.get("attachments", 0) + expected and counts.get("visual", 0) >= before.get("visual", 0) + expected
@@ -715,8 +762,12 @@ class Publisher:
         }""")
 
     def _identity(self, root) -> dict[str, Any]:
+        # The reader is never allowed to borrow an author from the feed or from
+        # another dialog. The root must still be the active Criar post dialog.
+        self._require_common_root(root)
         # Keep the original adapter call as the fast path. The scoped fallback
-        # runs only when the first rendered snapshot does not identify an author.
+        # runs only when the first rendered snapshot does not identify an author
+        # inside that same active dialog.
         identity = root.evaluate("root => globalThis.IIFeedReader.identity(root)")
         ready = root.evaluate("identity => globalThis.IIFeedReader.identityReady(identity)", identity)
         fallback_error = None
@@ -747,24 +798,29 @@ class Publisher:
         return identity
 
     def _wait_identity(self, page, root, attempts: int = 40) -> dict[str, Any]:
-        """Wait for identity in the active dialog without changing _identity's adapter contract."""
+        """Wait for identity only in the exact active Criar post dialog."""
         last_error = None
         for attempt in range(max(1, int(attempts))):
             try:
-                current_root = root
                 active_root = self._active_dialog_root(page)
-                if active_root is not None:
-                    current_root = active_root
-                elif root is None or not root.evaluate("el => el.isConnected"):
-                    current_root = None
-                if current_root is not None:
-                    return self._identity(current_root)
+                if active_root is None:
+                    raise PublishError("modal_missing", "O dialog de Criar post fechou antes da leitura da identidade; nenhum clique foi feito.")
+                # Do not replace a stale root with a different dialog. If the
+                # original root is no longer active, stop instead of borrowing
+                # identity from the new modal or from the feed behind it.
+                if root is not None:
+                    self._require_common_root(root)
+                return self._identity(active_root)
+            except PublishError as exc:
+                if exc.reason in {"modal_missing", "modal_changed"}:
+                    raise
+                last_error = exc
             except Exception as exc:
                 last_error = exc
             if attempt + 1 < max(1, int(attempts)):
                 self._wait(page, 250)
         detail = f" Detalhe: {last_error}" if last_error is not None else ""
-        raise PublishError("identity_missing", "Não foi possível identificar com segurança o autor no editor ativo; nenhum clique foi feito." + detail)
+        raise PublishError("identity_missing", "Não foi possível identificar com segurança o autor no dialog ativo; nenhum clique foi feito." + detail)
 
     def _same_identity(self, page, before: dict[str, Any], after: dict[str, Any]) -> bool:
         return bool(page.evaluate("""(before, after) => {
@@ -781,18 +837,16 @@ class Publisher:
             "message": message, "destination": destination, "kind": kind,
             "identity": identity or {}, "expectedPhotos": media.get("photos", 0),
             "expectedVideos": media.get("video", 0),
-            "allowIdentityFallback": kind == "common" and identity is None,
         }
         try:
             context = page.evaluate("""options => {
               const identity = options.identity || {};
               const monitor = globalThis.IIEvidence.createMonitor({
-                message: options.message, destination: options.destination,
+                message: options.message, destination: options.destination, kind: options.kind,
                 authorUrl: identity.authorUrl, authorName: identity.authorName,
                 authorAvatar: identity.authorAvatar, authorAvatars: identity.authorAvatars || [],
                 source: identity.source, diagnostic: identity.diagnostic,
                 requireIdentity: options.kind === 'common',
-                allowMissingIdentity: options.allowIdentityFallback,
                 composerOpen: () => options.kind === 'sale' ? !!globalThis.MacroDiv.findSaleRoot?.() : !!globalThis.MacroDiv.findComposer(),
                 expectedPhotos: options.expectedPhotos, expectedVideos: options.expectedVideos,
               });
@@ -810,32 +864,22 @@ class Publisher:
     def _dialog_state(self, page) -> dict[str, Any]:
         return page.evaluate("() => window.MacroDiv.dialogState()")
 
-    def _validate_common(self, page, item, message: str, destination: str, identity: dict[str, Any] | None, media: dict[str, Any], allow_next: bool = False, review_state: dict[str, int] | None = None, allow_identity_fallback: bool = False, identity_fallback_token=None):
+    def _validate_common(self, page, item, message: str, destination: str, identity: dict[str, Any], media: dict[str, Any], allow_next: bool = False, review_state: dict[str, int] | None = None):
         if not same_group(page.url, destination):
             raise PublishError("destination_changed", "A página mudou para outro grupo; nenhum clique foi feito.")
         preflight = page.evaluate("() => window.MacroDiv.preflight()")
         if preflight.get("blocked"):
             raise PublishError(str(preflight.get("reason") or "preflight"), "Uma tela de login, verificação ou formulário de venda impede o envio.")
-        composer = self._composer(page)
-        if not composer:
-            raise PublishError("modal_missing", "O composer comum não está mais disponível.")
+        composer = self._require_common_composer(self._composer(page))
         root, editor = composer
-        if not root.evaluate("el => el.isConnected") or not editor.evaluate("el => el.isConnected"):
-            raise PublishError("modal_changed", "O composer foi remontado; a validação será refeita.")
         actual = self.editor_writer.read(editor)
         if not same_editor_text(actual, message):
             raise PublishError("message_changed", "A mensagem mudou antes do envio; nenhum clique foi feito.")
-        if identity is None and allow_identity_fallback:
-            # The initial identity read was explicitly logged as a warning.
-            # Do not turn the same missing identity into a second barrier, but
-            # never apply that fallback to a replacement composer.
-            if identity_fallback_token is None or self._composer_token(composer) != identity_fallback_token:
-                raise PublishError("identity_missing", "O composer mudou durante o fallback de identidade; nenhum clique foi feito.")
-            current_identity = None
-        else:
-            current_identity = self._identity(root)
-            if identity is None or not self._same_identity(page, identity, current_identity):
-                raise PublishError("identity_changed", "A identidade do autor mudou; nenhum clique foi feito.")
+        if identity is None:
+            raise PublishError("identity_missing", "A identidade do autor não foi confirmada no dialog ativo; nenhum clique foi feito.")
+        current_identity = self._identity(root)
+        if not self._same_identity(page, identity, current_identity):
+            raise PublishError("identity_changed", "A identidade do autor mudou; nenhum clique foi feito.")
         dialogs = self._dialog_state(page)
         root_in_dialog = root.evaluate("el => !!el.closest('[role=\"dialog\"]')")
         dialog_count = int(dialogs.get("count", 0) or 0)
@@ -877,6 +921,7 @@ class Publisher:
             if allow_next:
                 next_button = self._root_handle(root, "root => window.MacroDiv.findNext(root)")
                 if next_button is not None and (review_state is None or review_state.get("count", 0) < 2):
+                    self._require_common_click_target((root, editor, next_button))
                     if review_state is not None:
                         review_state["count"] = review_state.get("count", 0) + 1
                     self._click_before_send(
@@ -884,8 +929,14 @@ class Publisher:
                         "O botão de revisão não ficou estável; o envio final não foi acionado.",
                     )
                     self._wait(page, 900)
-                    return self._validate_common(page, item, message, destination, identity, media, allow_next=False, review_state=review_state, allow_identity_fallback=allow_identity_fallback, identity_fallback_token=identity_fallback_token)
+                    return self._validate_common(page, item, message, destination, identity, media, allow_next=False, review_state=review_state)
             raise PublishError("button_missing", "Postar/Publicar não está habilitado ou exige uma etapa de revisão.")
+        try:
+            button_in_active_dialog = bool(button.evaluate("el => window.MacroDiv.isActiveComposerControl(el)"))
+        except Exception:
+            button_in_active_dialog = False
+        if not button_in_active_dialog:
+            raise PublishError("modal_changed", "O botão de publicação está fora do dialog ativo; nenhum clique foi feito.")
         aria_disabled = button.evaluate("el => !!el.closest('[aria-disabled=\"true\"]')")
         if not button.is_visible() or not button.is_enabled() or button.get_attribute("aria-disabled") == "true" or aria_disabled:
             raise PublishError("button_disabled", "Postar/Publicar está desabilitado.")
@@ -941,7 +992,7 @@ class Publisher:
             raise last_error
         raise PublishError("postar_not_stable", "Postar não ficou habilitado e estável a tempo; nenhum clique foi feito.")
 
-    def _click_and_observe(self, page, item: dict[str, Any], state: dict[str, Any], validator: Callable[[], tuple], baseline: dict[str, Any], media: dict[str, Any], destination: str, timeout_ms: int = 30000, final_validator: Callable[[], tuple] | None = None) -> dict[str, Any]:
+    def _click_and_observe(self, page, item: dict[str, Any], state: dict[str, Any], validator: Callable[[], tuple], baseline: dict[str, Any], media: dict[str, Any], destination: str, timeout_ms: int = 30000, final_validator: Callable[[], tuple] | None = None, require_common_dialog: bool = False) -> dict[str, Any]:
         self._capture_modal(page, state)
         result = None
         try:
@@ -972,6 +1023,11 @@ class Publisher:
             self._capture_modal(page, state)
             if self.log:
                 self.log.record(item.get("submission_id"), "tentativa", attempt=1, strategy="playwright_native_click", url=page.url, grupo_url=destination, reason="native_click_enviado", modal=state.get("modal"))
+            # The common-post gate runs after all logging and geometry checks,
+            # immediately before the only final API call. If the dialog closed
+            # or changed, fail before marking or attempting the click.
+            if require_common_dialog:
+                self._require_common_click_target(context)
             # Set immediately before the only final API call: loss of its
             # response is uncertain, while a logging/validation failure is not.
             state["click_attempted"] = True
@@ -1085,25 +1141,16 @@ class Publisher:
         )
         if not composer:
             self._capture_modal(page, state)
-            raise PublishError("editor_missing", "Não foi possível localizar um editor comum ou de Discussão visível; nenhum modo de venda foi usado.")
+            raise PublishError("modal_missing", "Não foi possível abrir o dialog ativo de Criar post; nenhuma publicação foi acionada.")
         self._capture_modal(page, state)
         self._cancelled(cancel_event, state)
         self._write_common_message(page, message)
-        root, _ = self._wait_composer(page, 10) or (None, None)
-        if root is None:
-            raise PublishError("editor_missing", "O editor fechou ou foi remontado antes do upload.")
-        media = self._attach_media(page, item, root)
-        identity = None
-        identity_fallback = False
-        try:
-            identity = self._wait_identity(page, root, attempts=40)
-        except PublishError as exc:
-            if exc.reason != "identity_missing" or not self._identity_fallback_allowed(page, message, state):
-                raise
-            identity_fallback = True
-            state["identity_fallback"] = True
-            self._capture_debug_modal(page, state)
-            self._log_identity_warning(item, state, exc)
+        composer = self._require_common_composer(self._wait_composer(page, 10))
+        root, _ = composer
+        media = self._attach_media(page, item, root, require_dialog=True)
+        # Identity is mandatory and is read only from the same active dialog.
+        # There is no missing-identity or feed fallback for a common post.
+        identity = self._wait_identity(page, root, attempts=40)
         self._capture_modal(page, state)
         baseline_context = self._arm_baseline(page, item, message, destination, media, identity, "common")
         state["baseline"] = baseline_context["baseline"]
@@ -1115,19 +1162,21 @@ class Publisher:
             self._cancelled(cancel_event, state)
             return self._validate_common(
                 page, item, message, destination, identity, media,
-                allow_next=True, review_state=review_state, allow_identity_fallback=identity_fallback,
-                identity_fallback_token=state.get("identity_fallback_token"),
+                allow_next=True, review_state=review_state,
             )
 
         def final_validator():
             self._cancelled(cancel_event, state)
             return self._validate_common(
                 page, item, message, destination, identity, media,
-                allow_next=False, review_state=review_state, allow_identity_fallback=identity_fallback,
-                identity_fallback_token=state.get("identity_fallback_token"),
+                allow_next=False, review_state=review_state,
             )
 
-        return self._click_and_observe(page, item, state, validator, baseline_context["baseline"], media, destination, int(item.get("confirmation_timeout_ms", 30000)), final_validator=final_validator)
+        return self._click_and_observe(
+            page, item, state, validator, baseline_context["baseline"], media, destination,
+            int(item.get("confirmation_timeout_ms", 30000)), final_validator=final_validator,
+            require_common_dialog=True,
+        )
 
     # Sale/marketplace uses the same final click barrier, but its own form
     # fields and destination. It is implemented below without treating a sale

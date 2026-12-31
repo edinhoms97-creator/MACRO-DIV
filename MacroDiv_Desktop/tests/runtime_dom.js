@@ -163,3 +163,79 @@ document.querySelectorAll = selector => {
 };
 if (context.MacroDiv.findComposer() !== null) throw Error('inline composer was selected behind a visible dialog');
 console.log('DOM_INLINE_BEHIND_DIALOG_PASS');
+
+// No dialog means no composer at all: a feed contenteditable is not a fallback.
+document.querySelectorAll = selector => {
+  if (selector === '[role="dialog"]') return [];
+  if (selector === '[contenteditable="true"],textarea,input[type="text"]') return [background];
+  return [];
+};
+if (context.MacroDiv.findComposer() !== null) throw Error('feed editor became a composer without a dialog');
+if (context.MacroDiv.composerRoot(background) !== null) throw Error('feed editor root escaped the dialog barrier');
+console.log('DOM_FEED_WITHOUT_DIALOG_BLOCKED_PASS');
+
+// A titled dialog must not promote a comment editor as its post composer.
+const commentDialog = new Element('Criar post', 'dialog');
+const commentEditor = new Element('Comentar', 'backgroundEditor');
+commentEditor.closest = selector => {
+  if (selector === '[role="dialog"]') return commentDialog;
+  if (selector.includes('[role="comment"]')) return { role: 'comment' };
+  return null;
+};
+commentDialog.querySelectorAll = selector => {
+  if (selector === '[contenteditable="true"],textarea') return [commentEditor];
+  return [];
+};
+document.querySelectorAll = selector => {
+  if (selector === '[role="dialog"]') return [commentDialog];
+  if (selector === '[contenteditable="true"],textarea,input[type="text"]') return [background, commentEditor];
+  return [];
+};
+if (context.MacroDiv.findComposer() !== null) throw Error('comment editor became a post composer');
+if (context.MacroDiv.composerRoot(commentEditor) !== null) throw Error('comment root escaped the dialog barrier');
+console.log('DOM_COMMENT_EDITOR_BLOCKED_PASS');
+
+// Attachment inputs follow the same active-dialog boundary.
+const fileDialog = new Element('Criar post', 'dialog');
+const fileEditor = new Element('mensagem', 'dialogEditor');
+const filePublish = new Element('Postar', 'publish');
+fileEditor.dialog = fileDialog;
+fileDialog.editor = fileEditor;
+filePublish.dialog = fileDialog;
+fileDialog.publish = filePublish;
+fileDialog.matches = selector => selector === '[role="dialog"]';
+fileDialog.closest = selector => selector === '[role="dialog"]' ? fileDialog : null;
+fileDialog.querySelectorAll = selector => {
+  if (selector === '[contenteditable="true"],textarea') return [fileEditor];
+  if (selector.includes('button,[role="button"]')) return [filePublish];
+  return [];
+};
+fileEditor.closest = selector => selector === '[role="dialog"]' ? fileDialog : null;
+filePublish.closest = selector => {
+  if (selector === '[role="dialog"]') return fileDialog;
+  if (selector.includes('button,a[href]')) return filePublish;
+  return null;
+};
+const makeFileInput = target => {
+  const input = new Element('', 'fileInput');
+  input.type = 'file'; input.accept = 'image/*'; input.disabled = false;
+  input.closest = selector => selector === '[role="dialog"]' ? target : null;
+  input.getAttribute = name => name === 'aria-label' ? '' : null;
+  return input;
+};
+const insideInput = makeFileInput(fileDialog);
+const feedInput = makeFileInput(null);
+document.querySelectorAll = selector => {
+  if (selector === '[role="dialog"]') return [fileDialog];
+  if (selector === '[contenteditable="true"],textarea,input[type="text"]') return [fileEditor];
+  if (selector === 'input[type="file"]') return [insideInput, feedInput];
+  return [];
+};
+const allowedInputs = context.MacroDiv.fileInputs('image', fileDialog, true);
+if (allowedInputs.length !== 1 || allowedInputs[0].input !== insideInput) {
+  throw Error('attachment input escaped the active dialog ' + JSON.stringify(allowedInputs));
+}
+if (context.MacroDiv.fileInputs('image', background, true).length !== 0) {
+  throw Error('feed attachment input was accepted without a dialog');
+}
+console.log('DOM_ATTACHMENT_DIALOG_BOUNDARY_PASS');

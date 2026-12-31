@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import Mock
 
 from macrodiv.automation import Publisher, PublishError
 
@@ -10,8 +11,12 @@ class Element:
         self.value = value
 
     def evaluate(self, expression, argument=None):
+        if 'isActiveComposerRoot' in expression or 'isActiveComposerEditor' in expression or 'isActiveComposerControl' in expression:
+            return self.in_dialog
         if 'isConnected' in expression:
             return True
+        if 'aria-disabled' in expression:
+            return False
         if 'closest' in expression:
             return self.in_dialog
         if 'editorValue' in expression:
@@ -50,7 +55,7 @@ class ModalBarrierTests(unittest.TestCase):
         publisher = Publisher()
         root = Element('root', in_dialog=in_dialog)
         editor = Element('editor', in_dialog=in_dialog)
-        button = Element('button')
+        button = Element('button', in_dialog=in_dialog)
         publisher._composer = lambda page: (root, editor)
         publisher._identity = lambda root: {'authorUrl': 'https://www.facebook.com/perfil'}
         publisher._same_identity = lambda *args: True
@@ -64,14 +69,15 @@ class ModalBarrierTests(unittest.TestCase):
             {'preview_required': False}, allow_next=False,
         )
 
-    def test_inline_composer_does_not_require_a_dialog(self):
-        context = self.validate(0, False)
-        self.assertEqual(context[-1].kind, 'button')
+    def test_inline_composer_is_rejected_without_a_dialog(self):
+        with self.assertRaises(PublishError) as caught:
+            self.validate(0, False)
+        self.assertEqual(caught.exception.reason, 'modal_missing')
 
     def test_inline_composer_rejects_an_unrelated_dialog(self):
         with self.assertRaises(PublishError) as caught:
             self.validate(1, False)
-        self.assertEqual(caught.exception.reason, 'secondary_dialog')
+        self.assertEqual(caught.exception.reason, 'modal_missing')
 
     def test_inline_composer_rejects_an_inert_dialog_with_scoped_metadata(self):
         scoped = {
@@ -80,7 +86,7 @@ class ModalBarrierTests(unittest.TestCase):
         }
         with self.assertRaises(PublishError) as caught:
             self.validate(1, False, scoped=scoped)
-        self.assertEqual(caught.exception.reason, 'secondary_dialog')
+        self.assertEqual(caught.exception.reason, 'modal_missing')
 
     def test_one_dialog_is_allowed_but_zero_or_multiple_are_not(self):
         scoped = {
@@ -113,6 +119,28 @@ class ModalBarrierTests(unittest.TestCase):
         with self.assertRaises(PublishError) as caught:
             self.validate(2, True, scoped=scoped)
         self.assertEqual(caught.exception.reason, 'secondary_dialog')
+
+    def test_closed_dialog_stops_write_before_editor_access(self):
+        publisher = Publisher()
+        root, editor = Mock(), Mock()
+        root.evaluate.return_value = False
+        editor.evaluate.return_value = True
+        publisher._wait_composer = Mock(return_value=(root, editor))
+        publisher._write_editor = Mock()
+        with self.assertRaises(PublishError) as caught:
+            publisher._write_common_message(object(), 'mensagem')
+        self.assertEqual(caught.exception.reason, 'modal_missing')
+        publisher._write_editor.assert_not_called()
+
+    def test_final_click_gate_rejects_a_button_outside_the_dialog(self):
+        publisher = Publisher()
+        root, editor, button = Mock(), Mock(), Mock()
+        root.evaluate.return_value = True
+        editor.evaluate.return_value = True
+        button.evaluate.return_value = False
+        with self.assertRaises(PublishError) as caught:
+            publisher._require_common_click_target((root, editor, button))
+        self.assertEqual(caught.exception.reason, 'modal_changed')
 
 
 if __name__ == '__main__':

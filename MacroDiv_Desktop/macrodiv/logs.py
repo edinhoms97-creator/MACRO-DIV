@@ -294,16 +294,6 @@ class LogManager:
         except FileNotFoundError:
             return ""
 
-    def export(self, format_name: str, destination: str | os.PathLike[str]) -> Path:
-        if format_name not in {"txt", "jsonl"}:
-            raise ValueError("Formato de log inválido.")
-        source = self.txt_path if format_name == "txt" else self.jsonl_path
-        if not source.exists():
-            raise FileNotFoundError("Ainda não há logs para baixar.")
-        target = Path(destination)
-        target.write_bytes(source.read_bytes())
-        return target
-
     def open_folder(self) -> None:
         if os.name == "nt":
             os.startfile(str(self.directory))  # type: ignore[attr-defined]

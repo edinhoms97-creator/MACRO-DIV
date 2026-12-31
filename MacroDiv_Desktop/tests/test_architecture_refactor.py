@@ -20,6 +20,8 @@ class FakeEditor:
         self.fills = []
 
     def evaluate(self, expression, argument=None):
+        if 'isActiveComposerEditor' in expression:
+            return True
         if 'matches' in expression:
             return self.text_field
         if 'editorValue' in expression:
@@ -84,7 +86,7 @@ class ArchitectureRefactorTests(unittest.TestCase):
     def test_publisher_rereads_paragraphs_and_link_before_authorizing_send(self):
         publisher = Publisher()
         editor = FakeEditor(text_field=False)
-        root = object()
+        root = SimpleNamespace(evaluate=lambda *args: True)
         publisher._wait_composer = lambda *args: (root, editor)
         publisher._composer = lambda *args: (root, editor)
         message = 'Primeiro\n\nSegundo https://example.com/a?x=1&y=2'

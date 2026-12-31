@@ -37,10 +37,19 @@ const root = element({
   },
 });
 
+const dialog = root;
+dialog.matches = selector => selector === '[role="dialog"]';
+dialog.closest = selector => selector === '[role="dialog"]' ? dialog : null;
+
 const context = {
   console, URL, Date, Set, Map, Math, JSON, String, Number, Boolean, Array, Object,
   location: { href: 'https://www.facebook.com/groups/1/' },
   document: {},
+  MacroDiv: {
+    activeComposerDialog: () => dialog,
+    findComposer: () => ({ editor, root: dialog }),
+    isActiveComposerEditor: element => element === editor,
+  },
   getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
   IIEvidence: {
     norm: value => String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim().toLowerCase(),
@@ -57,4 +66,16 @@ if (!context.IIFeedReader.identityReady(identity)) throw Error('profile fallback
 if (identity.source !== 'composer_profile_fallback' || !identity.authorUrl.includes('123456')) {
   throw Error('wrong fallback identity ' + JSON.stringify(identity));
 }
+const outsideIdentity = context.IIFeedReader.identity(element());
+if (!outsideIdentity.diagnostic || outsideIdentity.diagnostic.reason !== 'dialog_missing') {
+  throw Error('identity escaped the active dialog ' + JSON.stringify(outsideIdentity));
+}
+context.MacroDiv.findComposer = () => null;
+const unvalidatedIdentity = context.IIFeedReader.identity(root);
+if (!unvalidatedIdentity.diagnostic || unvalidatedIdentity.diagnostic.reason !== 'editor_missing') {
+  throw Error('identity bypassed the validated composer ' + JSON.stringify(unvalidatedIdentity));
+}
+context.MacroDiv.findComposer = () => ({ editor, root: dialog });
 console.log('IDENTITY_DIALOG_FALLBACK_PASS');
+console.log('IDENTITY_OUTSIDE_DIALOG_BLOCKED_PASS');
+console.log('IDENTITY_VALIDATED_EDITOR_REQUIRED_PASS');

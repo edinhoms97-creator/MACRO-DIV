@@ -1,7 +1,7 @@
 /* Visible Facebook feedback for the feed monitor. The modal catalog records its own explicit submissionId confirmation separately. */
 (() => {
   'use strict';
-  const runtimeVersion = 'identity-fallback-v1';
+  const runtimeVersion = 'identity-active-dialog-v2';
   const norm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
   const visible = el => !!el?.isConnected && !!el.getClientRects().length && !el.closest('[hidden], [aria-hidden="true"]') && getComputedStyle(el).visibility !== 'hidden';
   const textOf = el => (el.innerText || '').replace(/\s+/g, ' ').trim();
@@ -65,7 +65,7 @@
   function identityReady(value) {
     return globalThis.IIFeedReader?.identityReady(value) || false;
   }
-  function createMonitor({message,destination,composerOpen,authorUrl,authorName,authorAvatar,authorAvatars,source,diagnostic:identityDiagnostic,requireIdentity=false,allowMissingIdentity=false,ignoreTexts=[],resumeContext=null,expectedPhotos=0,expectedVideos=0}) {
+  function createMonitor({message,destination,kind,composerOpen,authorUrl,authorName,authorAvatar,authorAvatars,source,diagnostic:identityDiagnostic,requireIdentity=false,ignoreTexts=[],resumeContext=null,expectedPhotos=0,expectedVideos=0}) {
     const rules=globalThis.IIVerification,reader=globalThis.IIFeedReader;
     if(!rules || !reader)throw Error('Atualização incompleta: copie também verification.js e feed-reader.js e recarregue a extensão.');
     const startedAt=resumeContext?.submittedAt || Date.now();
@@ -74,10 +74,9 @@
     let beforeNotices=new Set(resumeContext?.beforeNotices || []),baseline=resumeContext?.baseline || null;
     let armed=false,observer,dirty=true,lastSample=0,report=null,lastReason='not_submitted',best=null;
     const ready=requireIdentity?(reader.identityReady?reader.identityReady(identity):!!(identity.authorUrl || (identity.authorName && identity.authorAvatar))):true;
-    // The opener may proceed with an explicit, logged identity fallback only
-    // when the active composer is ready. Keep requireIdentity true in the
-    // confirmation rules: without a verified author the result stays incerto.
-    if(requireIdentity && !ready && !allowMissingIdentity)throw Error('Autor não identificado antes do envio. Nenhuma publicação foi acionada.');
+    // Common posts require a verified author in the active composer. There is
+    // no missing-identity fallback that could authorize a publication.
+    if(requireIdentity && !ready)throw Error('Autor não identificado antes do envio. Nenhuma publicação foi acionada.');
     const scan=()=>reader.read({message,destination,...identity,startedAt,baselineNodes:oldNodes,requireIdentity});
     function captureBaseline() {
       beforeNotices=new Set(candidates().map(textOf).filter(value=>classify(value,true)));
@@ -85,7 +84,7 @@
       baseline={matchingCount:snapshot.matchingCount,freshMatchingCount:snapshot.freshMatchingCount,complete:snapshot.complete,links:[...new Set(snapshot.rows.map(r=>r.postUrl).filter(Boolean))]};
     }
     function context() {
-      return {schema:1,submittedAt:startedAt,identity,baseline,beforeNotices:[...beforeNotices].slice(0,100),expectedPhotos,expectedVideos};
+      return {schema:1,submittedAt:startedAt,kind:kind || (requireIdentity?'common':'sale'),requireIdentity:!!requireIdentity,identity,baseline,beforeNotices:[...beforeNotices].slice(0,100),expectedPhotos,expectedVideos};
     }
     function readNotice(el) {
       const value=textOf(el);
@@ -165,8 +164,21 @@
   }
   async function recheck({message,destination,verification}) {
     if(!verification || verification.schema!==1 || !verification.baseline || !Number.isFinite(verification.submittedAt))return observation('incerto','Esta tentativa não tem uma comparação anterior ao envio. Não é seguro confirmá-la automaticamente. Nenhum post foi reenviado.');
-    const composerOpen=()=>[...document.querySelectorAll('[role="dialog"] [contenteditable="true"],[role="dialog"] input')].some(visible);
-    const monitor=createMonitor({message,destination,composerOpen,resumeContext:verification,expectedPhotos:verification.expectedPhotos || 0,expectedVideos:verification.expectedVideos || 0});
+    const savedIdentity=verification.identity || {};
+    const hasIdentity=!!(savedIdentity.authorUrl || (savedIdentity.authorName && savedIdentity.authorAvatar));
+    const common=verification.kind==='common' || verification.requireIdentity===true || hasIdentity;
+    const sale=verification.kind==='sale' || verification.requireIdentity===false;
+    // Old contexts without a kind/identity requirement are not safe to guess.
+    if(!common && !sale)return observation('incerto','O contexto da publicação não informa uma regra segura de identidade. A confirmação manual é necessária; nenhum post foi reenviado.');
+    const kind=common?'common':'sale';
+    const requireIdentity=common || verification.requireIdentity===true;
+    const composerOpen=()=>{
+      const api=globalThis.MacroDiv;
+      const finder=kind==='sale'?api?.findSaleRoot:api?.findComposer;
+      // Unknown composer state must not become evidence that the editor closed.
+      return typeof finder==='function'?!!finder.call(api):true;
+    };
+    const monitor=createMonitor({message,destination,kind,composerOpen,resumeContext:verification,requireIdentity,expectedPhotos:verification.expectedPhotos || 0,expectedVideos:verification.expectedVideos || 0});
     monitor.arm();return monitor.wait(8000);
   }
   globalThis.IIEvidence={runtimeVersion,norm,visible,textOf,classify,preflight,observation,createMonitor,composerIdentity,identityReady,recheck};

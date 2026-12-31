@@ -63,13 +63,20 @@
   function identity(root) {
     const diagnostic={version,reader:'composer_header_v4',editorFound:false,headerElements:0,profileLinks:0,avatarElements:0,audienceLabels:0,candidateNames:[],reason:'editor_missing'};
     const unavailable=reason=>({source:'unavailable',ambiguous:reason==='ambiguous_author',diagnostic:{...diagnostic,reason}});
-    if(!root)return unavailable('editor_missing');
-    const editors=q(root,'[contenteditable="true"],textarea,input[type="text"]').filter(shown);
-    const editor=editors.find(element=>{
-      const description=[element.getAttribute('aria-label'),element.getAttribute('placeholder'),element.getAttribute('title'),text(element)].filter(Boolean).join(' ');
-      return /escreva algo|write something|no que voce esta pensando|what's on your mind|mensagem|descricao|description/i.test(n(description));
-    }) || editors.find(element=>element.matches('[contenteditable="true"][role="textbox"]')) || editors[0];
-    if(!editor)return unavailable('editor_missing');
+    if(!root)return unavailable('dialog_missing');
+    const dialog=root.matches?.('[role="dialog"]')?root:root.closest?.('[role="dialog"]');
+    const active=globalThis.MacroDiv?.activeComposerDialog?.();
+    // Identity is composer evidence, never feed/comment evidence. Fail closed
+    // when the caller did not provide the exact active Criar post dialog.
+    if(!dialog || active!==dialog)return unavailable('dialog_missing');
+    root=dialog;
+    const api=globalThis.MacroDiv;
+    const composer=api?.findComposer?.();
+    const editor=composer?.editor;
+    // Use the same validated editor as Python. A second, broader DOM scan here
+    // could read a comment/caption field and associate its header incorrectly.
+    if(!composer || composer.root!==dialog || !editor)return unavailable('editor_missing');
+    if(typeof api.isActiveComposerEditor==='function' && !api.isActiveComposerEditor(editor))return unavailable('editor_missing');
     diagnostic.editorFound=true;
     const ordered=q(root,'*');
     // Author content precedes the textbox in DOM order. No fixed pixels, CDN dimensions,

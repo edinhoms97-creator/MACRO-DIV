@@ -32,7 +32,7 @@ function contextFor(main, dialogs, controls, editors) {
   return context;
 }
 function age(context) {
-  vm.runInContext('globalThis.__macroDivPageReadiness.since -= 600', context);
+  vm.runInContext('if (globalThis.__macroDivPageReadiness) globalThis.__macroDivPageReadiness.since -= 600', context);
 }
 
 let main = element('Grupo', { querySelectorAll: () => [], querySelector: () => null });
@@ -56,4 +56,32 @@ context = contextFor(null, [dialog], [], [editor]);
 if (context.ready({ mode: 'composer' }) !== false) throw Error('dialog first snapshot should be pending');
 age(context);
 if (context.ready({ mode: 'composer' }) !== true) throw Error('active dialog composer was not accepted');
+
+// A long message must not hide an explicit accessible dialog title.
+const labelledDialog = element('x'.repeat(220), {
+  querySelectorAll: () => [], querySelector: () => null,
+  getAttribute: name => name === 'aria-label' ? 'Criar post' : null,
+});
+const labelledEditor = element('texto', { closest: selector => selector === '[role="dialog"]' ? labelledDialog : null });
+context = contextFor(null, [labelledDialog], [], [labelledEditor]);
+if (context.ready({ mode: 'composer' }) !== false) throw Error('labelled dialog first snapshot should be pending');
+age(context);
+if (context.ready({ mode: 'composer' }) !== true) throw Error('explicit dialog title was hidden by long content');
+
+// A feed editor is not a composer-ready signal, even without any dialog.
+main = element('Grupo', { querySelectorAll: () => [], querySelector: () => null });
+const inlineEditor = element('Escreva algo');
+context = contextFor(main, [], [], [inlineEditor]);
+age(context);
+if (context.ready({ mode: 'composer' }) !== false) throw Error('inline feed editor was accepted as ready');
+
+// A comment inside a titled dialog must not satisfy the composer barrier.
+const commentDialog = element('Criar post', { querySelectorAll: () => [], querySelector: () => null });
+const commentEditor = element('Comentar', {
+  closest: selector => selector === '[role="dialog"]' ? commentDialog :
+    selector.includes('[role="comment"]') ? { role: 'comment' } : null,
+});
+context = contextFor(null, [commentDialog], [], [commentEditor]);
+age(context);
+if (context.ready({ mode: 'composer' }) !== false) throw Error('comment editor was accepted as ready');
 console.log('READINESS_DOM_PASS');

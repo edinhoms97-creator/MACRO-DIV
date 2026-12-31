@@ -41,10 +41,6 @@
     toast(`${successMessage} ${saved.path}`, 'success');
     return saved;
   }
-  async function downloadLog(format) {
-    try { return saveFeedback(await invoke('download_log', format), 'Log salvo em', 'Download cancelado.'); }
-    catch (error) { toast(logError(error), 'error'); return null; }
-  }
   async function openLogs() {
     try { const result = unwrap(await invoke('open_log_folder')); toast(`Pasta aberta: ${result.path}`, 'success'); return result; }
     catch (error) { toast(logError(error), 'error'); return null; }
@@ -60,8 +56,7 @@
   }
 
   function bind() {
-    on('btn-download-txt', 'click', () => downloadLog('txt')); on('btn-download-jsonl', 'click', () => downloadLog('jsonl'));
-    on('btn-open-logs-folder', 'click', openLogs); on('btn-refresh-logs', 'click', refreshLogs); on('btn-download-report', 'click', exportReport);
+    on('btn-open-logs-folder', 'click', openLogs); on('btn-refresh-logs', 'click', refreshLogs);
     on('select-log-status', 'change', event => { state.logFilters.status = event.target.value; refreshLogs(); });
     on('input-search-logs', 'input', event => { state.logFilters.query = event.target.value; refreshLogs(); });
     on('tbody-logs', 'click', showLogDetail);
@@ -70,5 +65,5 @@
     if (modal) modal.addEventListener('click', event => { if (event.target === modal) UI.closeLogDetail(); });
   }
 
-  UI.screens.logs = { bind, refresh: refreshLogs, downloadLog, openLogs, exportReport, renderReport, showLogDetail };
+  UI.screens.logs = { bind, refresh: refreshLogs, openLogs, exportReport, renderReport, showLogDetail };
 })();

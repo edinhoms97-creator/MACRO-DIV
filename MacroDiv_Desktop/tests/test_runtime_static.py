@@ -25,7 +25,7 @@ class RuntimeContractTests(unittest.TestCase):
             self.assertIn(f'<script src="{name}"></script>', html)
         self.assertNotIn('type="module"', html)
 
-    def test_brand_uses_new_macro_asset_and_desktop_api_url(self):
+    def test_brand_uses_official_macro_asset_and_desktop_api_url(self):
         css = (ROOT / 'ui' / 'compat.css').read_text(encoding='utf-8')
         match = re.search(r'#brand-image\s*\{([^}]*)\}', css)
         self.assertIsNotNone(match)
@@ -42,6 +42,24 @@ class RuntimeContractTests(unittest.TestCase):
             {path.name for path in (ROOT / 'ui' / 'assets').iterdir() if path.is_file()},
             {'Macro.jpg', 'app-icon.ico', 'icon-16.png', 'icon-32.png', 'icon-48.png', 'icon-128.png', 'pix-doacao.png'},
         )
+        self.assertEqual(
+            hashlib.sha256((ROOT / 'ui' / 'assets' / 'Macro.jpg').read_bytes()).hexdigest(),
+            'a827dd93fcf1c4d8227d156266ca7561af86c25f44d7c1fa00810f13d2823a6d',
+        )
+
+    def test_logs_screen_has_no_download_controls_or_handlers(self):
+        html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')
+        logs_js = (ROOT / 'ui' / 'screens' / 'logs.js').read_text(encoding='utf-8')
+        desktop = (ROOT / 'macrodiv' / 'desktop.py').read_text(encoding='utf-8')
+        for element_id in ('btn-download-txt', 'btn-download-jsonl', 'btn-download-report'):
+            self.assertNotIn(f'id="{element_id}"', html)
+            self.assertNotIn(element_id, logs_js)
+        self.assertNotIn('downloadLog', logs_js)
+        self.assertNotIn('download_log', logs_js)
+        self.assertNotIn('def download_log', desktop)
+        self.assertIn('def export_report', desktop)
+        self.assertIn('exportReport', logs_js)
+        self.assertIn('btn-export-queue-log', html)
 
     def test_official_stylesheet_base_is_preserved_without_legacy_theme(self):
         css = (ROOT / 'ui' / 'styles.css').read_text(encoding='utf-8')

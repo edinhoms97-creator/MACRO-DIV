@@ -35,6 +35,9 @@ jobs:
         run: |
           cd MacroDiv_Desktop
           python -m unittest discover -s tests -v
+          node tests/runtime_dom.js
+          node tests/runtime_identity.js
+          node tests/runtime_readiness.js
           node tests/runtime_smoke.js
           node tests/runtime_rules.js
           node tests/collector_filters.js
