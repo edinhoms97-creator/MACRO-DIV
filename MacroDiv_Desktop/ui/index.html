@@ -6,6 +6,7 @@
   <title>Macro Divulgações Desktop</title>
   <link rel="icon" href="assets/icon-32.png" />
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="compat.css" />
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -13,7 +14,7 @@
     <header id="titlebar" class="titlebar">
       <div class="titlebar-left">
         <span class="titlebar-title">MACRO DIVULGAÇÕES DESKTOP</span>
-        <div id="connection-pill" class="status-pill status-pill--neutral">
+        <div id="connection-pill" class="status-pill status-pill--offline">
           <span class="status-dot"></span>
           <span>Chromium não conectado</span>
         </div>
@@ -35,9 +36,9 @@
     <div class="app-body">
       <!-- Fixed Left Sidebar -->
       <aside id="sidebar" class="sidebar">
-        <div class="sidebar-brand brand">
+        <div class="sidebar-brand">
           <div class="brand-logo">
-            <img src="assets/Macro.jpg" alt="Macro Divulgações" class="brand-image" />
+            <img id="brand-image" src="assets/Macro.jpg" alt="Macro Divulgações" class="brand-image" />
           </div>
           <div class="brand-text">
             <span class="brand-name">Macro Divulgações</span>
@@ -107,7 +108,7 @@
             <div class="card" id="card-fb-connection">
               <div class="card-header card-header--between">
                 <h2 class="card-title">Conexão com o Facebook</h2>
-                <span id="browserMode" class="badge badge--neutral">CDP</span>
+                <span id="browserMode" class="badge badge--neutral">DESCONECTADO</span>
               </div>
               <div class="form-row form-row--connection">
                 <div class="field field--md">
@@ -118,7 +119,7 @@
                     <option value="cookies">Sessão via Cookies JSON</option>
                   </select>
                 </div>
-                <div class="field field--grow" id="cdpUrlField">
+                <div class="field field--grow hidden" id="cdpUrlField">
                   <label class="field-label" for="conn-cdp-url">URL do CDP</label>
                   <input id="conn-cdp-url" type="text" class="input" value="http://127.0.0.1:9222" spellcheck="false" />
                 </div>
@@ -128,11 +129,11 @@
                 </div>
                 <div class="field field--grow" id="profileField">
                   <label class="field-label" for="conn-profile-dir">Pasta do perfil</label>
-                  <input id="conn-profile-dir" type="text" class="input" placeholder="C:\Users\Seu\AppData\Local\Google\Chrome\User Data" />
+                  <input id="conn-profile-dir" type="text" class="input" placeholder="Caminho do perfil do Chrome" />
                 </div>
                 <div class="field field--sm" id="chromePathField">
                   <label class="field-label" for="conn-chrome-exe">Executável do Chrome</label>
-                  <input id="conn-chrome-exe" type="text" class="input" placeholder="C:\Program Files\Google\Chrome\Application\chrome.exe" />
+                  <input id="conn-chrome-exe" type="text" class="input" placeholder="Caminho do executável do Chrome" />
                 </div>
                 <div class="field field--actions">
                   <button type="button" id="btn-fb-connect" class="btn btn--primary">Conectar / iniciar</button>
@@ -255,11 +256,11 @@
             <div class="card hidden" id="listingCard">
               <div class="card-header"><h2 class="card-title">Dados do anúncio</h2></div>
               <div class="form-grid">
-                <label class="field wide">Título<input id="saleTitle" maxlength="100" placeholder="Ex.: Bicicleta aro 29" /></label>
-                <label class="field">Preço<input id="salePrice" inputmode="decimal" placeholder="850,00" /></label>
+                <label class="field wide">Título<input id="saleTitle" maxlength="100" placeholder="Título do item" /></label>
+                <label class="field">Preço<input id="salePrice" inputmode="decimal" placeholder="Valor do item" /></label>
                 <label class="field">Estado<select id="saleCondition" class="input select"><option value="good">Usado — boas condições</option><option value="new">Novo</option><option value="like_new">Usado — como novo</option><option value="fair">Usado — razonable</option></select></label>
-                <label class="field wide">Categoria<input id="saleCategory" list="categorySuggestions" placeholder="Ex.: Bicicletas" /><datalist id="categorySuggestions"><option value="Bicicletas"></option><option value="Ferramentas"></option><option value="Móveis"></option><option value="Diversos"></option></datalist></label>
-                <label class="field wide">Localização<input id="saleLocation" list="citySuggestions" placeholder="Digite a cidade e selecione a UF" /><datalist id="citySuggestions"></datalist></label>
+                <label class="field wide">Categoria<input id="saleCategory" list="categorySuggestions" placeholder="Categoria do item" /><datalist id="categorySuggestions"></datalist></label>
+                <label class="field wide">Localização<input id="saleLocation" list="citySuggestions" placeholder="Cidade e UF" /><datalist id="citySuggestions"></datalist></label>
               </div>
               <fieldset class="preferences"><legend>Preferências de encontro</legend><label><input type="checkbox" id="salePublic" /> Encontro público</label><label><input type="checkbox" id="salePickup" /> Retirada</label><label><input type="checkbox" id="saleDelivery" /> Entrega</label></fieldset>
             </div>
@@ -494,7 +495,7 @@
               </button>
               <div class="accordion-body" id="manual-links-body" hidden>
                 <label class="field-label" for="textarea-manual-links">Cole um link de grupo do Facebook por linha</label>
-                <textarea id="textarea-manual-links" class="textarea mono-textarea" rows="3" placeholder="https://www.facebook.com/groups/exemplo1&#10;https://www.facebook.com/groups/exemplo2"></textarea>
+                <textarea id="textarea-manual-links" class="textarea mono-textarea" rows="3" placeholder="Um link HTTPS de grupo por linha"></textarea>
                 <div class="accordion-actions">
                   <button type="button" id="btn-add-manual-links" class="btn btn--primary btn--sm">Adicionar links à seleção</button>
                 </div>
@@ -530,7 +531,7 @@
               </div>
 
               <label class="field-label" for="textarea-cookies-json">JSON dos cookies</label>
-              <textarea id="textarea-cookies-json" class="textarea mono-textarea" rows="9" spellcheck="false" placeholder='[{"domain":".facebook.com","name":"...","value":"..."}]'></textarea>
+              <textarea id="textarea-cookies-json" class="textarea mono-textarea" rows="9" spellcheck="false" placeholder="Cole aqui o array JSON exportado do Chrome"></textarea>
               <p class="helper-text">Insira o array JSON no formato padrão extraído pelo Chrome. Nenhum valor é preenchido automaticamente.</p>
               <p id="cookieStatus" class="inline-status" role="status"></p>
             </div>
@@ -711,8 +712,7 @@
                   <p class="card-subtitle">Configuração CDP para conexão remota</p>
                 </div>
 
-                <pre id="cdp-command-block" class="code-block">chrome.exe --remote-debugging-port=9222
---user-data-dir="C:\MacroPerfil"</pre>
+                <pre id="cdp-command-block" class="code-block"></pre>
 
                 <div class="cdp-actions">
                   <button type="button" id="btn-copy-cdp" class="btn btn--secondary btn--sm">
@@ -723,7 +723,7 @@
 
                 <ul class="checklist">
                   <li><span class="check-icon">✓</span> Porta padrão: 9222</li>
-                  <li><span class="check-icon">✓</span> Perfil de usuário persistente ativo</li>
+                  <li><span class="check-icon">✓</span> Use um perfil persistente no modo launch</li>
                   <li><span class="check-icon">✓</span> Mantenha o navegador aberto durante os envios</li>
                 </ul>
               </div>
@@ -737,8 +737,8 @@
               </div>
 
               <div class="pix-box">
-                <div class="qr-wrapper" aria-label="QR Code PIX">
-                  <img src="assets/pix-doacao.png" alt="QR Code PIX" class="pix-qr" />
+                <div class="qr-wrapper" aria-label="QR Code de apoio ao projeto">
+                  <img src="assets/pix-doacao.png" alt="QR Code de apoio ao projeto" class="pix-qr" />
                 </div>
 
                 <div class="pix-details">
@@ -782,7 +782,7 @@
   </div>
 
   <!-- Toast Container -->
-  <div id="toast-container" class="toast-container" aria-live="polite"><div id="toast" class="toast" role="status"></div></div>
+  <div id="toast-container" class="toast-container" aria-live="polite"><div id="toast" class="toast desktop-toast" role="status"></div></div>
 
   <script src="core.js"></script>
   <script src="screens/publish.js"></script>

@@ -53,9 +53,9 @@
     const element = $('toast');
     if (!element) return;
     element.textContent = message;
-    element.className = `toast show ${type}`;
+    element.className = `toast desktop-toast show ${type}`;
     clearTimeout(timers.toast);
-    timers.toast = setTimeout(() => { element.className = 'toast'; }, 4500);
+    timers.toast = setTimeout(() => { element.className = 'toast desktop-toast'; }, 4500);
   }
   function status(id, message, type = '') {
     const element = $(id);
@@ -137,10 +137,22 @@
     }
     toast('Conteúdo copiado.', 'success');
   }
+  async function applyBrandAsset() {
+    const image = $('brand-image');
+    if (!image) return;
+    try {
+      // DesktopAPI resolves this through resource_path()/_MEIPASS. The relative
+      // src in index.html remains a fallback for a plain file:// preview.
+      const result = unwrap(await invoke('get_brand_asset_url'));
+      if (result.url) image.src = result.url;
+    } catch (_) {
+      // A lightweight preview without pywebview keeps the packaged relative asset.
+    }
+  }
 
   window.MacroDivUI = {
     state, timers, titles, VIEW_ALIASES, $, api, invoke, unwrap, escapeHtml, canonicalGroupUrl,
     toast, status, formatBytes, formatDate, statusLabel, switchView, screens: {},
-    openLogDetail, closeLogDetail, windowControl, copyText,
+    openLogDetail, closeLogDetail, windowControl, copyText, applyBrandAsset,
   };
 })();

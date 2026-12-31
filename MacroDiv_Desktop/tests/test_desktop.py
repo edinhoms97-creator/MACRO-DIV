@@ -69,6 +69,18 @@ class DesktopEntrypointTests(unittest.TestCase):
 
 
 class DesktopApiTests(unittest.TestCase):
+    def test_brand_asset_url_uses_the_packaged_asset_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            asset_dir = Path(directory)
+            brand = asset_dir / 'ui' / 'assets' / 'Macro.jpg'
+            brand.parent.mkdir(parents=True)
+            brand.write_bytes(b'brand')
+            api = DesktopAPI(data_dir=directory, asset_dir=asset_dir, defer_startup=True)
+            result = api.get_brand_asset_url()
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['url'], brand.resolve().as_uri())
+            api.close()
+
     def test_state_and_media_roundtrip_without_browser(self):
         with tempfile.TemporaryDirectory() as directory:
             api = DesktopAPI(data_dir=directory, asset_dir=Path(__file__).resolve().parents[1])

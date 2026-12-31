@@ -113,10 +113,12 @@
   }
   function updateCdpCommand() {
     const block = $('cdp-command-block'); if (!block) return;
-    const executable = $('conn-chrome-exe').value.trim() || 'chrome.exe';
-    const profile = $('conn-profile-dir').value.trim() || 'Caminho_do_perfil';
+    const executable = $('conn-chrome-exe').value.trim();
+    const profile = $('conn-profile-dir').value.trim();
     const port = $('conn-cdp-port').value || '9222';
-    block.textContent = `${executable} --remote-debugging-port=${port}\n--user-data-dir="${profile}"`;
+    block.textContent = executable && profile
+      ? `${executable} --remote-debugging-port=${port}\n--user-data-dir="${profile}"`
+      : 'Informe o executável e a pasta do perfil para gerar o comando.';
   }
 
   function scheduleSave() {
@@ -361,7 +363,7 @@
   }
   function renderConnection() {
     const browser = state.browser || {}, online = !!browser.connected, pill = $('connection-pill');
-    pill.classList.toggle('online', online); pill.classList.toggle('status-pill--success', online); pill.classList.toggle('status-pill--neutral', !online);
+    pill.classList.toggle('status-pill--success', online); pill.classList.toggle('status-pill--offline', !online);
     const labels = pill.querySelectorAll('span'); if (labels.length) labels[labels.length - 1].textContent = online ? `Chromium conectado · ${browser.mode === 'launch' ? 'perfil persistente' : browser.mode === 'attach' ? 'CDP' : 'cookies'}` : 'Chromium não conectado';
     $('browserMode').textContent = browser.mode ? browser.mode.toUpperCase() : 'DESCONECTADO';
     $('sidebar-conn-text').textContent = online ? 'Status: Conectado' : 'Status: Desconectado';

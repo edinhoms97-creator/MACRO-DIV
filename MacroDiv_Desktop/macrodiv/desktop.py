@@ -47,6 +47,16 @@ class DesktopAPI:
         self._browser_operation: dict[str, Any] = {"running": False, "message": "Não conectado", "error": None}
         self._operation_thread: threading.Thread | None = None
 
+    def get_brand_asset_url(self) -> dict[str, Any]:
+        """Return the packaged brand as a file URI for the local file:// UI."""
+        try:
+            path = (self._asset_dir / "ui" / "assets" / "Macro.jpg").resolve()
+            if not path.is_file():
+                raise FileNotFoundError(f"Brand asset is missing: {path}")
+            return {"ok": True, "url": path.as_uri()}
+        except Exception as exc:
+            return self._error(exc)
+
     def _ensure_browser(self) -> BrowserService:
         with self._browser_lock:
             if self.browser is None:
