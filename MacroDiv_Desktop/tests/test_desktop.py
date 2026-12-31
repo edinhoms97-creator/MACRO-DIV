@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -34,6 +35,37 @@ class DesktopEntrypointTests(unittest.TestCase):
         self.assertNotIn('http://', captured['url'])
         self.assertFalse(captured['http_server'])
         self.assertIs(captured['js_api'], fake_api)
+
+    def test_loaded_event_defers_recovery_until_ui_loads(self):
+        class EventHook:
+            def __init__(self):
+                self.callback = None
+
+            def __iadd__(self, callback):
+                self.callback = callback
+                return self
+
+            def fire(self):
+                self.callback()
+
+        loaded = EventHook()
+        window = types.SimpleNamespace(events=types.SimpleNamespace(loaded=loaded))
+        fake_webview = types.ModuleType('webview')
+        fake_webview.create_window = lambda *args, **kwargs: window
+        fake_webview.start = lambda **kwargs: None
+        finished = threading.Event()
+        fake_api = types.SimpleNamespace(
+            close=lambda: None,
+            finish_startup=Mock(side_effect=lambda: finished.set() or {'ok': True}),
+        )
+        with patch.dict(sys.modules, {'webview': fake_webview}), \
+             patch('macrodiv.desktop.DesktopAPI', return_value=fake_api), \
+             patch('atexit.register'):
+            main.main()
+            fake_api.finish_startup.assert_not_called()
+            loaded.fire()
+            self.assertTrue(finished.wait(2), 'deferred startup was not triggered')
+        fake_api.finish_startup.assert_called_once_with()
 
 
 class DesktopApiTests(unittest.TestCase):

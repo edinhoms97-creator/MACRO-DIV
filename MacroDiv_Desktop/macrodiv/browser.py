@@ -6,12 +6,15 @@ No local HTTP server is created by this module.
 """
 from __future__ import annotations
 
+import copy
 import queue as queue_module
 import threading
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlsplit
 
-from .urls import group_base_url, same_group
+from .storage import DEFAULT_CHROME_PATH
+from .urls import MARKETPLACE_URL, group_base_url, same_group, same_marketplace_create
 
 
 class BrowserError(RuntimeError):
@@ -42,6 +45,7 @@ class BrowserService:
         self._profile_dir = None
         self._controlled: dict[str, Any] = {}
         self._tool_pages: dict[str, Any] = {}
+        self._applied_cookies: list[dict[str, Any]] | None = None
         self._status_lock = threading.RLock()
         self._last_error = ""
         self._snapshot: dict[str, Any] = {
@@ -61,6 +65,30 @@ class BrowserService:
     @property
     def browser(self):
         return self._browser
+
+    @staticmethod
+    def _navigation_matches(url: str, prefix: str | None) -> bool:
+        """Match canonical destinations, not a prefix of a user-controlled URL."""
+        if not prefix:
+            return True
+        try:
+            actual = urlsplit(url)
+            expected = urlsplit(prefix)
+            if (actual.scheme, actual.hostname, actual.port) != (expected.scheme, expected.hostname, expected.port):
+                return False
+            if actual.username or actual.password or expected.username or expected.password:
+                return False
+            if actual.path.rstrip("/") != expected.path.rstrip("/"):
+                return False
+            if not expected.query:
+                return True
+            actual_query = parse_qs(actual.query, keep_blank_values=True)
+            expected_query = parse_qs(expected.query, keep_blank_values=True)
+            # Facebook may add tracking/ref parameters. The requested query
+            # values must remain identical; an old or different q is rejected.
+            return all(actual_query.get(key) == values for key, values in expected_query.items())
+        except ValueError:
+            return False
 
     def _loop(self) -> None:
         try:
@@ -140,9 +168,8 @@ class BrowserService:
             kwargs: dict[str, Any] = {
                 "headless": False, "args": args, "viewport": {"width": 1280, "height": 900},
             }
-            executable = str(config.get("chrome_path") or "").strip()
-            if executable:
-                kwargs["executable_path"] = executable
+            executable = str(config.get("chrome_path") or DEFAULT_CHROME_PATH).strip() or DEFAULT_CHROME_PATH
+            kwargs["executable_path"] = executable
             service._context = service._playwright.chromium.launch_persistent_context(
                 str(profile), **kwargs,
             )
@@ -154,6 +181,7 @@ class BrowserService:
         service._context.set_default_timeout(35000)
         service._controlled.clear()
         service._tool_pages.clear()
+        service._applied_cookies = None
         service._last_error = ""
         self._refresh_status(service)
         return self._read_status(service)
@@ -204,21 +232,26 @@ class BrowserService:
         """
         context = self._require_context()
         key = key or destination
+        is_marketplace = destination in {"marketplace", MARKETPLACE_URL}
+        navigation_destination = MARKETPLACE_URL if destination == "marketplace" else destination
+        if not is_marketplace and not group_base_url(destination):
+            raise ValueError("Destino de grupo inválido.")
         mapped = self._controlled.get(key)
         if mapped is not None and not mapped.is_closed():
-            if destination == "marketplace":
-                if "/marketplace/" in mapped.url:
-                    return mapped
-            elif same_group(mapped.url, destination):
+            matches = same_marketplace_create(mapped.url) if is_marketplace else same_group(mapped.url, destination)
+            if matches and not self._page_not_found(mapped):
                 return mapped
-            else:
-                self._controlled.pop(key, None)
-        if destination == "marketplace":
-            candidates = [page for page in context.pages if not page.is_closed() and "/marketplace/create/item" in page.url]
+            self._controlled.pop(key, None)
+        if is_marketplace:
+            candidates = [
+                page for page in context.pages
+                if not page.is_closed() and same_marketplace_create(page.url) and not self._page_not_found(page)
+            ]
         else:
-            if not group_base_url(destination):
-                raise ValueError("Destino de grupo inválido.")
-            candidates = [page for page in context.pages if not page.is_closed() and same_group(page.url, destination)]
+            candidates = [
+                page for page in context.pages
+                if not page.is_closed() and same_group(page.url, destination) and not self._page_not_found(page)
+            ]
         if len(candidates) == 1:
             page = candidates[0]
         elif len(candidates) > 1:
@@ -227,27 +260,97 @@ class BrowserService:
             return None
         else:
             page = context.new_page()
-            page.goto(destination, wait_until="domcontentloaded", timeout=60000)
+            response = page.goto(navigation_destination, wait_until="domcontentloaded", timeout=60000)
+            if self._response_failed(response) or self._page_not_found(page):
+                raise BrowserError(f"A navegação para o destino {navigation_destination} abriu uma página de erro.")
+            valid_destination = same_marketplace_create(page.url) if is_marketplace else same_group(page.url, destination)
+            if not valid_destination:
+                raise BrowserError("O Facebook não abriu o destino exato solicitado; nenhum envio foi autorizado.")
         self._controlled[key] = page
         return page
 
-    def tool_page(self, key: str, url: str, prefix: str | None = None) -> Any:
-        """Open/reuse a read-only tool tab in the same authenticated context."""
+    @staticmethod
+    def _page_not_found(page: Any) -> bool:
+        """Identify only explicit navigation errors, not a Facebook login page."""
+        try:
+            current = str(page.url or "").lower()
+            if current.startswith(("about:blank", "chrome-error://")):
+                return True
+            if any(token in current for token in ("/not-found", "/notfound", "/404", "page-not-found")):
+                return True
+            title = str(page.title() or "").lower()
+            return any(token in title for token in ("not found", "página não encontrada", "pagina nao encontrada", "page not found"))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _response_failed(response: Any) -> bool:
+        try:
+            status = getattr(response, "status", None)
+            return isinstance(status, int) and status >= 400
+        except Exception:
+            return False
+
+    def _goto_tool_page(self, page: Any, url: str, fallback_urls: list[str] | None = None) -> Any:
+        candidates = list(dict.fromkeys([url, *(fallback_urls or [])]))
+        last_error: BaseException | None = None
+        for candidate in candidates:
+            try:
+                response = page.goto(candidate, wait_until="domcontentloaded", timeout=60000)
+                final_url = str(getattr(page, "url", "") or "")
+                if self._response_failed(response) or self._page_not_found(page):
+                    last_error = BrowserError(f"A navegação para {candidate} abriu uma página de erro.")
+                    continue
+                # Never accept the previous tab after a failed navigation. A
+                # successful response must be on Facebook, not a truncated or
+                # malformed external URL.
+                if not final_url.lower().startswith(("https://www.facebook.com/", "https://facebook.com/", "https://m.facebook.com/")):
+                    last_error = BrowserError(f"A navegação para {candidate} não abriu uma página válida do Facebook.")
+                    continue
+                if not self._navigation_matches(final_url, candidate):
+                    last_error = BrowserError(f"A navegação para {candidate} terminou em outro endereço: {final_url}")
+                    continue
+                return page
+            except Exception as exc:
+                # A timeout can leave a usable page, but it is not proof that
+                # the requested URL loaded. Try the explicit fallback instead
+                # of silently returning the old page.
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+        raise BrowserError("Não foi possível abrir a página solicitada.")
+
+    def tool_page(self, key: str, url: str, prefix: str | None = None, fallback_urls: list[str] | None = None) -> Any:
+        """Open/reuse a read-only tool tab in the same authenticated context.
+
+        ``fallback_urls`` is used for Facebook routes that occasionally reject
+        a canonical search URL.  The exact requested URL is always checked so a
+        reused tab cannot silently keep an old query string.
+        """
         context = self._require_context()
         page = self._tool_pages.get(key)
-        if page is not None and not page.is_closed():
-            if prefix is None or page.url.startswith(prefix):
-                return page
-        else:
+        if page is None or page.is_closed():
             page = context.new_page()
             self._tool_pages[key] = page
-        page.goto(url, wait_until="domcontentloaded", timeout=60000)
-        return page
+        if self._navigation_matches(page.url, url) and not self._page_not_found(page):
+            return page
+        return self._goto_tool_page(page, url, fallback_urls)
 
     def apply_cookies(self, cookies: list[dict[str, Any]]) -> int:
         def operation(service: "BrowserService") -> int:
             context = service._require_context()
             context.add_cookies(cookies)
+            service._applied_cookies = copy.deepcopy(cookies)
+            return len(cookies)
+        return self.call(operation, timeout=60)
+
+    def ensure_cookies(self, cookies: list[dict[str, Any]]) -> int:
+        """Inject saved cookies once per connection, before app navigation."""
+        def operation(service: "BrowserService") -> int:
+            context = service._require_context()
+            if service._applied_cookies != cookies:
+                context.add_cookies(cookies)
+                service._applied_cookies = copy.deepcopy(cookies)
             return len(cookies)
         return self.call(operation, timeout=60)
 
@@ -272,6 +375,7 @@ class BrowserService:
             service._browser = None
             service._controlled.clear()
             service._tool_pages.clear()
+            service._applied_cookies = None
             self._refresh_status(service)
 
         try:

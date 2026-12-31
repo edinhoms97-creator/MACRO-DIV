@@ -148,7 +148,8 @@ class Publisher:
             destination = "https://www.facebook.com/marketplace/create/item/"
         elif not group_base_url(destination):
             raise PublishError("destination_invalid", "O link do grupo é inválido.")
-        message = valid_message(item.get("message", item.get("variation", {}).get("text", "")))
+        variation = item.get("variation") if isinstance(item.get("variation"), dict) else {}
+        message = valid_message(item.get("message", variation.get("text", variation.get("message", ""))))
         state["url"] = destination
         page = service.page_for_destination(destination, create=True, key=item.get("submission_id") or destination)
         state["url"] = page.url

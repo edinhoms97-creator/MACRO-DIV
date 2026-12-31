@@ -30,7 +30,13 @@ async function inspectGroupType(expectedUrl) {
     const saleForm = fieldLabels.some(value => /^(titulo|title|o que voce esta vendendo)\??$/.test(value)) && fieldLabels.some(value => /^(preco|price)\b/.test(value));
     const editorVisible = [...root.querySelectorAll('[contenteditable="true"],textarea')].some(element => visible(element) && !element.closest('[role="article"],[role="feed"],[role="comment"],[role="dialog"]'));
     const postableNow = (write || editorVisible) && !selling && !saleForm ? true : selling || saleForm ? false : null;
-    return { members, memberLabel, postableNow };
+    let privacy = null;
+    for (const text of texts) {
+      const normalized = norm(text);
+      if (/\bgrupo privado\b|\bprivate group\b|\bgrupo fechado\b/.test(normalized)) { privacy = 'private'; break; }
+      if (/\bgrupo publico\b|\bpublic group\b|\bgrupo aberto\b/.test(normalized)) { privacy = 'public'; break; }
+    }
+    return { members, memberLabel, postableNow, privacy };
   }
   function result(type, reason, signals = [], basis = 'explicit', extra = {}) {
     const root = document.querySelector('[role="main"],main'); return { schema: 1, type, reason, basis, signals: signals.slice(0, 4).map(signal => String(signal).slice(0, 180)), checkedAt: Date.now(), url: expectedUrl, ...readMetadata(root), ...extra };

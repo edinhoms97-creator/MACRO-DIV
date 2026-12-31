@@ -3,12 +3,12 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const state = {
-    draft: null, settings: null, groups: [], discovery: [], filteredGroups: [],
+    draft: null, settings: null, groups: [], discovery: [], filteredGroups: [], filteredDiscovery: [],
     queue: null, browser: null, cookies: null, selected: new Set(),
     draftMedia: { photos: [], video: null }, extraVariations: [], dirty: false,
     currentView: 'publish', logs: [], groupScan: null, filtersApplied: false,
   };
-  let saveTimer = null, toastTimer = null, cityTimer = null, refreshing = false;
+  let saveTimer = null, settingsSaveTimer = null, toastTimer = null, cityTimer = null, refreshing = false;
 
   const titles = {
     publish: ['Central de publicações', 'Publicações', 'Prepare o conteúdo, escolha os destinos e acompanhe cada envio.'],
@@ -30,6 +30,15 @@
   }
   function escapeHtml(value) {
     return String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+  }
+  function canonicalGroupUrl(value) {
+    try {
+      const url = new URL(String(value || ''));
+      if (!['facebook.com', 'www.facebook.com', 'm.facebook.com'].includes(url.hostname) || url.protocol !== 'https:') return String(value || '');
+      const match = url.pathname.match(/^\/groups\/([^/]+)\/?$/);
+      if (!match || ['feed', 'joins', 'discover', 'search', 'create', 'your_groups', 'notifications', 'groups', 'marketplace'].includes(match[1])) return String(value || '');
+      return `https://www.facebook.com/groups/${match[1]}/`;
+    } catch (_) { return String(value || ''); }
   }
   function toast(message, type = '') {
     const element = $('toast');
@@ -79,15 +88,28 @@
     $('postMode').addEventListener('change', () => { toggleMode(); scheduleSave(); });
     ['message', 'saleTitle', 'salePrice', 'saleCategory', 'saleLocation', 'saleCondition'].forEach(id => $(id).addEventListener('input', () => { state.dirty = true; updatePreview(); scheduleSave(); }));
     ['salePublic', 'salePickup', 'saleDelivery'].forEach(id => $(id).addEventListener('change', scheduleSave));
-    $('includeMedia').addEventListener('change', () => { state.dirty = true; $('settingsIncludeMedia').checked = $('includeMedia').checked; scheduleSave(); });
+    $('includeMedia').addEventListener('change', () => { state.dirty = true; $('settingsIncludeMedia').checked = $('includeMedia').checked; scheduleSave(); scheduleSettingsSave(); });
     $('settingsIncludeMedia').addEventListener('change', () => { $('includeMedia').checked = $('settingsIncludeMedia').checked; state.dirty = true; scheduleSave(); scheduleSettingsSave(); });
     $('draftMedia').addEventListener('change', event => handleDraftMedia([...event.target.files]));
     $('addVariation').addEventListener('click', addVariation);
-    $('delayMin').addEventListener('input', scheduleSettingsSave);
-    $('delayMax').addEventListener('input', scheduleSettingsSave);
+    $('exportMessages').addEventListener('click', exportMessages);
+    $('importMessages').addEventListener('change', importMessages);
+    $('delayMin').addEventListener('input', () => { $('settingsDelayMin').value = $('delayMin').value; scheduleSettingsSave(); });
+    $('delayMax').addEventListener('input', () => { $('settingsDelayMax').value = $('delayMax').value; scheduleSettingsSave(); });
+    ['settingsDelayMin', 'settingsDelayMax'].forEach(id => $(id).addEventListener('input', () => {
+      const publishId = id === 'settingsDelayMin' ? 'delayMin' : 'delayMax';
+      $(publishId).value = $(id).value;
+      scheduleSettingsSave();
+    }));
     $('startQueue').addEventListener('click', startSavedQueue);
     $('addToQueue').addEventListener('click', () => runQueue(false));
     $('stopQueue').addEventListener('click', stopQueue);
+    $('pauseQueue').addEventListener('click', pauseQueue);
+    $('resumeQueue').addEventListener('click', resumeQueue);
+    $('abortQueue').addEventListener('click', abortQueue);
+    $('requeueFailed').addEventListener('click', requeueFailed);
+    $('clearFailed').addEventListener('click', clearFailed);
+    $('clearQueue').addEventListener('click', clearQueue);
     $('exportReport').addEventListener('click', exportReport);
     $('exportReportLogs').addEventListener('click', exportReport);
     $('collectMine').addEventListener('click', () => collectGroups('mine'));
@@ -98,7 +120,11 @@
     $('selectFiltered').addEventListener('click', selectFiltered);
     $('selectAllGroups').addEventListener('click', () => selectMany(state.groups));
     $('clearAllGroups').addEventListener('click', clearSelection);
+    $('selectDiscovery').addEventListener('click', () => selectMany(visibleDiscovery()));
+    $('selectAllDiscovery').addEventListener('click', () => selectMany(state.discovery));
+    $('clearDiscovery').addEventListener('click', clearDiscoverySelection);
     $('useSelectedGroups').addEventListener('click', useSelectedGroups);
+    $('clearGroupResults').addEventListener('click', clearGroupResults);
     $('saveManualUrls').addEventListener('click', saveManualUrls);
     $('groupResults').addEventListener('change', groupSelectionChanged);
     $('discoveryResults').addEventListener('change', groupSelectionChanged);
@@ -111,6 +137,7 @@
     $('openLogs').addEventListener('click', openLogs);
     $('refreshLogs').addEventListener('click', refreshLogs);
     $('saveSettings').addEventListener('click', saveSettings);
+    $('resetData').addEventListener('click', resetData);
     $('copyPix').addEventListener('click', copyPix);
     $('saleLocation').addEventListener('input', suggestCities);
   }
@@ -123,6 +150,10 @@
       state.settings = result.settings || state.settings;
       state.groups = result.groups || [];
       state.discovery = result.discovery || [];
+      if (!state.filtersApplied) {
+        state.filteredGroups = state.groups;
+        state.filteredDiscovery = state.discovery;
+      }
       state.queue = result.queue || state.queue;
       state.browser = result.browser || state.browser;
       state.cookies = result.cookies || state.cookies;
@@ -154,6 +185,10 @@
     $('settingsDelayMax').value = state.settings?.delay_max ?? 105;
     $('delayMin').value = state.settings?.delay_min ?? 45;
     $('delayMax').value = state.settings?.delay_max ?? 105;
+    $('cdpUrl').value = state.settings?.cdp_url || 'http://127.0.0.1:9222';
+    $('cdpPort').value = state.settings?.cdp_port ?? 9222;
+    $('profileDir').value = state.settings?.profile_dir || '';
+    $('chromePath').value = state.settings?.chrome_path || 'C:\\playwright-browsers\\chromium-1260\\chrome-win64\\chrome.exe';
     const listing = draft.listing || {};
     $('saleTitle').value = listing.title || '';
     $('salePrice').value = listing.price || '';
@@ -166,7 +201,7 @@
     state.draftMedia = { photos: first?.photos || [], video: first?.video || null };
     state.extraVariations = variations.filter(item => item.id !== 'draft').map(item => ({ id: item.id, text: item.text || '', photos: item.photos || [], video: item.video || null }));
     if (!first && !state.extraVariations.length && $('message').value) state.draftMedia = { photos: [], video: null };
-    state.selected = new Set(draft.selected_group_urls || []);
+    state.selected = new Set((draft.selected_group_urls || []).map(canonicalGroupUrl).filter(Boolean));
     $('manualUrls').value = [...state.selected].join('\n');
     toggleMode();
     renderVariations();
@@ -205,12 +240,14 @@
     try {
       const result = unwrap(await invoke('save_draft', payload));
       state.draft = result.draft;
+      state.selected = new Set((result.draft.selected_group_urls || []).map(canonicalGroupUrl).filter(Boolean));
       state.dirty = false;
-    } catch (error) { status('browserOperation', error.message, 'error'); }
+      return result;
+    } catch (error) { status('browserOperation', error.message, 'error'); return null; }
   }
   function scheduleSettingsSave() {
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(saveSettings, 500);
+    clearTimeout(settingsSaveTimer);
+    settingsSaveTimer = setTimeout(saveSettings, 500);
   }
   async function saveSettings() {
     try {
@@ -227,6 +264,20 @@
     } catch (error) { status('settingsStatus', error.message, 'error'); }
   }
 
+  async function resetData() {
+    try {
+      const uncertain = (state.queue?.items || []).some(item => item.status === 'incerto' || item.status === 'running');
+      if (!window.confirm('Limpar somente dados temporários e a fila? Perfil, CDP/URL/porta, executável, cookies e preferências serão preservados.')) return;
+      if (uncertain && !window.confirm('A fila contém resultados incertos. Confirme a remoção desses resultados?')) return;
+      const result = unwrap(await invoke('reset_data', true, uncertain, uncertain));
+      state.dirty = false;
+      await refresh(true);
+      status('settingsStatus', 'Dados temporários limpos; configurações, cookies e logs foram preservados.', 'success');
+      toast('Limpeza concluída sem alterar a conexão.', 'success');
+      return result;
+    } catch (error) { status('settingsStatus', error.message, 'error'); toast(error.message, 'error'); }
+  }
+
   function variationsForSave() {
     const first = { id: 'draft', text: $('message').value, photos: state.draftMedia.photos || [], video: state.draftMedia.video || null };
     return [first, ...state.extraVariations].filter(item => String(item.text || '').trim() || (item.photos || []).length || item.video);
@@ -241,7 +292,7 @@
   }
   function selectedUrls() {
     const manual = $('manualUrls').value.split('\n').map(value => value.trim()).filter(Boolean);
-    return [...new Set([...state.selected, ...manual])];
+    return [...new Set([...state.selected, ...manual].map(canonicalGroupUrl).filter(Boolean))];
   }
   function updateSelectedSummary() {
     const count = selectedUrls().length;
@@ -343,6 +394,32 @@
     } catch (error) { toast(error.message, 'error'); }
   }
 
+  async function exportMessages() {
+    try {
+      const result = unwrap(await invoke('download_messages', $('includeMedia').checked));
+      $('messageBundleStatus').textContent = `${result.messages} mensagem(ns) e anexos salvos em ${result.path}`;
+      toast('Preset JSON salvo localmente.', 'success');
+    } catch (error) { $('messageBundleStatus').textContent = error.message; toast(error.message, 'error'); }
+  }
+  async function importMessages(event) {
+    const input = event.target;
+    const file = input.files && input.files[0];
+    if (!file) return;
+    try {
+      if (file.size > 600 * 1024 * 1024) throw new Error('O arquivo é grande demais. Divida os anexos e tente novamente.');
+      const payload = JSON.parse(await file.text());
+      const result = unwrap(await invoke('import_messages', payload, true, true));
+      state.draft = result.draft;
+      state.dirty = false;
+      populateDraft();
+      $('messageBundleStatus').textContent = `${result.imported} mensagem(ns) carregadas. Revise o conteúdo antes de publicar.`;
+      toast('Mensagens e anexos carregados localmente.', 'success');
+    } catch (error) {
+      $('messageBundleStatus').textContent = `Não foi possível carregar o arquivo: ${error.message}`;
+      toast(error.message, 'error');
+    } finally { input.value = ''; }
+  }
+
   function updatePreview() {
     const variations = variationsForSave();
     const text = $('message').value || variations[0]?.text || '';
@@ -390,8 +467,13 @@
       await runQueue(true);
       return;
     }
+    if (state.queue?.paused) {
+      await resumeQueue();
+      return;
+    }
     if (!items.some(item => item.status === 'queued')) {
-      toast('Não há envios pendentes. Resultados incertos não são reenviados automaticamente.', 'error');
+      const canRequeue = items.some(item => item.status === 'falha' && item.click_attempted === false);
+      toast(canRequeue ? 'Use “Reenfileirar falhas” para criar uma nova tentativa manual; incertos não são reenviados.' : 'Não há envios pendentes. Resultados incertos não são reenviados automaticamente.', 'error');
       return;
     }
     try {
@@ -404,15 +486,57 @@
     try { unwrap(await invoke('stop_queue')); toast('Parada solicitada; a ação atual será preservada.'); await refresh(true); }
     catch (error) { toast(error.message, 'error'); }
   }
+  async function pauseQueue() {
+    try { unwrap(await invoke('pause_queue')); toast('Pausa solicitada entre os envios.'); await refresh(true); }
+    catch (error) { toast(error.message, 'error'); }
+  }
+  async function resumeQueue() {
+    try { unwrap(await invoke('resume_queue')); toast('Fila retomada explicitamente.'); await refresh(true); }
+    catch (error) { toast(error.message, 'error'); }
+  }
+  async function abortQueue() {
+    try { unwrap(await invoke('abort_queue')); toast('Aborto solicitado; resultados incertos não serão reenviados.'); await refresh(true); }
+    catch (error) { toast(error.message, 'error'); }
+  }
+  async function requeueFailed() {
+    try {
+      const result = unwrap(await invoke('requeue_failed_queue', true));
+      toast(`${result.queue.requeued || 0} falha(s) sem clique reenfileirada(s). Itens incertos foram preservados.`, 'success');
+      await refresh(true);
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function clearFailed() {
+    try { unwrap(await invoke('clear_failed_queue')); toast('Somente falhas conhecidas foram removidas; logs e incertos foram preservados.'); await refresh(true); }
+    catch (error) { toast(error.message, 'error'); }
+  }
+  async function clearQueue() {
+    try {
+      const uncertain = (state.queue?.items || []).some(item => item.status === 'incerto' || item.status === 'running');
+      if (!window.confirm(uncertain ? 'Limpar toda a fila, incluindo resultados incertos? Eles podem representar um clique já acionado.' : 'Limpar a fila atual? Logs, cookies e configurações serão preservados.')) return;
+      if (uncertain && !window.confirm('Confirme novamente: deseja apagar os resultados incertos da fila?')) return;
+      unwrap(await invoke('clear_queue', uncertain, uncertain));
+      toast('Fila limpa. Logs, cookies e configurações foram preservados.', 'success');
+      await refresh(true);
+    } catch (error) { toast(error.message, 'error'); }
+  }
   function renderQueue() {
     const queue = state.queue || { items: [], counts: {} };
     const counts = queue.counts || {};
     $('queueStats').innerHTML = `<span>${counts.total || 0} total</span><span class="success">${counts.sucesso || 0} sucesso</span><span class="failure">${counts.falha || 0} falha</span><span class="uncertain">${counts.incerto || 0} incerto</span>`;
-    $('queueState').textContent = queue.running || queue.working ? 'Em execução' : queue.interrupted ? 'Interrompida' : 'Pronto';
+    const active = !!(queue.running || queue.working);
+    const hasQueued = (queue.items || []).some(item => item.status === 'queued');
+    const hasFailed = (queue.items || []).some(item => item.status === 'falha');
+    $('queueState').textContent = queue.paused ? 'Pausada' : active ? 'Em execução' : queue.interrupted ? 'Interrompida' : 'Pronto';
     $('queueRunLabel').textContent = queue.run_id ? `Execução ${String(queue.run_id).slice(0, 8)}` : 'Nenhuma execução';
-    $('stopQueue').classList.toggle('hidden', !(queue.running || queue.working));
-    $('startQueue').disabled = !!(queue.running || queue.working);
-    $('addToQueue').disabled = !!(queue.running || queue.working);
+    $('stopQueue').classList.toggle('hidden', !active);
+    $('startQueue').disabled = active || !!queue.paused;
+    $('addToQueue').disabled = active;
+    $('pauseQueue').disabled = !active && !hasQueued;
+    $('resumeQueue').disabled = !queue.paused;
+    $('abortQueue').disabled = !active && !(queue.items || []).length;
+    $('requeueFailed').disabled = active || !hasFailed;
+    $('clearFailed').disabled = active || !hasFailed;
+    $('clearQueue').disabled = active;
     const container = $('queueItems'); container.replaceChildren();
     if (!queue.items?.length) { container.innerHTML = '<p class="empty">Os envios aparecerão aqui.</p>'; return; }
     queue.items.slice().reverse().forEach(item => {
@@ -458,23 +582,35 @@
     $('stopGroups').disabled = !(scan.running || scan.working);
   }
   async function inspectTypes() {
-    try { const result = unwrap(await invoke('start_group_type_inspection', state.filteredGroups.length ? state.filteredGroups : state.groups)); state.groupScan = result.state; renderGroupScan(); }
-    catch (error) { toast(error.message, 'error'); }
+    try {
+      const items = [...visibleGroups(), ...visibleDiscovery()].filter((item, index, all) => all.findIndex(other => canonicalGroupUrl(other.url) === canonicalGroupUrl(item.url)) === index);
+      if (!items.length) throw new Error('Não há grupos para verificar.');
+      const result = unwrap(await invoke('start_group_type_inspection', items));
+      state.groupScan = result.state; renderGroupScan();
+    } catch (error) { toast(error.message, 'error'); }
   }
   function groupCriteria() {
     return { keyword: $('groupKeyword').value, match: $('groupMatch').value, min_members: $('groupMinMembers').value, postable_only: $('groupPostable').checked, type_filter: $('groupTypeFilter').value, sort: $('groupSort').value };
   }
   async function applyGroupFilters() {
     try {
-      const result = unwrap(await invoke('filter_groups', state.groups, groupCriteria()));
-      state.filteredGroups = result.items; state.filtersApplied = true; renderGroupRows($('groupResults'), result.items);
+      const criteria = groupCriteria();
+      const [mine, discovery] = await Promise.all([
+        invoke('filter_groups', state.groups, criteria),
+        invoke('filter_groups', state.discovery, criteria),
+      ]);
+      state.filteredGroups = unwrap(mine).items;
+      state.filteredDiscovery = unwrap(discovery).items;
+      state.filtersApplied = true;
+      renderGroups();
     } catch (error) { toast(error.message, 'error'); }
   }
+  function visibleGroups() { return state.filtersApplied ? state.filteredGroups : state.groups; }
+  function visibleDiscovery() { return state.filtersApplied ? state.filteredDiscovery : state.discovery; }
   function renderGroups() {
-    const visibleGroups = state.filtersApplied ? state.filteredGroups : state.groups;
-    renderGroupRows($('groupResults'), visibleGroups);
-    renderGroupRows($('discoveryResults'), state.discovery);
-    $('groupCount').textContent = `${state.groups.length} grupos`;
+    renderGroupRows($('groupResults'), visibleGroups());
+    renderGroupRows($('discoveryResults'), visibleDiscovery());
+    $('groupCount').textContent = state.filtersApplied ? `${visibleGroups().length} de ${state.groups.length} grupos` : `${state.groups.length} grupos`;
     $('discoveryWrap').classList.toggle('hidden', !state.discovery.length);
   }
   function renderGroupRows(tbody, items) {
@@ -482,27 +618,58 @@
     if (!items.length) { tbody.innerHTML = '<tr><td colspan="6" class="empty">Nenhum grupo encontrado.</td></tr>'; return; }
     items.forEach(group => {
       const row = document.createElement('tr');
-      const checked = state.selected.has(group.url) ? 'checked' : '';
-      row.innerHTML = `<td><input type="checkbox" data-group-url="${escapeHtml(group.url)}" ${checked} aria-label="Selecionar ${escapeHtml(group.name || group.url)}"></td><td><strong>${escapeHtml(group.name || 'Grupo sem nome')}</strong><br><span class="muted">${escapeHtml(group.url)}</span></td><td>${escapeHtml(group.type || 'não verificado')}</td><td>${group.members == null ? '—' : escapeHtml(group.members.toLocaleString('pt-BR'))}</td><td>${group.postableNow == null ? '—' : group.postableNow ? 'Sim' : 'Não'}</td><td><a href="${escapeHtml(group.url)}" target="_blank" rel="noopener">Abrir</a></td>`;
+      const url = canonicalGroupUrl(group.url);
+      const displayUrl = url || String(group.url || '');
+      const checked = state.selected.has(url) ? 'checked' : '';
+      row.innerHTML = `<td><input type="checkbox" data-group-url="${escapeHtml(url)}" ${checked} aria-label="Selecionar ${escapeHtml(group.name || displayUrl)}"></td><td><strong>${escapeHtml(group.name || 'Grupo sem nome')}</strong><br><span class="muted">${escapeHtml(displayUrl)}</span></td><td>${escapeHtml(group.type || 'não verificado')}</td><td>${group.members == null ? '—' : escapeHtml(group.members.toLocaleString('pt-BR'))}</td><td>${group.postableNow == null ? '—' : group.postableNow ? 'Sim' : 'Não'}</td><td><a href="${escapeHtml(displayUrl)}" target="_blank" rel="noopener">Abrir</a></td>`;
       tbody.append(row);
     });
   }
+  function removeManualUrl(url) {
+    const lines = $('manualUrls').value.split('\n').map(value => value.trim()).filter(Boolean);
+    $('manualUrls').value = lines.filter(value => canonicalGroupUrl(value) !== url).join('\n');
+  }
   function groupSelectionChanged(event) {
     const input = event.target.closest('[data-group-url]'); if (!input) return;
-    if (input.checked) state.selected.add(input.dataset.groupUrl); else state.selected.delete(input.dataset.groupUrl);
+    const url = canonicalGroupUrl(input.dataset.groupUrl);
+    if (input.checked) state.selected.add(url);
+    else { state.selected.delete(url); removeManualUrl(url); }
     updateSelectedSummary(); scheduleSave();
   }
-  function selectMany(items) { items.forEach(item => state.selected.add(item.url)); renderGroups(); updateSelectedSummary(); scheduleSave(); }
-  function selectFiltered() { selectMany(state.filtersApplied ? state.filteredGroups : state.groups); }
+  function selectMany(items) {
+    items.forEach(item => { const url = canonicalGroupUrl(item.url); if (url) state.selected.add(url); });
+    renderGroups(); updateSelectedSummary(); scheduleSave();
+  }
+  function selectFiltered() { selectMany(visibleGroups()); }
   function clearSelection() { state.selected.clear(); $('manualUrls').value = ''; renderGroups(); updateSelectedSummary(); scheduleSave(); }
+  function clearDiscoverySelection() {
+    const mine = new Set(state.groups.map(item => canonicalGroupUrl(item.url)));
+    visibleDiscovery().forEach(item => {
+      const url = canonicalGroupUrl(item.url);
+      if (!mine.has(url)) { state.selected.delete(url); removeManualUrl(url); }
+    });
+    renderGroups(); updateSelectedSummary(); scheduleSave();
+  }
+  async function clearGroupResults() {
+    try {
+      if (!window.confirm('Limpar os resultados salvos de grupos e busca? Cookies, perfil e configurações serão preservados.')) return;
+      unwrap(await invoke('clear_group_results', 'all'));
+      state.filtersApplied = false; state.filteredGroups = []; state.filteredDiscovery = []; state.dirty = false;
+      await refresh(true); renderGroups();
+      toast('Resultados temporários limpos; conexões e preferências foram preservadas.', 'success');
+    } catch (error) { toast(error.message, 'error'); }
+  }
   async function useSelectedGroups() {
-    await persistDraft(); switchView('publish'); toast(`${selectedUrls().length} destino(s) pronto(s) para a fila.`, 'success');
+    const saved = await persistDraft();
+    if (!saved) return;
+    switchView('publish'); toast(`${(saved.draft.selected_group_urls || []).length} destino(s) pronto(s) para a fila.`, 'success');
   }
   async function saveManualUrls() {
-    const urls = $('manualUrls').value.split('\n').map(value => value.trim()).filter(Boolean);
-    state.selected = new Set([...state.selected, ...urls]);
+    state.selected = new Set(selectedUrls());
     $('manualUrls').value = '';
-    updateSelectedSummary(); await persistDraft(); toast('Links adicionados.', 'success');
+    updateSelectedSummary();
+    const saved = await persistDraft();
+    if (saved) toast('Links adicionados.', 'success');
   }
 
   function readCookieFile(event) {
@@ -569,7 +736,18 @@
     bindEvents();
     toggleConnectionFields(); toggleMode();
     $('settingsDelayMin').value = 45; $('settingsDelayMax').value = 105;
-    await refresh(true);
+    try {
+      const boot = unwrap(await invoke('get_boot_state'));
+      state.settings = boot.settings || state.settings;
+      state.draft = boot.draft || state.draft;
+      populateDraft();
+      renderConnection(); renderQueue(); renderGroupScan();
+    } catch (error) {
+      // Older/local test shells may not expose the lightweight boot method;
+      // the normal Desktop API always does.
+      await refresh(true);
+    }
+    await refresh(false);
     setInterval(() => refresh(false), 2500);
   }
   document.addEventListener('DOMContentLoaded', init);

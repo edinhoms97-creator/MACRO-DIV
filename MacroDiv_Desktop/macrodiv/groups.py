@@ -5,9 +5,7 @@ import copy
 import threading
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
-
-from .urls import group_url, normalize_text
+from .urls import group_search_fallback_urls, group_search_url, group_url, normalize_text
 
 
 class GroupManager:
@@ -76,14 +74,16 @@ class GroupManager:
 
     def _collect(self, service, target: str, query: str, limit: int, previous: list[dict[str, Any]], file_name: str) -> dict[str, Any]:
         if target == "mine":
-            url = "https://www.facebook.com/groups/your_groups/"
-            prefix = "https://www.facebook.com/groups/your_groups"
+            # joins is the route used by the current Facebook extension; keep
+            # your_groups as a fallback for accounts using the older route.
+            url = "https://www.facebook.com/groups/joins/"
+            fallbacks = ["https://www.facebook.com/groups/your_groups/"]
+            prefix = "https://www.facebook.com/groups/"
         else:
-            url = "https://www.facebook.com/search/groups/?q=" + quote(query)
-            prefix = "https://www.facebook.com/search/groups/"
-        page = service.tool_page("group-collection", url, prefix=prefix)
-        if page.url != url:
-            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            url = group_search_url(query)
+            fallbacks = group_search_fallback_urls(query)[1:]
+            prefix = "https://www.facebook.com/search/groups"
+        page = service.tool_page("group-collection", url, prefix=prefix, fallback_urls=fallbacks)
         self._inject(page, "collector_runtime.js", "MacroDivCollector")
         items = copy.deepcopy(previous)
         stable = 0
@@ -100,12 +100,13 @@ class GroupManager:
                 self._state["items"] = copy.deepcopy(items)
                 self._state["message"] = f"Lendo resultados: {len(items)} grupo(s) preservado(s)."
                 self._state["added"] = int(result.get("added") or 0)
-            if result.get("limitReached"):
+            if result.get("limitReached") or result.get("stopped"):
                 break
             stable = stable + 1 if not result.get("added") else 0
             if stable >= 5 or self._stop_event.is_set():
                 break
-        message = "Leitura interrompida; resultados parciais salvos." if self._stop_event.is_set() else f"Leitura concluída: {len(items)} grupo(s)."
+        interrupted = self._stop_event.is_set() or bool(result.get("stopped"))
+        message = "Leitura interrompida; resultados parciais salvos." if interrupted else f"Leitura concluída: {len(items)} grupo(s)."
         return {"items": items, "message": message}
 
     def _save_items(self, file_name: str, items: list[dict[str, Any]]) -> None:
@@ -117,12 +118,14 @@ class GroupManager:
             if self._thread and self._thread.is_alive():
                 raise RuntimeError("Aguarde a leitura atual terminar.")
             stored = self.repository.get("groups.json").get("items", [])
-            selected = [group_url(item.get("url") if isinstance(item, dict) else item) for item in (urls if urls is not None else stored)]
+            discovered = self.repository.get("discovery.json").get("items", [])
+            source = stored + discovered if urls is None else urls
+            selected = [group_url(item.get("url") if isinstance(item, dict) else item) for item in source]
             selected = list(dict.fromkeys(url for url in selected if url))
             if not selected:
                 raise ValueError("Não há grupos para verificar.")
             self._stop_event.clear()
-            self._state = {"running": True, "target": "types", "message": "Verificando os tipos visíveis…", "items": copy.deepcopy(stored), "error": None}
+            self._state = {"running": True, "target": "types", "message": "Verificando os tipos visíveis…", "items": copy.deepcopy(source), "error": None}
             self._thread = threading.Thread(target=self._run_type_inspection, args=(selected,), name="macrodiv-group-types", daemon=True)
             self._thread.start()
             return copy.deepcopy(self._state)
@@ -137,32 +140,55 @@ class GroupManager:
                 self._state.update({"running": False, "message": "A verificação de tipos parou.", "error": str(exc)})
 
     def _inspect_types(self, service, urls: list[str]) -> dict[str, Any]:
-        items = copy.deepcopy(self.repository.get("groups.json").get("items", []))
-        by_url = {item.get("url"): item for item in items}
+        groups_items = copy.deepcopy(self.repository.get("groups.json").get("items", []))
+        discovery_items = copy.deepcopy(self.repository.get("discovery.json").get("items", []))
+        # A URL can occur in both libraries. Keep both copies in sync, but
+        # never turn a discovery-only result into a saved "my groups" item.
+        locations: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for file_name, items in (("groups.json", groups_items), ("discovery.json", discovery_items)):
+            for item in items:
+                canonical = group_url(item.get("url"))
+                if canonical:
+                    locations.setdefault(canonical, []).append((file_name, item))
+        dirty: set[str] = set()
+        interrupted = False
         for index, url in enumerate(urls):
             if self._stop_event.is_set():
                 break
             page = service.tool_page("group-type", url, prefix=f"https://www.facebook.com/groups/{url.rstrip('/').split('/')[-1]}")
-            if page.url != url:
-                page.goto(url, wait_until="domcontentloaded", timeout=60000)
             self._inject(page, "group_type.js", "MacroDivGroupType")
             try:
                 outcome = page.evaluate("url => globalThis.MacroDivGroupType.inspectGroupType(url)", url)
             except Exception as exc:
                 outcome = {"type": "unknown", "reason": str(exc), "signals": [], "checkedAt": None, "url": url}
-            current = by_url.get(url, {"url": url, "name": f"Grupo {url.rstrip('/').split('/')[-1]}"})
-            current.update({
-                "type": outcome.get("type", "unknown"), "type_reason": outcome.get("reason"),
-                "members": outcome.get("members"), "memberLabel": outcome.get("memberLabel"),
-                "postableNow": outcome.get("postableNow"), "type_checked_at": outcome.get("checkedAt"),
-            })
-            by_url[url] = current
-            items = list(by_url.values())
-            self._save_items("groups.json", items)
+            if not isinstance(outcome, dict):
+                outcome = {"type": "unknown", "reason": "A inspeção retornou um resultado inválido.", "checkedAt": None, "url": url}
+            matches = locations.get(url) or []
+            if not matches:
+                current = {"url": url, "name": f"Grupo {url.rstrip('/').split('/')[-1]}"}
+                groups_items.append(current)
+                matches = [("groups.json", current)]
+                locations[url] = matches
+            for file_name, current in matches:
+                current.update({
+                    "type": outcome.get("type", "unknown"), "type_reason": outcome.get("reason"),
+                    "members": outcome.get("members"), "memberLabel": outcome.get("memberLabel"),
+                    "postableNow": outcome.get("postableNow"), "privacy": outcome.get("privacy"),
+                    "type_checked_at": outcome.get("checkedAt"),
+                })
+                dirty.add(file_name)
+            for file_name in dirty:
+                self._save_items(file_name, groups_items if file_name == "groups.json" else discovery_items)
+            dirty.clear()
+            items = groups_items + discovery_items
             with self._lock:
                 self._state["items"] = copy.deepcopy(items)
                 self._state["message"] = f"Verificando {index + 1} de {len(urls)}…"
-        return {"items": items, "message": "Verificação de tipos concluída; resultados parciais salvos."}
+            if outcome.get("stop"):
+                interrupted = True
+                break
+        message = "Verificação interrompida; resultados parciais salvos." if interrupted else "Verificação de tipos concluída; resultados parciais salvos."
+        return {"items": groups_items + discovery_items, "message": message}
 
     def stop(self) -> dict[str, Any]:
         with self._lock:
@@ -181,16 +207,52 @@ class GroupManager:
             self._thread.join(timeout=timeout)
 
 
+def normalize_privacy(value: Any) -> str:
+    text = normalize_text(value)
+    if text in {"public", "publico", "aberto", "open"}:
+        return "public"
+    if text in {"private", "privado", "fechado", "closed"}:
+        return "private"
+    return "unknown"
+
+
+def _group_privacy(item: dict[str, Any]) -> str:
+    for key in ("privacy", "privacy_status", "visibility", "group_privacy", "access"):
+        if item.get(key) not in (None, ""):
+            return normalize_privacy(item.get(key))
+    return "unknown"
+
+
 def filter_groups(
     items: list[dict[str, Any]], keyword: str = "", match: str = "all",
     min_members: Any = None, postable_only: bool = False, type_filter: str = "all",
-    sort: str = "relevance",
+    sort: str = "relevance", privacy_filter: str = "all", privacy: str | None = None,
 ) -> list[dict[str, Any]]:
+    if privacy is not None:
+        privacy_filter = privacy
+    if privacy_filter in (None, "", "all"):
+        privacy_filter = "all"
+    else:
+        privacy_aliases = {
+            "public": "public", "publico": "public", "aberto": "public", "open": "public",
+            "private": "private", "privado": "private", "fechado": "private", "closed": "private",
+            "unknown": "unknown", "nao informado": "unknown",
+        }
+        privacy_key = normalize_text(privacy_filter)
+        if privacy_key not in privacy_aliases:
+            raise ValueError("O filtro de privacidade é inválido.")
+        privacy_filter = privacy_aliases[privacy_key]
+    match = str(match or "all")
+    if match not in {"all", "any"}:
+        raise ValueError("O modo de combinação da busca é inválido.")
     terms = [normalize_text(term) for term in str(keyword or "").split(",") if normalize_text(term)]
     try:
         minimum = int(min_members) if min_members not in (None, "") else None
     except (TypeError, ValueError) as exc:
         raise ValueError("O número mínimo de membros é inválido.") from exc
+    if minimum is not None and minimum < 0:
+        raise ValueError("O número mínimo de membros não pode ser negativo.")
+    type_filter = {"vendas": "sale", "comum": "normal", "comuns": "normal", "discussao": "discussion"}.get(type_filter, type_filter)
     result = []
     for item in items:
         name = normalize_text(item.get("name"))
@@ -202,6 +264,8 @@ def filter_groups(
         if postable_only and item.get("postableNow") is not True:
             continue
         if type_filter != "all" and item.get("type", "unknown") != type_filter:
+            continue
+        if privacy_filter != "all" and _group_privacy(item) != privacy_filter:
             continue
         result.append(item)
     if sort == "members":

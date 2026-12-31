@@ -17,6 +17,7 @@
     if (!Number.isInteger(rawLimit) || rawLimit < 0) throw Error('A quantidade deve ser um inteiro positivo ou vazia.');
     const limit = rawLimit;
     let limitReached = !!limit && found.size >= limit;
+    const stopped = () => !!options.signal?.aborted || (typeof options.shouldStop === 'function' && !!options.shouldStop());
     const root = document.querySelector('[role="main"]') || document.body;
     const visible = element => !!element?.getClientRects().length && !element.closest('[hidden],[aria-hidden="true"]');
     function memberNumber(raw, suffix, word) {
@@ -42,13 +43,19 @@
         if (!match) continue;
         const value = memberNumber(match[1], match[2], match[3]); if (value !== null) { members = value; memberLabel = match[0]; break; }
       }
+      let privacy = null;
+      for (const text of texts) {
+        const normalized = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+        if (/\bgrupo privado\b|\bprivate group\b|\bgrupo fechado\b/.test(normalized)) { privacy = 'private'; break; }
+        if (/\bgrupo publico\b|\bpublic group\b|\bgrupo aberto\b/.test(normalized)) { privacy = 'public'; break; }
+      }
       let postableNow = null;
       if (card) {
         const controls = [...card.querySelectorAll('button,[role="button"],a')].filter(visible);
         const labels = controls.flatMap(element => [element.getAttribute('aria-label'), element.innerText].filter(Boolean).map(value => String(value).normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase()));
         if (labels.some(value => /^(escreva algo|write something|no que voce esta pensando|what's on your mind|pode postar|disponivel para postar)(?:\s*\.\.\.)?$/.test(value))) postableNow = true;
       }
-      return { members, memberLabel, postableNow };
+      return { members, memberLabel, postableNow, privacy };
     }
     function nameFor(anchor, match) {
       const card = anchor.closest('li,[role="listitem"],[role="article"]') || anchor.parentElement?.parentElement || anchor.parentElement;
@@ -62,7 +69,7 @@
       return `Grupo ${match[1]}`;
     }
     function scan() {
-      if (limitReached) return;
+      if (limitReached || stopped()) return;
       for (const anchor of root.querySelectorAll('a[href*="/groups/"]')) {
         try {
           const url = new URL(anchor.href), match = url.pathname.match(/^\/groups\/([\w.-]+)\/?$/);
@@ -73,20 +80,20 @@
           if (!existing) found.set(groupUrl, { url: groupUrl, name, ...details });
           else {
             if (/^Grupo [\w.-]+$/.test(existing.name) && !/^Grupo [\w.-]+$/.test(name)) existing.name = name;
-            for (const key of ['members', 'memberLabel', 'postableNow']) if (details[key] !== null) existing[key] = details[key];
+            for (const key of ['members', 'memberLabel', 'postableNow', 'privacy']) if (details[key] !== null) existing[key] = details[key];
           }
           if (limit && found.size >= limit) { limitReached = true; break; }
         } catch {}
       }
     }
     const before = found.size; scan();
-    if (!limitReached && options.scroll !== false) {
+    if (!limitReached && !stopped() && options.scroll !== false) {
       try { window.scrollBy?.(0, 800); } catch {}
       const delay = Number.isFinite(Number(options.delay)) ? Math.max(0, Number(options.delay)) : 1000;
       await new Promise(resolve => setTimeout(resolve, delay)); scan();
     }
     const groups = [...found.values()];
-    return { groups, limitReached: limitReached || (!!limit && groups.length >= limit), added: Math.max(0, groups.length - before), stopped: false };
+    return { groups, limitReached: limitReached || (!!limit && groups.length >= limit), added: Math.max(0, groups.length - before), stopped: stopped() };
   }
   globalThis.MacroDivCollector = { collectGroupsStep, collectedGroupUrl };
 })();

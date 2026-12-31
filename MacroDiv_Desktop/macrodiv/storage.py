@@ -10,6 +10,9 @@ from pathlib import Path
 from typing import Any
 
 
+DEFAULT_CHROME_PATH = r"C:\playwright-browsers\chromium-1260\chrome-win64\chrome.exe"
+
+
 def default_data_dir() -> Path:
     override = os.environ.get("MACRODIV_DATA_DIR")
     if override:
@@ -25,9 +28,8 @@ class AppPaths:
         self.data_dir = Path(data_dir).expanduser() if data_dir else default_data_dir()
         self.media_dir = self.data_dir / "media"
         self.logs_dir = self.data_dir / "logs"
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.media_dir.mkdir(parents=True, exist_ok=True)
-        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        # Do not create or scan the data folders while the window is booting.
+        # JsonStore, MediaManager and LogManager create them only on first write.
 
     def path(self, name: str) -> Path:
         if Path(name).name != name:
@@ -42,7 +44,6 @@ class JsonStore:
         self.path = Path(path)
         self.default = copy.deepcopy(default)
         self._lock = threading.RLock()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def read(self) -> Any:
         with self._lock:
@@ -91,7 +92,7 @@ class LocalRepository:
         "settings.json": {
             "delay_min": 45, "delay_max": 105, "include_media": True,
             "cdp_url": "http://127.0.0.1:9222", "cdp_port": 9222,
-            "profile_dir": "", "chrome_path": "", "background": False,
+            "profile_dir": "", "chrome_path": DEFAULT_CHROME_PATH, "background": False,
         },
         "draft.json": {
             "mode": "common", "message": "", "variations": [],
@@ -102,6 +103,7 @@ class LocalRepository:
         "cookies.json": {"schema": 1, "cookies": [], "updated_at": None},
         "queue.json": {
             "run_id": None, "running": False, "interrupted": False,
+            "paused": False, "stop_requested": False,
             "items": [], "history": [], "delay_min": 45, "delay_max": 105,
             "created_at": None, "updated_at": None, "next_at": None,
         },

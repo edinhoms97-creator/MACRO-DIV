@@ -1,6 +1,7 @@
 """pywebview API facade. All methods execute locally in the desktop process."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import random
@@ -15,10 +16,11 @@ from .cookies import cookie_summary, normalize_cookies, playwright_cookies
 from .groups import GroupManager, filter_groups
 from .logs import LogManager
 from .media import MediaManager
+from .presets import build_message_bundle, parse_message_bundle, unique_id
 from .queue import QueueManager
-from .storage import AppPaths, LocalRepository
-from .urls import group_url, normalize_mode, variation_index
-from .variations import validate_variations
+from .storage import AppPaths, DEFAULT_CHROME_PATH, LocalRepository
+from .urls import group_url, normalize_mode, text_key, variation_index
+from .variations import MAX_VARIATIONS, validate_variations
 
 
 def utc_now() -> str:
@@ -26,8 +28,9 @@ def utc_now() -> str:
 
 
 class DesktopAPI:
-    def __init__(self, data_dir: str | os.PathLike[str] | None = None, asset_dir: str | os.PathLike[str] | None = None):
+    def __init__(self, data_dir: str | os.PathLike[str] | None = None, asset_dir: str | os.PathLike[str] | None = None, defer_startup: bool = False):
         self.paths = AppPaths(data_dir)
+        self._startup_deferred = bool(defer_startup)
         self._asset_dir = Path(asset_dir) if asset_dir else Path(__file__).resolve().parent.parent
         self.repository = LocalRepository(self.paths)
         self.logs = LogManager(self.paths.logs_dir)
@@ -35,7 +38,7 @@ class DesktopAPI:
         self.publisher = Publisher(self.logs, self.media)
         self.browser: BrowserService | None = None
         self._browser_lock = threading.RLock()
-        self.queue = QueueManager(self.repository, self.publisher, browser=None, log_manager=self.logs)
+        self.queue = QueueManager(self.repository, self.publisher, browser=None, log_manager=self.logs, recover=not self._startup_deferred)
         self.groups = GroupManager(self.repository, browser=None)
         # pywebview recursively introspects public js_api attributes. Keep only
         # the explicit DesktopAPI methods exposed; never traverse Path or the
@@ -54,6 +57,64 @@ class DesktopAPI:
                 self.groups.browser = self.browser
             return self.browser
 
+    def finish_startup(self) -> dict[str, Any]:
+        """Recover persisted state after the UI loads, without auto-connecting."""
+        try:
+            self.queue.recover_interrupted()
+            self._startup_deferred = False
+            # Do not silently launch Chrome or attach to a CDP endpoint during
+            # boot. The lightweight UI loads first; the user explicitly chooses
+            # Connect or Start Chrome, which preserves profile/CDP/port settings.
+            return {"ok": True, "boot": True, "state": self.get_state()}
+        except Exception as exc:
+            self._startup_deferred = False
+            # Keep the UI usable for settings/cookies import even if a saved CDP
+            # endpoint is no longer available.
+            return {"ok": False, "error": str(exc), "erro": str(exc)}
+
+    def _get_settings(self) -> dict[str, Any]:
+        settings = self.repository.get("settings.json")
+        defaults = LocalRepository.DEFAULTS["settings.json"]
+        changed = False
+        for key, value in defaults.items():
+            if key not in settings:
+                settings[key] = copy.deepcopy(value)
+                changed = True
+        if not str(settings.get("chrome_path") or "").strip():
+            settings["chrome_path"] = DEFAULT_CHROME_PATH
+            changed = True
+        if changed:
+            self.repository.set("settings.json", settings)
+        return settings
+
+    def _saved_playwright_cookies(self) -> list[dict[str, Any]]:
+        return playwright_cookies(self.repository.get("cookies.json").get("cookies", []))
+
+    def _apply_saved_cookies(self, browser: BrowserService) -> int:
+        cookies = self._saved_playwright_cookies()
+        if not cookies:
+            return 0
+        # BrowserService serializes this operation on its Playwright worker.
+        # It is called after connect and before group/queue navigation.
+        return browser.ensure_cookies(cookies)
+
+    def get_boot_state(self) -> dict[str, Any]:
+        """Lightweight first paint; no queue recovery or browser startup."""
+        try:
+            return {
+                "ok": True, "settings": self._get_settings(),
+                "draft": copy_draft(self.repository.get("draft.json")),
+            }
+        except Exception as exc:
+            return self._error(exc)
+
+    def _queue_snapshot(self) -> dict[str, Any]:
+        # Keep the historical call shape for normal API consumers. Only the
+        # deferred boot path needs to suppress implicit process recovery.
+        if self._startup_deferred:
+            return self.queue.get_state(recover=False)
+        return self.queue.get_state()
+
     def _error(self, exc: BaseException) -> dict[str, Any]:
         return {"ok": False, "error": str(exc), "erro": str(exc)}
 
@@ -69,8 +130,16 @@ class DesktopAPI:
         with self._browser_lock:
             if self._operation_thread and self._operation_thread.is_alive():
                 return {"ok": False, "error": "Já há uma conexão em andamento."}
+            current = self._get_settings()
+            merged = {
+                "cdp_url": current.get("cdp_url"), "cdp_port": current.get("cdp_port"),
+                "profile_dir": current.get("profile_dir"), "chrome_path": current.get("chrome_path") or DEFAULT_CHROME_PATH,
+            }
+            merged.update(dict(config or {}))
+            if not str(merged.get("chrome_path") or "").strip():
+                merged["chrome_path"] = DEFAULT_CHROME_PATH
             self._browser_operation = {"running": True, "message": "Conectando ao Chromium…", "error": None}
-            self._operation_thread = threading.Thread(target=self._connect_worker, args=(dict(config or {}),), name="macrodiv-connect", daemon=True)
+            self._operation_thread = threading.Thread(target=self._connect_worker, args=(merged,), name="macrodiv-connect", daemon=True)
             self._operation_thread.start()
             return {"ok": True, "status": copy_operation(self._browser_operation)}
 
@@ -78,6 +147,7 @@ class DesktopAPI:
         try:
             browser = self._ensure_browser()
             result = browser.connect(config)
+            self._apply_saved_cookies(browser)
             with self._browser_lock:
                 self._browser_operation = {"running": False, "message": "Chromium conectado.", "error": None, "result": result}
         except Exception as exc:
@@ -92,8 +162,9 @@ class DesktopAPI:
         discovery = self.repository.get("discovery.json").get("items", [])
         cookies = self.repository.get("cookies.json").get("cookies", [])
         return {
-            "ok": True, "draft": draft, "settings": self.repository.get("settings.json"),
-            "groups": groups, "discovery": discovery, "queue": self.queue.get_state(),
+            "ok": True, "draft": draft, "settings": self._get_settings(),
+            "groups": groups, "discovery": discovery,
+            "queue": self._queue_snapshot(),
             "group_scan": self.groups.get_state(), "browser": self.browser_status(),
             "cookies": cookie_summary(cookies), "log_paths": {
                 "jsonl": str(self.logs.jsonl_path), "txt": str(self.logs.txt_path), "folder": str(self.logs.directory),
@@ -102,14 +173,18 @@ class DesktopAPI:
 
     def save_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
         try:
-            current = self.repository.get("settings.json")
+            current = self._get_settings()
             low, high = QueueManager._validate_delay(settings.get("delay_min", current["delay_min"]), settings.get("delay_max", current["delay_max"]))
             allowed = {"delay_min": low, "delay_max": high, "include_media": bool(settings.get("include_media", current["include_media"])), "background": bool(settings.get("background", current["background"]))}
             for key in ("cdp_url", "profile_dir", "chrome_path"):
                 if key in settings:
                     allowed[key] = str(settings[key])
+                    if key == "chrome_path" and not allowed[key].strip():
+                        allowed[key] = DEFAULT_CHROME_PATH
             if "cdp_port" in settings:
                 allowed["cdp_port"] = int(settings["cdp_port"])
+                if not 1 <= allowed["cdp_port"] <= 65535:
+                    raise ValueError("Porta CDP inválida.")
             current.update(allowed)
             self.repository.set("settings.json", current)
             return {"ok": True, "settings": current}
@@ -211,6 +286,7 @@ class DesktopAPI:
             browser = self._ensure_browser()
             if not browser.status().get("connected"):
                 raise RuntimeError("Conecte ou inicie o Chromium antes de buscar grupos.")
+            self._apply_saved_cookies(browser)
             state = self.groups.start_collection(target, query, limit)
             return {"ok": True, "state": state}
         except Exception as exc:
@@ -221,6 +297,7 @@ class DesktopAPI:
             browser = self._ensure_browser()
             if not browser.status().get("connected"):
                 raise RuntimeError("Conecte ou inicie o Chromium antes de verificar grupos.")
+            self._apply_saved_cookies(browser)
             selected = None if urls is None else [item.get("url") if isinstance(item, dict) else item for item in urls]
             state = self.groups.start_type_inspection(selected)
             return {"ok": True, "state": state}
@@ -258,7 +335,7 @@ class DesktopAPI:
                     previous = index
                     entries.append({
                         "group_url": url, "mode": mode,
-                        "message": variation.get("text", ""), "photos": variation.get("photos", []),
+                        "message": variation.get("text", variation.get("message", "")), "photos": variation.get("photos", []),
                         "video": variation.get("video"), "listing": payload.get("listing", {}),
                     })
             state = self.queue.enqueue(
@@ -274,6 +351,7 @@ class DesktopAPI:
             browser = self._ensure_browser()
             if not browser.status().get("connected"):
                 raise RuntimeError("Conecte ou inicie o Chromium antes de iniciar a fila.")
+            self._apply_saved_cookies(browser)
             state = self.queue.start()
             return {"ok": True, "queue": state}
         except Exception as exc:
@@ -282,8 +360,207 @@ class DesktopAPI:
     def stop_queue(self) -> dict[str, Any]:
         return {"ok": True, "queue": self.queue.stop()}
 
+    def abort_queue(self) -> dict[str, Any]:
+        return {"ok": True, "queue": self.queue.abort()}
+
+    def pause_queue(self) -> dict[str, Any]:
+        try:
+            return {"ok": True, "queue": self.queue.pause()}
+        except Exception as exc:
+            return self._error(exc)
+
+    def resume_queue(self) -> dict[str, Any]:
+        try:
+            browser = self._ensure_browser()
+            if not browser.status().get("connected"):
+                raise RuntimeError("Conecte ou inicie o Chromium antes de retomar a fila.")
+            self._apply_saved_cookies(browser)
+            return {"ok": True, "queue": self.queue.resume()}
+        except Exception as exc:
+            return self._error(exc)
+
+    def clear_failed_queue(self) -> dict[str, Any]:
+        try:
+            return {"ok": True, "queue": self.queue.clear_failed()}
+        except Exception as exc:
+            return self._error(exc)
+
+    def requeue_failed_queue(self, confirm: bool = False) -> dict[str, Any]:
+        try:
+            return {"ok": True, "queue": self.queue.requeue_failed(confirm=confirm)}
+        except Exception as exc:
+            return self._error(exc)
+
+    def retry_failed_queue(self, confirm: bool = False) -> dict[str, Any]:
+        return self.requeue_failed_queue(confirm=confirm)
+
+    def clear_queue(self, include_uncertain: bool = False, confirm_uncertain: bool = False) -> dict[str, Any]:
+        try:
+            return {"ok": True, "queue": self.queue.clear(
+                include_uncertain=include_uncertain,
+                confirm_uncertain=confirm_uncertain,
+            )}
+        except Exception as exc:
+            return self._error(exc)
+
+    def clear_group_results(self, target: str = "all") -> dict[str, Any]:
+        try:
+            if target not in {"all", "mine", "discovery"}:
+                raise ValueError("Destino de limpeza inválido.")
+            old_groups = self.repository.get("groups.json").get("items", [])
+            old_discovery = self.repository.get("discovery.json").get("items", [])
+            if target in {"all", "mine"}:
+                self.repository.set("groups.json", copy.deepcopy(LocalRepository.DEFAULTS["groups.json"]))
+            if target in {"all", "discovery"}:
+                self.repository.set("discovery.json", copy.deepcopy(LocalRepository.DEFAULTS["discovery.json"]))
+            if target == "all":
+                removed = {group_url(item.get("url")) for item in old_groups + old_discovery}
+            elif target == "mine":
+                removed = {group_url(item.get("url")) for item in old_groups}
+                # A URL selected from both libraries remains selected because
+                # its discovery result was not cleared.
+                kept_discovery = {group_url(item.get("url")) for item in old_discovery}
+                removed -= kept_discovery
+            else:
+                removed = {group_url(item.get("url")) for item in old_discovery}
+                kept_mine = {group_url(item.get("url")) for item in old_groups}
+                removed -= kept_mine
+            removed.discard("")
+            draft = self.repository.get("draft.json")
+            draft["selected_group_urls"] = [
+                url for url in draft.get("selected_group_urls", [])
+                if (group_url(url) or url) not in removed
+            ]
+            self.repository.set("draft.json", draft)
+            return {"ok": True, "groups": self.repository.get("groups.json").get("items", []), "discovery": self.repository.get("discovery.json").get("items", [])}
+        except Exception as exc:
+            return self._error(exc)
+
+    def export_messages(self, include_attachments: bool = True) -> dict[str, Any]:
+        """Export messages and attachments without secrets, paths or logs."""
+        try:
+            draft = copy_draft(self.repository.get("draft.json"))
+            payload = build_message_bundle(draft, self.media, include_attachments=bool(include_attachments))
+            return {"ok": True, "preset": payload, "path": None}
+        except Exception as exc:
+            return self._error(exc)
+
+    def download_messages(self, include_attachments: bool = True) -> dict[str, Any]:
+        """Choose a local JSON destination and write a portable message preset."""
+        try:
+            import webview
+            window = webview.windows[0]
+            filename = "macro-divulgacoes-mensagens-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".json"
+            paths = window.create_file_dialog(webview.file_dialog.SAVE_FILE, save_filename=filename)
+            if not paths:
+                return {"ok": False, "error": "Exportação cancelada."}
+            draft = copy_draft(self.repository.get("draft.json"))
+            payload = build_message_bundle(draft, self.media, include_attachments=bool(include_attachments))
+            target = Path(paths[0])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            return {"ok": True, "path": str(target), "messages": len(payload["messages"])}
+        except Exception as exc:
+            return self._error(exc)
+
+    def import_messages(self, payload: Any, replace: bool = True, include_attachments: bool = True) -> dict[str, Any]:
+        """Validate a complete bundle before changing the draft or media library."""
+        created_media: list[str] = []
+        try:
+            parsed = parse_message_bundle(payload, include_attachments=bool(include_attachments))
+            draft = copy_draft(self.repository.get("draft.json"))
+            previous_count = len(draft.get("variations") or [])
+            existing = list(draft.get("variations") or [])
+            existing_texts = {text_key(item.get("text")) for item in existing}
+            used_ids = set() if replace else {str(item.get("id")) for item in existing}
+            selected = []
+            for index, message in enumerate(parsed["messages"]):
+                if not replace and text_key(message["text"]) in existing_texts:
+                    continue
+                item = dict(message)
+                item["id"] = unique_id(item["id"], f"import-{index + 1}", used_ids)
+                existing_texts.add(text_key(item["text"]))
+                selected.append(item)
+            # Avoid creating orphan media when an append contains only rows
+            # already present in the draft.
+            if not selected and not replace:
+                if parsed["mode"] is not None:
+                    draft["mode"] = parsed["mode"]
+                    self.repository.set("draft.json", draft)
+                return {"ok": True, "imported": 0, "draft": copy_draft(draft), "newMedia": 0}
+            # Validate constraints introduced by combining with the current
+            # draft before creating any new media files. The complete bundle
+            # was already validated by parse_message_bundle above.
+            if not replace:
+                validate_variations(existing, require_content=False)
+                if len(existing) + len(selected) > MAX_VARIATIONS:
+                    raise ValueError(f"Use no máximo {MAX_VARIATIONS} mensagens.")
+            else:
+                seen_ids = set()
+                for index, item in enumerate(selected):
+                    desired = "draft" if index == 0 else item["id"]
+                    item["id"] = unique_id(desired, f"mensagem-{index + 1}", seen_ids)
+            raw_variations = []
+            # Every data URL was validated by parse_message_bundle before this
+            # first write. Remove only newly created files if a later write or
+            # validation fails, leaving the previous draft untouched.
+            for message in selected:
+                photos = []
+                for photo in message["photos"]:
+                    added = self.media._save_bytes(photo["bytes"], photo["name"], photo["type"])
+                    created_media.append(added["id"])
+                    photos.append(self.media.public_metadata(added))
+                video = None
+                if message["video"] is not None:
+                    added = self.media._save_bytes(message["video"]["bytes"], message["video"]["name"], message["video"]["type"])
+                    created_media.append(added["id"])
+                    video = self.media.public_metadata(added)
+                raw_variations.append({"id": message["id"], "text": message["text"], "photos": photos, "video": video})
+            combined = raw_variations if replace else existing + raw_variations
+            validated = validate_variations(combined, require_content=bool(combined))
+            if replace and validated:
+                # The first row is the existing main editor; subsequent rows
+                # remain in the rotating-message list. IDs were normalized
+                # before any media was written.
+                draft["message"] = validated[0]["text"]
+            imported = len(validated) if replace else len(validated) - previous_count
+            draft["variations"] = validated
+            if parsed["mode"] is not None:
+                draft["mode"] = parsed["mode"]
+            self.repository.set("draft.json", draft)
+            return {"ok": True, "imported": imported, "draft": copy_draft(draft), "newMedia": len(created_media)}
+        except Exception as exc:
+            for media_id in created_media:
+                try:
+                    self.media.remove(media_id)
+                except Exception:
+                    pass
+            return self._error(exc)
+
+    def reset_data(self, confirm: bool = False, include_uncertain: bool = False, confirm_uncertain: bool = False) -> dict[str, Any]:
+        """Clear transient queue/group results, never connection preferences."""
+        try:
+            if confirm is not True:
+                raise ValueError("Confirme a limpeza dos dados temporários.")
+            queue = self.queue.clear(
+                include_uncertain=include_uncertain,
+                confirm_uncertain=confirm_uncertain,
+            )
+            for name in ("groups.json", "discovery.json"):
+                self.repository.set(name, copy.deepcopy(LocalRepository.DEFAULTS[name]))
+            draft = self.repository.get("draft.json")
+            draft["selected_group_urls"] = []
+            self.repository.set("draft.json", draft)
+            return {
+                "ok": True, "queue": queue,
+                "settings": self._get_settings(),
+                "cookies": cookie_summary(self.repository.get("cookies.json").get("cookies", [])),
+            }
+        except Exception as exc:
+            return self._error(exc)
+
     def get_queue(self) -> dict[str, Any]:
-        return {"ok": True, "queue": self.queue.get_state()}
+        return {"ok": True, "queue": self._queue_snapshot()}
 
     def export_report(self):
         try:
@@ -302,7 +579,7 @@ class DesktopAPI:
     def _cookies_from_payload(self, raw: Any) -> list[dict[str, Any]]:
         if isinstance(raw, str):
             raw = json.loads(raw)
-        return normalize_cookies(raw)
+        return normalize_cookies(raw, allow_duplicates=True)
 
     def save_cookies(self, raw: Any) -> dict[str, Any]:
         try:
@@ -357,6 +634,11 @@ class DesktopAPI:
         try:
             self.queue.stop()
             self.groups.stop()
+            # Do not leave a worker writing into a data directory while the
+            # application is being closed. Browser operations are bounded by
+            # their own timeouts; these joins are only a graceful shutdown aid.
+            self.queue.join(timeout=5)
+            self.groups.join(timeout=5)
         finally:
             if self.browser is not None:
                 self.browser.close()
@@ -371,8 +653,12 @@ def copy_draft(value: dict[str, Any]) -> dict[str, Any]:
     # Media paths are deliberately not sent to the JavaScript webview.
     result = json.loads(json.dumps(value, ensure_ascii=False, default=str))
     for variation in result.get("variations", []):
-        for photo in variation.get("photos", []):
-            photo.pop("path", None)
+        for key in ("photos", "media"):
+            references = variation.get(key) or []
+            if isinstance(references, list):
+                for photo in references:
+                    if isinstance(photo, dict):
+                        photo.pop("path", None)
         if isinstance(variation.get("video"), dict):
             variation["video"].pop("path", None)
     return result

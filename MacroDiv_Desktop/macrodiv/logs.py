@@ -14,7 +14,7 @@ from typing import Any
 class LogManager:
     def __init__(self, directory: str | os.PathLike[str]):
         self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
+        # Opening the UI must not touch the log folder until there is an event.
         self.jsonl_path = self.directory / "envios.jsonl"
         self.txt_path = self.directory / "envios.txt"
         self._lock = threading.RLock()
@@ -48,6 +48,7 @@ class LogManager:
             f"modal_open={modal.get('open')} modal_count={modal.get('count')}\n"
         )
         with self._lock:
+            self.directory.mkdir(parents=True, exist_ok=True)
             with self.jsonl_path.open("a", encoding="utf-8") as handle:
                 handle.write(line)
                 handle.flush()

@@ -41,7 +41,7 @@
           <label id="cdpUrlField">URL do CDP<input id="cdpUrl" value="http://127.0.0.1:9222" spellcheck="false"></label>
           <label id="cdpPortField" class="hidden">Porta CDP<input id="cdpPort" type="number" min="1" max="65535" value="9222"></label>
           <label id="profileField" class="hidden">Pasta do perfil<input id="profileDir" placeholder="C:\Users\ Você\AppData\Local\Chromium\User Data"></label>
-          <label id="chromePathField" class="hidden">Executável do Chrome (opcional)<input id="chromePath" placeholder="C:\Arquivos de programas\Google\Chrome\Application\chrome.exe"></label>
+          <label id="chromePathField" class="hidden">Executável do Chrome (opcional)<input id="chromePath" value="C:\playwright-browsers\chromium-1260\chrome-win64\chrome.exe" placeholder="C:\playwright-browsers\chromium-1260\chrome-win64\chrome.exe"></label>
           <button class="btn primary" id="connectBrowser">Conectar / iniciar</button>
         </div>
         <p class="help" id="connectionHelp">No Chrome existente, inicie com <code>--remote-debugging-port=9222</code> e o mesmo perfil que você usa no Facebook. O app não abre uma ponte HTTP.</p>
@@ -75,6 +75,11 @@
           <div class="card">
             <div class="card-heading"><div><h2>Mensagens rotativas</h2><p>Cada destino recebe uma variação, sem repetir a anterior quando houver outra.</p></div><button class="btn secondary small" id="addVariation">+ Adicionar mensagem</button></div>
             <div id="variationsList" class="variations-list"></div>
+            <div class="toolbar">
+              <button class="btn secondary small" id="exportMessages">Salvar mensagens JSON</button>
+              <label class="file-button btn ghost small">Carregar mensagens JSON<input type="file" id="importMessages" accept=".json,application/json"></label>
+            </div>
+            <p class="help" id="messageBundleStatus" role="status">O arquivo JSON contém mensagens e anexos, sem caminhos de outro computador.</p>
             <p class="help">As mensagens e os anexos ficam salvos localmente. Revise textos duplicados antes de iniciar.</p>
           </div>
         </div>
@@ -95,6 +100,14 @@
             <div class="card-heading"><div><h2>Fila atual</h2><p id="queueRunLabel">Nenhuma execução</p></div><span class="badge soft" id="queueState">Pronto</span></div>
             <div class="stats" id="queueStats"><span>0 total</span><span class="success">0 sucesso</span><span class="failure">0 falha</span><span class="uncertain">0 incerto</span></div>
             <div id="queueItems" class="queue-items"><p class="empty">Os envios aparecerão aqui.</p></div>
+            <div class="toolbar">
+              <button class="btn secondary small" id="pauseQueue">Pausar</button>
+              <button class="btn secondary small" id="resumeQueue">Retomar</button>
+              <button class="btn danger small" id="abortQueue">Abortar</button>
+              <button class="btn ghost small" id="requeueFailed">Reenfileirar falhas</button>
+              <button class="btn ghost small" id="clearFailed">Limpar falhas</button>
+              <button class="btn ghost small" id="clearQueue">Limpar fila</button>
+            </div>
             <button class="btn ghost full" id="exportReport">Exportar relatório JSON</button>
           </div>
         </aside>
@@ -110,9 +123,9 @@
       <div class="card">
         <div class="card-heading"><div><h2>Biblioteca</h2><p>Filtre, selecione e envie os destinos para a publicação.</p></div><span class="badge soft" id="groupCount">0 grupos</span></div>
         <div class="filters"><label>Nome contém<input id="groupKeyword" placeholder="Ex.: vendas, tecnologia"></label><label>Combinar<select id="groupMatch"><option value="all">Todos os termos</option><option value="any">Qualquer termo</option></select></label><label>Mín. membros<input id="groupMinMembers" type="number" min="0"></label><label>Tipo<select id="groupTypeFilter"><option value="all">Todos</option><option value="sale">Vendas</option><option value="discussion">Discussão</option><option value="normal">Comuns</option><option value="unknown">Não identificados</option></select></label><label class="check"><input type="checkbox" id="groupPostable"> Postar agora</label><label>Ordenar<select id="groupSort"><option value="relevance">Relevância</option><option value="members">Membros</option><option value="name">Nome</option></select></label><button class="btn secondary" id="applyGroupFilters">Filtrar</button></div>
-        <div class="toolbar"><button class="btn secondary small" id="selectFiltered">Selecionar resultados</button><button class="btn ghost small" id="selectAllGroups">Selecionar todos</button><button class="btn ghost small" id="clearAllGroups">Desmarcar todos</button><button class="btn primary small" id="useSelectedGroups">Usar selecionados na publicação</button></div>
+        <div class="toolbar"><button class="btn secondary small" id="selectFiltered">Selecionar resultados</button><button class="btn ghost small" id="selectAllGroups">Selecionar todos</button><button class="btn ghost small" id="clearAllGroups">Desmarcar todos</button><button class="btn primary small" id="useSelectedGroups">Usar selecionados na publicação</button><button class="btn ghost small" id="clearGroupResults">Limpar resultados salvos</button></div>
         <div class="table-wrap"><table class="data-table"><thead><tr><th></th><th>Grupo</th><th>Tipo</th><th>Membros</th><th>Disponível</th><th>Link</th></tr></thead><tbody id="groupResults"></tbody></table></div>
-        <div id="discoveryWrap" class="hidden"><h3>Resultados da busca</h3><div class="table-wrap"><table class="data-table"><thead><tr><th></th><th>Grupo</th><th>Tipo</th><th>Membros</th><th>Disponível</th><th>Link</th></tr></thead><tbody id="discoveryResults"></tbody></table></div></div>
+        <div id="discoveryWrap" class="hidden"><h3>Resultados da busca</h3><div class="toolbar"><button class="btn secondary small" id="selectDiscovery">Selecionar resultados</button><button class="btn ghost small" id="selectAllDiscovery">Selecionar todos</button><button class="btn ghost small" id="clearDiscovery">Desmarcar todos</button></div><div class="table-wrap"><table class="data-table"><thead><tr><th></th><th>Grupo</th><th>Tipo</th><th>Membros</th><th>Disponível</th><th>Link</th></tr></thead><tbody id="discoveryResults"></tbody></table></div></div>
       </div>
       <div class="card"><details><summary>Adicionar links manualmente</summary><label class="field">Um link direto de grupo por linha<textarea id="manualUrls" rows="5" placeholder="https://www.facebook.com/groups/..."></textarea></label><button class="btn secondary" id="saveManualUrls">Salvar links</button></details></div>
     </section>
@@ -138,7 +151,7 @@
 
     <section class="view" id="view-settings">
       <div class="settings-grid">
-        <div class="card"><div class="card-heading"><div><h2>Preferências</h2><p>Salvas localmente no Desktop.</p></div></div><label class="setting"><div><strong>Incluir imagem ou vídeo</strong><small>Marketplace exige ao menos uma foto.</small></div><input type="checkbox" id="settingsIncludeMedia" checked></label><label class="setting"><div><strong>Abrir em segundo plano</strong><small>Preferência preservada para futuros refinamentos.</small></div><input type="checkbox" id="settingsBackground"></label><div class="form-grid compact"><label class="field">Intervalo mínimo (s)<input id="settingsDelayMin" type="number" min="5"></label><label class="field">Intervalo máximo (s)<input id="settingsDelayMax" type="number" min="5"></label></div><button class="btn primary" id="saveSettings">Salvar configurações</button><div class="inline-status" id="settingsStatus"></div></div>
+        <div class="card"><div class="card-heading"><div><h2>Preferências</h2><p>Salvas localmente no Desktop.</p></div></div><label class="setting"><div><strong>Incluir imagem ou vídeo</strong><small>Marketplace exige ao menos uma foto.</small></div><input type="checkbox" id="settingsIncludeMedia" checked></label><label class="setting"><div><strong>Abrir em segundo plano</strong><small>Preferência preservada para futuros refinamentos.</small></div><input type="checkbox" id="settingsBackground"></label><div class="form-grid compact"><label class="field">Intervalo mínimo (s)<input id="settingsDelayMin" type="number" min="5"></label><label class="field">Intervalo máximo (s)<input id="settingsDelayMax" type="number" min="5"></label></div><button class="btn primary" id="saveSettings">Salvar configurações</button><button class="btn ghost full" id="resetData">Limpar dados temporários</button><div class="inline-status" id="settingsStatus"></div></div>
         <div class="card"><div class="card-heading"><div><h2>Como usar o Chrome</h2><p>Conexão CDP sem servidor local de API.</p></div></div><ol class="steps"><li>Feche todas as janelas do perfil que será usado.</li><li>Abra o Chrome com <code>--remote-debugging-port=9222 --user-data-dir=&quot;C:\caminho\do\perfil&quot;</code>.</li><li>Entre no Facebook normalmente e conecte o Desktop.</li><li>Se preferir, escolha “Iniciar Chromium com perfil” no painel de publicações.</li></ol><p class="help">O modo de inicialização exige o Chromium do Playwright ou informe o caminho do executável do Chrome. O modo de conexão usa o Chrome já instalado.</p></div>
         <div class="card support-card"><img src="assets/pix-doacao.png" alt="QR Code de apoio ao projeto" class="pix-qr"><div><h2>Apoie o projeto</h2><p>Chave PIX (telefone): <strong>11913028882</strong></p><button class="btn secondary" id="copyPix">Copiar chave PIX</button><a class="btn ghost" href="https://link.mercadopago.com.br/sistemsmart" target="_blank" rel="noopener">Abrir Mercado Pago</a></div></div>
       </div>

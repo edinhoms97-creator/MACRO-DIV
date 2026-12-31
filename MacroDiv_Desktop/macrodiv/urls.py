@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 FACEBOOK_HOSTS = {"facebook.com", "www.facebook.com", "m.facebook.com"}
 RESERVED_GROUP_IDS = {
@@ -21,6 +21,27 @@ POST_PATH = re.compile(
     r"^/groups/[^/]+/(?:posts|permalink)/(?:\d+|pfbid[A-Za-z0-9]{15,250})/?$"
 )
 MARKETPLACE_URL = "https://www.facebook.com/marketplace/create/item/"
+
+
+def group_search_url(query: Any) -> str:
+    """Build a Facebook group-search URL without leaving query delimiters raw."""
+    text = str(query or "").strip()
+    if not text:
+        raise ValueError("Informe uma palavra para buscar grupos.")
+    if len(text) > 200:
+        raise ValueError("A busca de grupos deve ter no máximo 200 caracteres.")
+    # quote(..., safe="") is equivalent to encodeURIComponent for the query
+    # value: spaces, slashes, ampersands, question marks and hashes cannot
+    # truncate or add parameters to the Facebook request.
+    return "https://www.facebook.com/search/groups/?q=" + quote(text, safe="")
+
+
+def group_search_fallback_urls(query: Any) -> list[str]:
+    """Return the canonical URL and Facebook's no-trailing-slash variant."""
+    canonical = group_search_url(query)
+    parsed = urlsplit(canonical)
+    alternate = urlunsplit(("https", "www.facebook.com", "/search/groups", parsed.query, ""))
+    return [canonical] if alternate == canonical else [canonical, alternate]
 
 
 def normalize_text(value: Any) -> str:
@@ -100,8 +121,19 @@ def same_group(url: Any, destination: Any) -> bool:
     return bool(expected) and group_base_url(url) == expected
 
 
+def same_marketplace_create(value: Any) -> bool:
+    """Identify only the initial Marketplace item-creation destination."""
+    parsed = _facebook_parts(value)
+    return bool(parsed and parsed.path.rstrip("/") == "/marketplace/create/item")
+
+
 def same_destination(url: Any, destination: Any) -> bool:
-    """Compare a group or Marketplace destination without weakening its identity."""
+    """Compare a group or Marketplace destination without weakening its identity.
+
+    Marketplace may redirect to the created item after a successful post, so
+    this broader comparison is intentionally limited to post-observation.
+    Initial tab selection uses :func:`same_marketplace_create` instead.
+    """
     if destination == MARKETPLACE_URL:
         parsed = _facebook_parts(url)
         return bool(parsed and parsed.path.startswith("/marketplace/"))
