@@ -1615,15 +1615,16 @@ class MarketplaceFlowRunner:
     _CATEGORY_OPTION_JS = """
     (args) => {
         const [aliases, scrollStep] = args;
+        const reset = !!args[2];
         const norm = (value) => String(value || '')
-            .normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().trim();
+            .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+        const rectOf = (el) => el.getBoundingClientRect();
         const visible = (el) => {
-            const rect = el.getBoundingClientRect();
+            const rect = rectOf(el);
             if (rect.width <= 0 || rect.height <= 0) return false;
             const style = window.getComputedStyle(el);
             if (style.visibility === 'hidden' || style.display === 'none') return false;
-            const bottom = rect.top + rect.height;
-            return bottom > 0 && rect.top < window.innerHeight;
+            return rect.top + rect.height > 0 && rect.top < window.innerHeight;
         };
         const match = (text) => {
             const value = norm(text);
@@ -1639,71 +1640,118 @@ class MarketplaceFlowRunner:
                 if (!text || text.length > 80 || !match(text)) continue;
                 // Ignore wrappers that merely contain a deeper matching node.
                 if ([...node.children].some((child) => match(child.innerText || child.textContent || ''))) continue;
-                const rect = node.getBoundingClientRect();
+                const rect = rectOf(node);
                 hits.push({
                     text: text, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2,
-                    top: rect.top, bottom: rect.bottom,
+                    top: rect.top, bottom: rect.top + rect.height,
                 });
             }
             hits.sort((a, b) => a.top - b.top);
             return hits;
         };
-        // The open Category menu/popover: the innermost VISIBLE scrollable
-        // container on top of the page that holds the options - never the
-        // outer column/page scrollbar.  Its center anchors the mouse wheel.
+        // The Category trigger (label/combobox).  Its ancestors are the outer
+        // left column: they are NEVER the menu to scroll.
+        const trigger = [...document.querySelectorAll('label[role="combobox"], label, div[role="combobox"]')]
+            .filter((el) => visible(el) && norm(el.innerText || el.textContent || '').includes('categoria'))
+            .sort((a, b) => {
+                const rank = (el) => (el.matches('label[role="combobox"]') ? 0 : el.tagName === 'LABEL' ? 1 : 2);
+                return rank(a) - rank(b);
+            })[0] || null;
+        const scrollable = (el) => !!el && el.scrollHeight > el.clientHeight + 4;
+        const bigViewport = (node) => {
+            const rect = rectOf(node);
+            return rect.height > window.innerHeight * 0.85 && rect.width > window.innerWidth * 0.6;
+        };
+        const triggerClosestScroll = (node) => {
+            // Ancestors of the TRIGGER are the form column: a popover is never
+            // an ancestor of the trigger.
+            if (!trigger) return false;
+            let far = trigger.parentElement;
+            while (far) {
+                if (far === node) return true;
+                far = far.parentElement;
+            }
+            return false;
+        };
+        const isOuterColumn = (node) => {
+            if (!node) return true;
+            // The trigger itself and its ancestors are the form column, never
+            // the popover that holds the options.  Only the candidate itself
+            // is judged: a popover nested inside the column is still the popover.
+            if (trigger && node.contains && node.contains(trigger)) return true;
+            return bigViewport(node) || triggerClosestScroll(node);
+        };
+        const popoverCandidates = () => {
+            const ports = [...document.querySelectorAll(
+                '[role="listbox"], [role="menu"], [role="dialog"], [data-testid="popover"]'
+            )].filter(visible);
+            return ports.filter((port) => !isOuterColumn(port));
+        };
         const menuContainer = () => {
             const options = [...document.querySelectorAll(
                 '[role="option"], [role="menuitem"], [role="listbox"] [role="button"]'
             )].filter(visible);
-            const scrollable = (el) => !!el && el.scrollHeight > el.clientHeight + 4;
-            // Innermost scrollable ancestor of an option: that is the menu
-            // itself, even when the whole column behind it also scrolls.
+            // Innermost scrollable ancestor of an option, skipping anything
+            // that belongs to the outer column/page (or contains the trigger).
             for (const option of options) {
                 let node = option.parentElement;
                 while (node && node !== document.body && node !== document.documentElement) {
-                    if (scrollable(node)) return node;
+                    if (scrollable(node) && !isOuterColumn(node)) return node;
                     node = node.parentElement;
                 }
             }
-            // Fallback: a visible listbox/menu/dialog portal that scrolls.
-            const portals = [...document.querySelectorAll('[role="listbox"], [role="menu"], [role="dialog"]')].filter(visible);
-            for (const portal of portals) {
-                if (scrollable(portal)) return portal;
-            }
+            // Virtualised list: options exist but no inner scroller.  Anchor
+            // the wheel on the visible popover/listbox that holds them.
+            const ports = popoverCandidates();
+            const scrollablePort = ports.find((port) => scrollable(port));
+            if (scrollablePort) return scrollablePort;
+            if (ports.length) return ports[0];
             return null;
         };
+        const menu = menuContainer();
+        // Reset the INNER menu scroll before a fresh sweep (never the outer
+        // column scrollTop).
+        if (reset && menu) menu.scrollTop = 0;
         const hits = scan();
         if (hits.length) {
             const chosen = hits[0];
             const target = candidateNodes().find((node) => {
                 const text = (node.innerText || node.textContent || '').trim();
-                return text === chosen.text && Math.abs(node.getBoundingClientRect().top - chosen.top) < 2;
+                return text === chosen.text && Math.abs(rectOf(node).top - chosen.top) < 2;
             });
             if (target) target.scrollIntoView({ block: 'nearest' });
-            const rect = target ? target.getBoundingClientRect() : null;
+            const rect = target ? rectOf(target) : null;
             return {
                 found: true, text: chosen.text,
                 x: rect ? rect.left + rect.width / 2 : chosen.x,
                 y: rect ? rect.top + rect.height / 2 : chosen.y,
+                options: hits.length,
             };
         }
-        const menu = menuContainer();
-        if (menu) {
-            const rect = menu.getBoundingClientRect();
-            const before = menu.scrollTop;
-            menu.scrollTop = before + Number(scrollStep || 360);
-            const center = {
-                left: rect.left, top: rect.top,
-                x: rect.left + rect.width / 2, y: rect.top + rect.height / 2,
-                width: rect.width, height: rect.height,
-                scrollTop: menu.scrollTop, scrolled: menu.scrollTop !== before,
-            };
-            if (menu.scrollTop === before) {
-                return { found: false, atEnd: true, menu: center };
-            }
-            return { found: false, scrolled: 'menu', menu: center };
+        if (!menu) {
+            return { found: false, menu: null, options: 0 };
         }
-        return { found: false, needsWheel: true, menu: null };
+        const rect = rectOf(menu);
+        const center = {
+            left: rect.left, top: rect.top,
+            x: rect.left + rect.width / 2, y: rect.top + rect.height / 2,
+            width: rect.width, height: rect.height,
+            scrollTop: menu.scrollTop,
+            scrollHeight: menu.scrollHeight, clientHeight: menu.clientHeight,
+        };
+        const step = Number(scrollStep || 0);
+        if (step <= 0) {
+            // Probe only: report the open popover and its center.
+            return { found: false, menu: center, options: 0 };
+        }
+        const before = menu.scrollTop;
+        menu.scrollTop = before + step;
+        center.scrollTop = menu.scrollTop;
+        center.scrolled = menu.scrollTop !== before;
+        if (!center.scrolled) {
+            return { found: false, atEnd: true, menu: center, options: 0 };
+        }
+        return { found: false, scrolled: 'menu', menu: center, options: 0 };
     }
     """
 
@@ -1776,6 +1824,47 @@ class MarketplaceFlowRunner:
         aliases = self._category_aliases(option_text)
         label_list = [str(label) for label in (labels or ("Categoria",))]
         last_reason = "category_not_confirmed"
+        last_trigger_text = ""
+        last_menu: Dict[str, Any] | None = None
+
+        def mouse_of() -> Any:
+            return getattr(page, "mouse", None)
+
+        def close_open_menu() -> None:
+            """Close a residual open listbox with a neutral click (never Escape)."""
+            mouse = mouse_of()
+            if mouse is None:
+                return
+            try:
+                mouse.click(5, 5)
+                self._sleep_for(0.3)
+            except Exception:
+                pass
+
+        def open_combobox(attempt_index: int) -> bool:
+            """Open a FRESH Category listbox from the trigger (clean reopen)."""
+            nonlocal box
+            trigger = self._first_visible(scope, self._choice_trigger_selectors(tuple(label_list)))
+            # Whether the trigger moved or not, a residual listbox from the
+            # previous attempt (e.g. "Ferramentas" already selected) is closed
+            # before opening again, so the sweep always starts from a clean menu.
+            probe = None
+            try:
+                probe = page.evaluate(self._CATEGORY_OPTION_JS, [aliases, 0, False])
+            except Exception:
+                probe = None
+            if isinstance(probe, dict) and (probe.get("menu") is not None or probe.get("found")):
+                close_open_menu()
+            if isinstance(box, dict) and box.get("ok") and self._mouse_click_at(page, box.get("x"), box.get("y"), box):
+                self._sleep_for(0.5)
+                return True
+            if trigger is None:
+                return False
+            if not self._direct_click_trigger(page, trigger, force=attempt_index >= 2):
+                return False
+            self._sleep_for(0.5)
+            return True
+
         for attempt in range(max(1, int(budget))):
             if self._aborted():
                 break
@@ -1801,37 +1890,40 @@ class MarketplaceFlowRunner:
                 trigger = self._first_visible(scope, self._choice_trigger_selectors(tuple(label_list)))
                 if trigger is None:
                     last_reason = str((box or {}).get("reason") or "trigger_not_found") if isinstance(box, dict) else "trigger_not_found"
-                    self._write_category_failure_log(last_reason, label_list, option_text, box)
+                    self._write_category_failure_log(last_reason, label_list, option_text, box, last_trigger_text)
                     return False
                 shown = self._choice_key(self._text_of(trigger))
+                last_trigger_text = str(self._text_of(trigger) or "")
                 if self._trigger_category_matches(shown, wanted):
                     self._last_choice_variant = "click_mouse_click"
                     self._log_choice_variant("categoria", "click_mouse_click", label_list, option_text, {"already": True})
                     return True
-                # Open the menu with a click on the box.
-                if not self._direct_click_trigger(page, trigger, force=attempt >= 2):
+                # Open a fresh combobox (closes a residual menu first).
+                if not open_combobox(attempt):
                     last_reason = "category_trigger_click_failed"
                     self._sleep_for(0.4)
                     continue
-                self._sleep_for(0.5)
             else:
                 shown = self._choice_key(box.get("text"))
+                last_trigger_text = str(box.get("text") or "")
                 if self._trigger_category_matches(shown, wanted):
                     self._last_choice_variant = "click_mouse_click"
                     self._log_choice_variant("categoria", "click_mouse_click", label_list, option_text, {"already": True})
                     return True
-                if not self._mouse_click_at(page, box.get("x"), box.get("y"), box):
-                    trigger = self._first_visible(scope, self._choice_trigger_selectors(tuple(label_list)))
-                    if trigger is None or not self._direct_click_trigger(page, trigger, force=True):
-                        last_reason = "category_trigger_click_failed"
-                        self._sleep_for(0.4)
-                        continue
-                self._sleep_for(0.5)
-            # Scan the menu (incremental scroll) and apply the option.
+                # Trigger holds another value ("Ferramentas") or is empty:
+                # reopen the combobox cleanly before sweeping the popover.
+                if not open_combobox(attempt):
+                    last_reason = "category_trigger_click_failed"
+                    self._sleep_for(0.4)
+                    continue
+            # Sweep ONLY the inner scrollable container of the open popover,
+            # anchored at its center (never the outer column scrollTop).
             hit = None
-            for _scan in range(8):
+            reset = True
+            last_menu = None
+            for _scan in range(14):
                 try:
-                    result = page.evaluate(self._CATEGORY_OPTION_JS, [aliases, 360])
+                    result = page.evaluate(self._CATEGORY_OPTION_JS, [aliases, 360, reset])
                 except Exception as exc:
                     result = None
                     last_reason = f"category_option_scan_error: {exc}"
@@ -1841,29 +1933,29 @@ class MarketplaceFlowRunner:
                 if isinstance(result, dict) and result.get("found"):
                     hit = result
                     break
-                if isinstance(result, dict) and result.get("needsWheel"):
-                    try:
-                        mouse = getattr(page, "mouse", None)
-                        if mouse is not None:
-                            mouse.wheel(0, 300)
-                        else:
+                menu = result.get("menu") if isinstance(result, dict) else None
+                if isinstance(menu, dict):
+                    last_menu = menu
+                else:
+                    if _scan == 0:
+                        # The combobox did not mount its listbox yet: click the
+                        # trigger once more and retry the probe.
+                        if not open_combobox(attempt):
                             break
-                    except Exception:
-                        break
-                elif isinstance(result, dict) and result.get("atEnd"):
+                        continue
+                    last_reason = "category_menu_not_open"
                     break
-                elif isinstance(result, dict) and isinstance(result.get("menu"), dict):
-                    # The inner menu/popover scrolled by scrollTop: move the
-                    # mouse to the center of that container and wheel there,
-                    # so the outer column/page never takes the scroll.
-                    menu = result["menu"]
-                    try:
-                        mouse = getattr(page, "mouse", None)
-                        if mouse is not None and menu.get("x") is not None:
-                            mouse.move(float(menu.get("x")), float(menu.get("y")))
-                            mouse.wheel(0, 240)
-                    except Exception:
-                        pass
+                try:
+                    mouse = mouse_of()
+                    if mouse is not None and menu.get("x") is not None:
+                        mouse.move(float(menu.get("x")), float(menu.get("y")))
+                        mouse.wheel(0, 240)
+                except Exception:
+                    pass
+                reset = False
+                if isinstance(result, dict) and result.get("atEnd"):
+                    # The last viewport was already scanned by the JS call.
+                    break
                 self._sleep_for(0.2)
             if hit:
                 applied = self._mouse_click_at(page, hit.get("x"), hit.get("y"))
@@ -1879,12 +1971,14 @@ class MarketplaceFlowRunner:
                 if applied:
                     self._sleep_for(0.4)
                     confirmed_text = self._read_trigger_text(page, scope, label_list)
+                    last_trigger_text = str(confirmed_text or "")
                     if self._trigger_category_matches(self._choice_key(confirmed_text), wanted):
                         self._last_choice_variant = "click_mouse_click"
                         self._log_choice_variant(
                             "categoria", "click_mouse_click", label_list, option_text,
                             {"attempt": attempt + 1, "option": hit.get("text"),
-                             "trigger_text": str(confirmed_text)[:80]},
+                             "trigger_text": str(confirmed_text)[:80],
+                             "menu": last_menu},
                         )
                         return True
                     last_reason = f"category_trigger_not_updated: {str(confirmed_text)[:60]}"
@@ -1892,13 +1986,8 @@ class MarketplaceFlowRunner:
                     last_reason = "category_option_click_failed"
             else:
                 last_reason = "category_option_not_found"
-            # Reopen next attempt; close the listbox with a neutral click (never Escape).
-            try:
-                mouse = getattr(page, "mouse", None)
-                if mouse is not None:
-                    mouse.click(5, 5)
-            except Exception:
-                pass
+            # Close the listbox for the next clean reopen (never Escape).
+            close_open_menu()
             self._sleep_for(0.5)
         # Final fallback: keyboard (ArrowDown + Enter), still confirmed on the trigger.
         trigger = self._first_visible(scope, self._choice_trigger_selectors(tuple(label_list)))
@@ -1909,7 +1998,7 @@ class MarketplaceFlowRunner:
                 self._last_choice_variant = "click_mouse_click_keyboard_fallback"
                 self._log_choice_variant("categoria", "click_mouse_click_keyboard_fallback", label_list, option_text)
                 return True
-        self._write_category_failure_log(last_reason, label_list, option_text, box)
+        self._write_category_failure_log(last_reason, label_list, option_text, box, last_trigger_text)
         return False
 
     def _trigger_category_matches(self, shown: str, wanted: str) -> bool:
@@ -1959,6 +2048,7 @@ class MarketplaceFlowRunner:
 
     def _write_category_failure_log(
         self, reason: str, labels: Sequence[str], option_text: str, detail: Any = None,
+        trigger_text: str = "",
     ) -> None:
         """Diagnostic record + a readable file in Downloads when Category fails."""
         record = self._base_record(
@@ -1970,6 +2060,7 @@ class MarketplaceFlowRunner:
             "error": None, "reason": "categoria_click_mouse_click_failed",
             "campo": "categoria", "variante": "click_mouse_click", "opcao": str(option_text),
             "labels": [str(label) for label in labels or ()], "detail": reason,
+            "trigger_text": str(trigger_text or ""),
         })
         try:
             self._log(record)
@@ -1987,6 +2078,7 @@ class MarketplaceFlowRunner:
                 f"labels: {list(labels or ())}",
                 f"url: {getattr(self, '_flow_destination', '')}",
                 f"indice: {getattr(self, '_current_index', None)}",
+                f"trigger: {trigger_text or '-'}",
                 f"detalhe: {json.dumps(detail, ensure_ascii=False, default=str) if detail is not None else '-'}",
             ]
             target.write_text("\n".join(lines) + "\n", encoding="utf-8")
