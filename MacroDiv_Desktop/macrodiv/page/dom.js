@@ -20,7 +20,7 @@
   const excluded = `${editorExcluded},[contenteditable="true"]`;
   const interactive = 'button,a[href],[role="button"],[role="link"],[tabindex="0"]';
   const publishPattern = /^(publicar|postar|post|publish|publicar agora|post now)(?:\s*\d+)?$/;
-  const openerPattern = /^(escreva algo|write something|crie(?: uma)? publicacao|criar publicacao|nova publicacao|novo post|create post|no que voce esta pensando|what's on your mind|adicionar publicacao|add post)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
+  const openerPattern = /^(escreva algo|write something|crie(?: uma)? publicacao|criar (?:uma )?(?:publicacao|post)|nova publicacao|novo post|create post|no que voce esta pensando|what's on your mind|adicionar publicacao|add post)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
   const discussionPattern = /^(discussao|discussion)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
   const fieldPatterns = {
     title: /^(titulo|title|o que voce esta vendendo\??|what are you selling\??)$/,
@@ -77,7 +77,16 @@
       if (!root || root === document.body || hasSaleFields(root)) return false;
       const described = labels(editor).some(label => /^(escreva algo|write something|crie(?: uma)? publicacao|criar publicacao|nova publicacao|novo post|create post|no que voce esta pensando|what's on your mind|mensagem|descricao|description)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/.test(label));
       const textbox = editor.matches('[contenteditable="true"][role="textbox"]');
-      const context = described || textbox || !!findPublish(root, false) || !!findOpener(root, false) || !!root.querySelector('input[type="file"]');
+      const dialog = editor.closest('[role="dialog"]');
+      const composerEditor = editor.matches('[contenteditable="true"],textarea');
+      // An already-open or already-filled dialog can have no editor label,
+      // publish button, or file input mounted yet. Require composer context in
+      // that dialog, rather than accepting any contenteditable in any modal.
+      const dialogComposer = !!dialog && composerEditor && (
+        textbox || described || labels(dialog).some(label => openerPattern.test(label)) ||
+        !!findPublish(dialog, false) || !!findOpener(dialog, false) || !!dialog.querySelector('input[type="file"]')
+      );
+      const context = dialogComposer || described || textbox || !!findPublish(root, false) || !!findOpener(root, false) || !!root.querySelector('input[type="file"]');
       if (!context) return false;
       const siblings = editors.filter(other => root.contains(other) && visible(other) && !other.closest(editorExcluded));
       return !root.matches('main,[role="main"]') || siblings.length === 1;
@@ -92,15 +101,20 @@
       if (editor.matches('[contenteditable="true"][role="textbox"]')) score -= 2;
       return { editor, root, score };
     });
-    candidates.sort((left, right) => left.score - right.score);
+    candidates.sort((left, right) => {
+      const leftDialog = !!left.editor.closest('[role="dialog"]');
+      const rightDialog = !!right.editor.closest('[role="dialog"]');
+      if (leftDialog !== rightDialog) return leftDialog ? -1 : 1;
+      return left.score - right.score;
+    });
     return candidates[0] || null;
   }
   function composerRoot(editor) {
-    // Python obtains the editor and root from the same snapshot.  This guard
-    // prevents a React remount between two handle lookups from pairing a root
-    // and an editor belonging to different dialogs.
-    const current = findComposer();
-    return current && current.editor === editor ? current.root : null;
+    // Derive the root from this exact editor handle. Re-running findComposer()
+    // here can pair a new dialog with an old editor during a React remount.
+    if (!editor?.isConnected) return null;
+    const root = rootForEditor(editor);
+    return root && root !== document.body ? root : null;
   }
   function findOpener(root = document, requireEnabled = true) {
     const candidates = [];
@@ -172,9 +186,11 @@
     editor.blur();
   }
   function dialogState() {
-    const dialogs = [...document.querySelectorAll('div[role="dialog"]')].filter(visible);
-    const busy = dialogs.some(dialog => dialog.getAttribute('aria-busy') === 'true' || [...dialog.querySelectorAll('[role="progressbar"],[aria-busy="true"]')].some(visible));
-    return { count: dialogs.length, open: dialogs.length > 0, closed: dialogs.length === 0, busy, urls: dialogs.map(dialog => dialog.getAttribute('aria-label') || '') };
+    const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(visible);
+    const busy = dialogs.some(dialog => dialog.getAttribute('aria-busy') === 'true' || [...dialog.querySelectorAll('[role="progressbar"],[aria-busy="true"],[data-testid*="skeleton" i],[data-testid*="spinner" i],[class*="skeleton" i],[class*="spinner" i]')].some(visible));
+    const composer = dialogs.some(dialog => !!dialog.querySelector('[contenteditable="true"],textarea'));
+    const reason = busy ? 'dialog_busy' : dialogs.length ? 'dialog_open' : 'dialog_closed';
+    return { count: dialogs.length, open: dialogs.length > 0, closed: dialogs.length === 0, busy, composer, reason, urls: dialogs.map(dialog => dialog.getAttribute('aria-label') || '') };
   }
   function saleDialog() {
     const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(dialog => visible(dialog) && hasSaleFields(dialog));
@@ -215,7 +231,8 @@
     return { attachments, visual };
   }
   function busy(root) {
-    return !!root && (root.getAttribute('aria-busy') === 'true' || [...root.querySelectorAll('[role="progressbar"],[aria-busy="true"]')].some(visible));
+    const blocking = '[role="progressbar"],[aria-busy="true"],[data-testid*="skeleton" i],[data-testid*="spinner" i],[class*="skeleton" i],[class*="spinner" i]';
+    return !!root && (root.getAttribute('aria-busy') === 'true' || [...root.querySelectorAll(blocking)].some(visible));
   }
   function fileInputs(kind, root = null) {
     const pattern = kind === 'video' ? /video|\.(?:mp4|mov|m4v|webm)/i : /image|\.(?:jpe?g|png|webp|heic|avif)/i;

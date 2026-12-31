@@ -54,6 +54,53 @@ def filter_log_entries(
     return result
 
 
+def normalize_modal(modal: Any) -> dict[str, Any]:
+    """Fill dialog fields from the strongest observed snapshot.
+
+    Unknown values stay unknown; a count, an explicit open state, or a closed
+    state is enough to derive the other fields without claiming a publication.
+    """
+    if not isinstance(modal, dict):
+        return {"open": None, "closed": None, "count": None, "reason": "not_observed"}
+    result = dict(modal)
+    count = result.get("count")
+    if isinstance(count, bool):
+        count = None
+    elif count is not None:
+        try:
+            count = int(count)
+        except (TypeError, ValueError):
+            count = None
+        if count is not None and count < 0:
+            count = None
+    open_value = result.get("open") if isinstance(result.get("open"), bool) else None
+    closed_value = result.get("closed") if isinstance(result.get("closed"), bool) else None
+    if count is not None:
+        open_value = count > 0
+        closed_value = count == 0
+    else:
+        if open_value is not None and closed_value is None:
+            closed_value = not open_value
+        if closed_value is not None and open_value is None:
+            open_value = not closed_value
+        if open_value is False or closed_value is True:
+            count = 0
+    if result.get("reason"):
+        reason = str(result["reason"])
+    elif result.get("busy") is True and open_value:
+        reason = "dialog_busy"
+    elif open_value:
+        reason = "dialog_open"
+    elif closed_value:
+        reason = "dialog_closed"
+    elif all(result.get(key) is None for key in ("open", "closed", "count", "busy")):
+        reason = "not_observed"
+    else:
+        reason = "dialog_unknown"
+    result.update({"open": open_value, "closed": closed_value, "count": count, "reason": reason})
+    return result
+
+
 class LogManager:
     def __init__(self, directory: str | os.PathLike[str]):
         self.directory = Path(directory)
@@ -69,6 +116,11 @@ class LogManager:
     def record(
         self, submission_id: str, event: str, **fields: Any,
     ) -> dict[str, Any]:
+        raw_modal = fields.pop("modal", None)
+        modal = normalize_modal(raw_modal) if isinstance(raw_modal, dict) else raw_modal
+        reason = fields.pop("reason", None)
+        if reason is None and isinstance(modal, dict) and modal.get("reason") not in {"not_observed", "dialog_unknown"}:
+            reason = modal.get("reason")
         entry = {
             "ts": self.now(), "log_id": uuid.uuid4().hex,
             "submission_id": submission_id, "event": event,
@@ -77,27 +129,43 @@ class LogManager:
             "url": fields.pop("url", None),
             "grupo_url": fields.pop("grupo_url", fields.pop("destination", None)),
             "error": fields.pop("error", None),
-            "reason": fields.pop("reason", None),
-            "modal": fields.pop("modal", None),
+            "reason": reason,
+            "modal": modal,
             **fields,
         }
         line = json.dumps(entry, ensure_ascii=False, default=str) + "\n"
         reason = entry.get("reason") or entry.get("error") or "-"
-        modal = entry.get("modal") or {}
+        modal = entry.get("modal") if isinstance(entry.get("modal"), dict) else {}
         txt = (
             f"[{entry['ts']}] id={entry['log_id']} submission={submission_id} "
             f"event={event} attempt={entry['attempt']} strategy={entry.get('strategy')} "
             f"url={entry.get('url') or ''} reason={reason} "
-            f"modal_open={modal.get('open')} modal_count={modal.get('count')}\n"
+            f"modal_open={modal.get('open')} modal_closed={modal.get('closed')} "
+            f"modal_count={modal.get('count')} modal_reason={modal.get('reason') or 'not_observed'}\n"
         )
         with self._lock:
             self.directory.mkdir(parents=True, exist_ok=True)
+            # Both files are written under the same lock and synchronized before
+            # the event is acknowledged. An OS error is never hidden as a log
+            # success; callers can then preserve the uncertain publication state.
             with self.jsonl_path.open("a", encoding="utf-8") as handle:
                 handle.write(line)
                 handle.flush()
+                os.fsync(handle.fileno())
             with self.txt_path.open("a", encoding="utf-8") as handle:
                 handle.write(txt)
                 handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                directory_fd = os.open(self.directory, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError:
+                # Directory fsync is not available on every supported platform;
+                # the two file fsync operations above are the required barrier.
+                pass
         return entry
 
     def read_jsonl(self, limit: int = 100, filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:

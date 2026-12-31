@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
+from .readiness import PAGE_READY_MODES, PageLoadTimeout, goto_with_reload, wait_for_page_ready
 from .storage import DEFAULT_CHROME_PATH
 from .urls import MARKETPLACE_URL, group_base_url, same_group, same_marketplace_create
 
@@ -223,23 +224,34 @@ class BrowserService:
             raise BrowserNotConnected("Conecte ou inicie o Chromium antes de continuar.")
         return self._context
 
-    def page_for_destination(self, destination: str, create: bool = True, key: str | None = None) -> Any:
+    def page_for_destination(self, destination: str, create: bool = True, key: str | None = None, readiness: str | None = None) -> Any:
         """Select an exact destination tab, or create one controlled tab.
 
         An existing tab is never guessed when several tabs match the same group.
         A tab previously created by this app is preferred because it is known to
-        belong to the current controlled session.
+        belong to the current controlled session. When ``readiness`` is supplied,
+        the DOM barrier runs before the caller can open or inspect a composer.
         """
         context = self._require_context()
+        if readiness is not None and readiness not in PAGE_READY_MODES:
+            raise ValueError(f"Modo de carregamento inválido: {readiness}")
         key = key or destination
         is_marketplace = destination in {"marketplace", MARKETPLACE_URL}
         navigation_destination = MARKETPLACE_URL if destination == "marketplace" else destination
         if not is_marketplace and not group_base_url(destination):
             raise ValueError("Destino de grupo inválido.")
         mapped = self._controlled.get(key)
+        navigated = False
+        reload_budget = [0]
         if mapped is not None and not mapped.is_closed():
             matches = same_marketplace_create(mapped.url) if is_marketplace else same_group(mapped.url, destination)
             if matches and not self._page_not_found(mapped):
+                if readiness:
+                    if readiness in {"composer", "sale"}:
+                        mapped.bring_to_front()
+                    # A reused tab may contain a draft; never reload it merely
+                    # because its readiness wait needs more time.
+                    wait_for_page_ready(mapped, readiness, allow_reload=False)
                 return mapped
             self._controlled.pop(key, None)
         if is_marketplace:
@@ -260,13 +272,20 @@ class BrowserService:
             return None
         else:
             page = context.new_page()
-            response = page.goto(navigation_destination, wait_until="domcontentloaded", timeout=60000)
+            navigated = True
+            response = goto_with_reload(page, navigation_destination, reload_budget)
             if self._response_failed(response) or self._page_not_found(page):
                 raise BrowserError(f"A navegação para o destino {navigation_destination} abriu uma página de erro.")
             valid_destination = same_marketplace_create(page.url) if is_marketplace else same_group(page.url, destination)
             if not valid_destination:
                 raise BrowserError("O Facebook não abriu o destino exato solicitado; nenhum envio foi autorizado.")
         self._controlled[key] = page
+        if readiness:
+            if readiness in {"composer", "sale"}:
+                page.bring_to_front()
+            wait_for_page_ready(
+                page, readiness, reload_budget=reload_budget, allow_reload=navigated,
+            )
         return page
 
     @staticmethod
@@ -291,12 +310,12 @@ class BrowserService:
         except Exception:
             return False
 
-    def _goto_tool_page(self, page: Any, url: str, fallback_urls: list[str] | None = None) -> Any:
+    def _goto_tool_page(self, page: Any, url: str, fallback_urls: list[str] | None = None, reload_budget: list[int] | None = None) -> Any:
         candidates = list(dict.fromkeys([url, *(fallback_urls or [])]))
         last_error: BaseException | None = None
         for candidate in candidates:
             try:
-                response = page.goto(candidate, wait_until="domcontentloaded", timeout=60000)
+                response = goto_with_reload(page, candidate, reload_budget)
                 final_url = str(getattr(page, "url", "") or "")
                 if self._response_failed(response) or self._page_not_found(page):
                     last_error = BrowserError(f"A navegação para {candidate} abriu uma página de erro.")
@@ -311,6 +330,10 @@ class BrowserService:
                     last_error = BrowserError(f"A navegação para {candidate} terminou em outro endereço: {final_url}")
                     continue
                 return page
+            except PageLoadTimeout:
+                # A failed initial reload is not permission to start on another
+                # URL without completing the requested loading barrier.
+                raise
             except Exception as exc:
                 # A timeout can leave a usable page, but it is not proof that
                 # the requested URL loaded. Try the explicit fallback instead
@@ -320,21 +343,29 @@ class BrowserService:
             raise last_error
         raise BrowserError("Não foi possível abrir a página solicitada.")
 
-    def tool_page(self, key: str, url: str, prefix: str | None = None, fallback_urls: list[str] | None = None) -> Any:
+    def tool_page(self, key: str, url: str, prefix: str | None = None, fallback_urls: list[str] | None = None, readiness: str | None = None) -> Any:
         """Open/reuse a read-only tool tab in the same authenticated context.
 
         ``fallback_urls`` is used for Facebook routes that occasionally reject
         a canonical search URL.  The exact requested URL is always checked so a
         reused tab cannot silently keep an old query string.
         """
+        if readiness is not None and readiness not in PAGE_READY_MODES:
+            raise ValueError(f"Modo de carregamento inválido: {readiness}")
         context = self._require_context()
         page = self._tool_pages.get(key)
         if page is None or page.is_closed():
             page = context.new_page()
             self._tool_pages[key] = page
+        reload_budget = [0]
         if self._navigation_matches(page.url, url) and not self._page_not_found(page):
+            if readiness:
+                wait_for_page_ready(page, readiness, allow_reload=False)
             return page
-        return self._goto_tool_page(page, url, fallback_urls)
+        page = self._goto_tool_page(page, url, fallback_urls, reload_budget)
+        if readiness:
+            wait_for_page_ready(page, readiness, reload_budget=reload_budget, allow_reload=True)
+        return page
 
     def apply_cookies(self, cookies: list[dict[str, Any]]) -> int:
         def operation(service: "BrowserService") -> int:

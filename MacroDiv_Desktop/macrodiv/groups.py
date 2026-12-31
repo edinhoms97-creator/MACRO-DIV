@@ -218,7 +218,10 @@ class GroupManager:
             url = group_search_url(query)
             fallbacks = group_search_fallback_urls(query)[1:]
             prefix = "https://www.facebook.com/search/groups"
-        page = service.tool_page("group-collection", url, prefix=prefix, fallback_urls=fallbacks)
+        page = service.tool_page(
+            "group-collection", url, prefix=prefix, fallback_urls=fallbacks,
+            readiness="collection",
+        )
         self._inject(page, "collector_runtime.js", "MacroDivCollector")
         # ``library_items`` is the non-destructive raw library.  ``items`` is
         # always the strict filtered projection returned to the UI.
@@ -349,7 +352,11 @@ class GroupManager:
         for index, url in enumerate(urls):
             if self._stop_event.is_set():
                 break
-            page = service.tool_page("group-type", url, prefix=f"https://www.facebook.com/groups/{url.rstrip('/').split('/')[-1]}")
+            page = service.tool_page(
+                "group-type", url,
+                prefix=f"https://www.facebook.com/groups/{url.rstrip('/').split('/')[-1]}",
+                readiness="group",
+            )
             self._inject(page, "group_type.js", "MacroDivGroupType")
             try:
                 outcome = page.evaluate("url => globalThis.MacroDivGroupType.inspectGroupType(url)", url)

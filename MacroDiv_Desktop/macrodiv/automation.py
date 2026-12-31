@@ -11,7 +11,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from .logs import normalize_modal
 from .publisher_text import EditorWriteError, EditorWriter, prepare_message, same_editor_text
+from .readiness import PageLoadTimeout, is_page_timeout
 from .urls import group_base_url, normalize_mode, same_destination, same_group, validate_listing
 from .variations import MAX_IMAGE_BYTES, MAX_VIDEO_BYTES
 
@@ -19,7 +21,8 @@ PAGE_DIR = Path(__file__).resolve().parent / "page"
 RUNTIME_FILES = ("shared.js", "verification.js", "evidence.js", "feed-reader.js", "dom.js")
 TRANSIENT_REASONS = {
     "modal_missing", "modal_changed", "secondary_dialog", "busy",
-    "button_missing", "button_disabled", "geometry_unavailable",
+    "button_missing", "button_disabled", "button_timeout", "geometry_unavailable",
+    "composer_open_timeout", "trigger_timeout",
 }
 
 
@@ -97,6 +100,26 @@ class Publisher:
     def _wait(page, milliseconds: int) -> None:
         page.wait_for_timeout(max(0, int(milliseconds)))
 
+    def _capture_modal(self, page, state: dict[str, Any]) -> dict[str, Any]:
+        """Keep the last real dialog snapshot available to error reporting."""
+        try:
+            state["modal"] = normalize_modal(self._dialog_state(page))
+        except Exception as exc:
+            state["modal_error"] = str(exc)
+            if not isinstance(state.get("modal"), dict):
+                state["modal"] = normalize_modal(None)
+        return state["modal"]
+
+    @staticmethod
+    def _click_before_send(element, reason: str, message: str, timeout_ms: int = 15000) -> None:
+        """Click an opener/review control, never the final Postar button."""
+        try:
+            element.click(force=False, timeout=timeout_ms)
+        except Exception as exc:
+            if is_page_timeout(exc):
+                raise PublishError(reason, message + f" Timeout: {exc}") from exc
+            raise PublishError(reason + "_error", message + f" Erro: {exc}") from exc
+
     def _root_handle(self, root, expression: str):
         """Resolve a control inside the already validated root.
 
@@ -119,6 +142,16 @@ class Publisher:
             reason = error.reason
             message = error.message
             restriction = error.restriction
+        elif isinstance(error, PageLoadTimeout):
+            status = "incerto" if state.get("click_attempted") else "falha"
+            reason = "click_unknown" if state.get("click_attempted") else "page_load_timeout"
+            message = str(error)
+            restriction = False
+        elif is_page_timeout(error):
+            status = "incerto" if state.get("click_attempted") else "falha"
+            reason = "click_unknown" if state.get("click_attempted") else "automation_timeout"
+            message = ("O clique foi acionado, mas a resposta foi interrompida. " if state.get("click_attempted") else "Publicação não acionada: ") + str(error)
+            restriction = False
         else:
             status = "incerto" if state.get("click_attempted") else "falha"
             reason = "click_unknown" if state.get("click_attempted") else "automation_error"
@@ -135,7 +168,8 @@ class Publisher:
             "attempted": clicked, "click_attempted": clicked,
             "click_known": bool(state.get("click_known")), "keepTab": True,
             "baseline": state.get("baseline"), "verification": state.get("verification"),
-            "modal": state.get("modal") or {"open": None, "closed": None, "count": None},
+            "modal": normalize_modal(state.get("modal")),
+            "modal_error": state.get("modal_error"),
             "restriction": restriction, "evidence": {
                 "kind": "observation", "stage": "após o clique" if clicked else "antes do envio",
                 "text": message, "url": state.get("url") or item.get("group_url"), "observedAt": _now_ms(),
@@ -177,10 +211,15 @@ class Publisher:
         variation = item.get("variation") if isinstance(item.get("variation"), dict) else {}
         message = self.prepare_message(item.get("message", variation.get("text", variation.get("message", ""))))
         state["url"] = destination
-        page = service.page_for_destination(destination, create=True, key=item.get("submission_id") or destination)
+        readiness = "composer" if mode == "common" else "sale"
+        page = service.page_for_destination(
+            destination, create=True, key=item.get("submission_id") or destination,
+            readiness=readiness,
+        )
         state["url"] = page.url
         page.bring_to_front()
         self._inject(page)
+        self._capture_modal(page, state)
         self._cancelled(cancel_event, state)
         preflight = page.evaluate("window.MacroDiv.preflight()")
         if preflight.get("blocked"):
@@ -193,9 +232,13 @@ class Publisher:
                     "sale_dialog": "Um formulário de venda ou janela secundária impede o envio comum.",
                 }
                 raise PublishError(reason, messages.get(reason, "A página não permite a publicação neste momento."), restriction=reason == "login_or_verification")
-        if mode in {"common"}:
-            return self._publish_common(page, item, state, message, destination, cancel_event)
-        return self._publish_sale(page, item, state, message, destination, mode, cancel_event)
+        try:
+            if mode in {"common"}:
+                return self._publish_common(page, item, state, message, destination, cancel_event)
+            return self._publish_sale(page, item, state, message, destination, mode, cancel_event)
+        except BaseException:
+            self._capture_modal(page, state)
+            raise
 
     def _composer(self, page):
         # Read one composer snapshot.  Looking up root and editor in separate
@@ -257,14 +300,19 @@ class Publisher:
         return None
 
     def _open_common_composer(self, page, mode: str):
-        composer = self._wait_composer(page, 2)
+        # The readiness barrier has already established a stable page. Prefer
+        # an existing dialog before looking for an opener in the feed.
+        composer = self._wait_composer(page, 4)
         if composer:
             return composer
         if mode == "discussion":
             discussion = self._element(page, "() => window.MacroDiv.findDiscussion()")
             if discussion is not None:
-                discussion.click(force=False, timeout=5000)
-                composer = self._wait_composer(page, 20)
+                self._click_before_send(
+                    discussion, "composer_open_timeout",
+                    "A aba Discussão não ficou estável para abrir o composer; nenhum envio foi acionado.",
+                )
+                composer = self._wait_composer(page, 30)
                 if composer:
                     return composer
         opener = self._element(page, "() => window.MacroDiv.findOpener()")
@@ -272,8 +320,11 @@ class Publisher:
             return None
         # Opening a composer is preparation, not the final POST. If this input
         # fails, we stop rather than opening another composer and risking a duplicate.
-        opener.click(force=False, timeout=5000)
-        return self._wait_composer(page, 30)
+        self._click_before_send(
+            opener, "composer_open_timeout",
+            "O gatilho do composer não ficou visível, habilitado e estável; nenhum envio foi acionado.",
+        )
+        return self._wait_composer(page, 40)
 
     def _write_common_message(self, page, message: str) -> None:
         """Write through Python, then confirm the *current* composer contents.
@@ -295,6 +346,10 @@ class Publisher:
                 self._write_editor(editor, message)
             except EditorWriteError as exc:
                 raise PublishError(exc.reason, exc.message) from exc
+            except Exception as exc:
+                if is_page_timeout(exc):
+                    raise PublishError("editor_write_timeout", "O Facebook não aceitou o texto no editor a tempo; nenhum clique de publicação foi feito.") from exc
+                raise
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             current_composer = self._composer(page)
@@ -324,6 +379,32 @@ class Publisher:
             raise PublishError("media_invalid", "O vídeo deve ter até 200 MB.")
         return paths, video
 
+    def _wait_existing_media(self, page, root, kind: str, expected: int, before: dict[str, Any]) -> dict[str, Any]:
+        """Reuse an exactly matching attachment set without uploading it again."""
+        deadline = time.monotonic() + (180 if kind == "video" else 30)
+        stable = 0
+        counts = before
+        while time.monotonic() < deadline:
+            if not root.evaluate("el => el.isConnected"):
+                raise PublishError("media_root_changed", "O formulário foi substituído durante a leitura da mídia.")
+            counts = root.evaluate("(root, kind) => window.MacroDiv.mediaCounts(root, kind)", kind) or {}
+            busy = root.evaluate("root => window.MacroDiv.busy(root)")
+            attachments = int(counts.get("attachments", 0) or 0)
+            visual = int(counts.get("visual", 0) or 0)
+            if not busy and attachments != expected:
+                raise PublishError("media_conflict", "O composer já contém uma quantidade diferente de mídia; revise os anexos antes de publicar.")
+            ready = not busy and attachments == expected and visual >= expected
+            stable = stable + 1 if ready else 0
+            if stable >= 3:
+                return {
+                    "kind": kind, "expected": expected,
+                    "photos": 0 if kind == "video" else expected,
+                    "video": 1 if kind == "video" else 0,
+                    "preview_required": True, "counts": counts, "reused_existing": True,
+                }
+            self._wait(page, 400)
+        raise PublishError("media_preview", "A mídia já anexada não apresentou todas as pré-visualizações; nenhum clique de publicação foi feito.")
+
     def _attach_media(self, page, item: dict[str, Any], root, supplied: dict[str, Any] | None = None) -> dict[str, Any]:
         if supplied is not None:
             return supplied
@@ -338,6 +419,11 @@ class Publisher:
         if root is None or not root.evaluate("el => el.isConnected"):
             raise PublishError("media_root_missing", "O formulário desapareceu antes do upload.")
         before = root.evaluate("(root, kind) => window.MacroDiv.mediaCounts(root, kind)", kind) or {}
+        existing = int(before.get("attachments", 0) or 0) + int(before.get("visual", 0) or 0)
+        if existing:
+            # A composer reopened with the requested attachment set must not be
+            # uploaded a second time. Any count mismatch is left for review.
+            return self._wait_existing_media(page, root, kind, expected, before)
         input_expression = "(root, kind) => window.MacroDiv.fileInputs(kind, root)[0]?.input || null"
         input_handle = root.evaluate_handle(input_expression, kind)
         file_input = input_handle.as_element()
@@ -386,12 +472,39 @@ class Publisher:
             self._wait(page, 400)
         raise PublishError("media_preview", last_reason + (f" Detalhe: {upload_error}" if upload_error is not None else ""))
 
+    def _active_dialog_root(self, page):
+        return self._element(page, """() => {
+          const dialogs = [...document.querySelectorAll('[role="dialog"]')]
+            .filter(dialog => window.MacroDiv.visible(dialog));
+          return dialogs.find(dialog => dialog.querySelector('[contenteditable="true"],textarea')) || null;
+        }""")
+
     def _identity(self, root) -> dict[str, Any]:
         identity = root.evaluate("root => globalThis.IIFeedReader.identity(root)")
         ready = root.evaluate("identity => globalThis.IIFeedReader.identityReady(identity)", identity)
         if not ready:
             raise PublishError("identity_missing", "Não foi possível identificar com segurança o autor no editor; nenhum clique foi feito.")
         return identity
+
+    def _wait_identity(self, page, root, attempts: int = 20) -> dict[str, Any]:
+        """Wait for identity in the active dialog without changing _identity's adapter contract."""
+        last_error = None
+        for attempt in range(max(1, int(attempts))):
+            try:
+                current_root = root
+                active_root = self._active_dialog_root(page)
+                if active_root is not None:
+                    current_root = active_root
+                elif not root.evaluate("el => el.isConnected"):
+                    current_root = None
+                if current_root is not None:
+                    return self._identity(current_root)
+            except Exception as exc:
+                last_error = exc
+            if attempt + 1 < max(1, int(attempts)):
+                self._wait(page, 250)
+        detail = f" Detalhe: {last_error}" if last_error is not None else ""
+        raise PublishError("identity_missing", "Não foi possível identificar com segurança o autor no editor ativo; nenhum clique foi feito." + detail)
 
     def _same_identity(self, page, before: dict[str, Any], after: dict[str, Any]) -> bool:
         return bool(page.evaluate("""(before, after) => {
@@ -467,22 +580,28 @@ class Publisher:
             if counts.get("attachments", 0) < expected or counts.get("visual", 0) < expected:
                 raise PublishError("media_changed", "A mídia ou sua prévia visual mudou antes do envio.")
         # With media.kind === 'none', no media preview is requested or required.
-        button = self._root_handle(root, "root => window.MacroDiv.findPublish(root, true)")
+        # Include a visible disabled Postar button so the stability wait can
+        # distinguish 'not mounted' from 'Facebook has not enabled it yet'.
+        button = self._root_handle(root, "root => window.MacroDiv.findPublish(root, false)")
         if button is None:
             if allow_next:
                 next_button = self._root_handle(root, "root => window.MacroDiv.findNext(root)")
                 if next_button is not None and (review_state is None or review_state.get("count", 0) < 2):
                     if review_state is not None:
                         review_state["count"] = review_state.get("count", 0) + 1
-                    next_button.click(force=False, timeout=5000)
+                    self._click_before_send(
+                        next_button, "button_timeout",
+                        "O botão de revisão não ficou estável; o envio final não foi acionado.",
+                    )
                     self._wait(page, 900)
                     return self._validate_common(page, item, message, destination, identity, media, allow_next=False, review_state=review_state)
             raise PublishError("button_missing", "Postar/Publicar não está habilitado ou exige uma etapa de revisão.")
-        if not button.is_visible() or not button.is_enabled() or button.get_attribute("aria-disabled") == "true":
+        aria_disabled = button.evaluate("el => !!el.closest('[aria-disabled=\"true\"]')")
+        if not button.is_visible() or not button.is_enabled() or button.get_attribute("aria-disabled") == "true" or aria_disabled:
             raise PublishError("button_disabled", "Postar/Publicar está desabilitado.")
         return root, editor, button
 
-    def _stabilize(self, page, validator: Callable[[], tuple], timeout_ms: int = 9000, stable_ms: int = 1600):
+    def _stabilize(self, page, validator: Callable[[], tuple], timeout_ms: int = 15000, stable_ms: int = 1600):
         deadline = time.monotonic() + timeout_ms / 1000
         stable_since = None
         previous_box = None
@@ -518,31 +637,65 @@ class Publisher:
                     raise
                 stable_since = None
                 previous_box = None
+            except Exception as exc:
+                if not is_page_timeout(exc):
+                    raise
+                # Playwright can time out while waiting for a moving/disabled
+                # control. This is a preparation retry, never a second click.
+                stable_since = None
+                previous_box = None
             self._wait(page, 250)
         raise PublishError("postar_not_stable", "Postar não ficou habilitado e estável a tempo; nenhum clique foi feito.")
 
     def _click_and_observe(self, page, item: dict[str, Any], state: dict[str, Any], validator: Callable[[], tuple], baseline: dict[str, Any], media: dict[str, Any], destination: str, timeout_ms: int = 30000, final_validator: Callable[[], tuple] | None = None) -> dict[str, Any]:
-        (context, stable_box, token) = self._stabilize(page, validator)
-        # Final revalidation is intentionally separate from the stability wait.
-        # It never advances another review step after the target was authorized.
-        context = (final_validator or validator)()
-        button = context[-1]
-        final_box = button.bounding_box()
-        final_token = button.evaluate("el => el.__macroDivPublishToken || ''")
-        if final_token != token or not same_geometry(stable_box, final_box):
-            raise PublishError("target_changed", "O controle de envio mudou antes do clique; nenhum clique foi feito.")
-        state["url"] = page.url
-        state["click_attempted"] = True  # set before the API call: loss of response is uncertain
-        if self.log:
-            self.log.record(item.get("submission_id"), "tentativa", attempt=1, strategy="playwright_native_click", url=page.url, grupo_url=destination, reason="native_click_enviado", modal=self._dialog_state(page))
+        self._capture_modal(page, state)
+        result = None
         try:
-            button.click(force=False, timeout=5000)
-            state["click_known"] = True
-        except Exception as exc:
-            state["click_known"] = False
-            raise PublishError("click_error", f"O clique foi acionado, mas a resposta foi interrompida: {exc}", status="incerto") from exc
-        self._wait(page, 1200)
-        return self._observe(page, item, state, baseline, media, destination, timeout_ms)
+            try:
+                (context, stable_box, token) = self._stabilize(page, validator)
+                # Final revalidation is intentionally separate from the stability
+                # wait. It never advances another review step after authorization.
+                try:
+                    context = (final_validator or validator)()
+                except PublishError:
+                    raise
+                except Exception as exc:
+                    if is_page_timeout(exc):
+                        raise PublishError("button_timeout", "Postar não respondeu a tempo antes do clique; nenhum envio foi acionado.") from exc
+                    raise PublishError("button_not_ready", f"A validação final do botão falhou antes do clique: {exc}") from exc
+            except PublishError:
+                raise
+            except Exception as exc:
+                if is_page_timeout(exc):
+                    raise PublishError("postar_not_stable", "Postar não ficou habilitado e estável a tempo; nenhum clique foi feito.") from exc
+                raise
+            button = context[-1]
+            final_box = button.bounding_box()
+            final_token = button.evaluate("el => el.__macroDivPublishToken || ''")
+            if final_token != token or not same_geometry(stable_box, final_box):
+                raise PublishError("target_changed", "O controle de envio mudou antes do clique; nenhum clique foi feito.")
+            state["url"] = page.url
+            self._capture_modal(page, state)
+            if self.log:
+                self.log.record(item.get("submission_id"), "tentativa", attempt=1, strategy="playwright_native_click", url=page.url, grupo_url=destination, reason="native_click_enviado", modal=state.get("modal"))
+            # Set immediately before the only final API call: loss of its
+            # response is uncertain, while a logging/validation failure is not.
+            state["click_attempted"] = True
+            try:
+                button.click(force=False, timeout=15000)
+                state["click_known"] = True
+            except Exception as exc:
+                state["click_known"] = False
+                raise PublishError("click_error", f"O clique foi acionado, mas a resposta foi interrompida: {exc}", status="incerto") from exc
+            self._wait(page, 1200)
+            result = self._observe(page, item, state, baseline, media, destination, timeout_ms)
+            return result
+        finally:
+            # Preserve the latest real dialog state for logs and error results,
+            # including a failed click or an interrupted observation channel.
+            self._capture_modal(page, state)
+            if isinstance(result, dict) and isinstance(state.get("modal"), dict):
+                result["modal"] = state["modal"]
 
     def _observe(self, page, item: dict[str, Any], state: dict[str, Any], baseline: dict[str, Any], media: dict[str, Any], destination: str, timeout_ms: int) -> dict[str, Any]:
         try:
@@ -552,17 +705,23 @@ class Publisher:
             # into a successful post or retry the click.
             return self._error_result(item, state, PublishError("observation_failed", f"O envio foi acionado, mas a observação falhou: {exc}", status="incerto"))
         try:
-            modal = self._dialog_state(page)
+            modal = normalize_modal(self._dialog_state(page))
             state["modal"] = modal
             state["url"] = page.url
             verification = page.evaluate("() => globalThis.__macroDivMonitor.context()")
             state["verification"] = verification
-        except Exception:
-            modal = {"open": None, "closed": None, "count": None, "busy": None}
+        except Exception as exc:
+            modal = normalize_modal(state.get("modal"))
+            if modal.get("reason") == "not_observed":
+                modal["reason"] = "modal_unavailable"
+            state["modal"] = modal
+            state["modal_error"] = str(exc)
             verification = state.get("verification")
         status = str(monitored.get("status") or "incerto") if isinstance(monitored, dict) else "incerto"
         evidence = monitored.get("evidence") if isinstance(monitored, dict) else None
         reason = str(monitored.get("reason") or monitored.get("motivo") or "observation") if isinstance(monitored, dict) else "observation"
+        if reason == "observation" and modal.get("reason") not in {"not_observed", "dialog_unknown"}:
+            reason = str(modal["reason"])
         message = str(monitored.get("motivo") or monitored.get("reason") or "O Facebook não confirmou a publicação.") if isinstance(monitored, dict) else "O Facebook não confirmou a publicação."
         restriction = status in {"restrito", "suspenso"}
         explicit_failure = (
@@ -609,7 +768,7 @@ class Publisher:
             confirmation = {
                 "confirmed": True, "submissionId": item.get("submission_id"),
                 "strategyId": "t01_native_click", "signal": reason,
-                "dialogStillOpen": not bool(modal.get("closed")), "observedAt": _now_ms(),
+                "dialogStillOpen": modal.get("open"), "observedAt": _now_ms(),
             }
         else:
             confirmation = None
@@ -621,21 +780,25 @@ class Publisher:
             "strategy": {"strategyId": "t01_native_click", "activation": "native", "activated": True},
             "attempted": True, "click_attempted": True, "click_known": bool(state.get("click_known")),
             "keepTab": True, "baseline": baseline, "verification": verification,
-            "modal": modal, "catalogConfirmation": confirmation, "restriction": restriction,
+            "modal": modal, "modal_error": state.get("modal_error"),
+            "catalogConfirmation": confirmation, "restriction": restriction,
             "evidence": evidence or {"kind": "observation", "stage": "após o clique", "text": message, "url": page.url, "observedAt": _now_ms()},
         }
 
     def _publish_common(self, page, item: dict[str, Any], state: dict[str, Any], message: str, destination: str, cancel_event) -> dict[str, Any]:
         composer = self._open_common_composer(page, str(item.get("original_mode") or item.get("mode") or "common"))
         if not composer:
+            self._capture_modal(page, state)
             raise PublishError("editor_missing", "Não foi possível localizar um editor comum ou de Discussão visível; nenhum modo de venda foi usado.")
+        self._capture_modal(page, state)
         self._cancelled(cancel_event, state)
         self._write_common_message(page, message)
         root, _ = self._wait_composer(page, 10) or (None, None)
         if root is None:
             raise PublishError("editor_missing", "O editor fechou ou foi remontado antes do upload.")
         media = self._attach_media(page, item, root)
-        identity = self._identity(root)
+        identity = self._wait_identity(page, root, attempts=20)
+        self._capture_modal(page, state)
         baseline_context = self._arm_baseline(page, item, message, destination, media, identity, "common")
         state["baseline"] = baseline_context["baseline"]
         state["verification"] = baseline_context
@@ -667,6 +830,7 @@ class Publisher:
         root = self._open_sale_form(page, destination)
         if root is None:
             raise PublishError("sale_form_missing", "O formulário de item não foi identificado; nenhuma publicação foi acionada.")
+        self._capture_modal(page, state)
         root = self._fill_sale_fields(page, root, listing, message) or root
         media = self._attach_media(page, item, root)
         if mode == "marketplace" and not media.get("photos"):
@@ -697,7 +861,10 @@ class Publisher:
             }""")
             if opener is None:
                 return None
-            opener.click(force=False, timeout=5000)
+            self._click_before_send(
+                opener, "sale_form_timeout",
+                "O gatilho do formulário de venda não ficou estável; nenhuma publicação foi acionada.",
+            )
             for _ in range(30):
                 root = self._element(page, "() => window.MacroDiv.findSaleRoot?.() || null")
                 if root is not None:
@@ -711,7 +878,10 @@ class Publisher:
         if not root.evaluate("root => !!window.MacroDiv.field(root, 'description') && !!window.MacroDiv.field(root, 'location')"):
             details = root.evaluate_handle("root => [...root.querySelectorAll('button,[role=\"button\"],summary')].find(e => window.MacroDiv.enabled(e) && /^(mais detalhes|more details)$/.test(window.MacroDiv.norm(window.MacroDiv.textOf(e))))").as_element()
             if details is not None:
-                details.click(force=False, timeout=5000)
+                self._click_before_send(
+                    details, "sale_field_timeout",
+                    "A seção de detalhes do anúncio não ficou estável; nenhuma publicação foi acionada.",
+                )
                 self._wait(page, 600)
                 root = self._element(page, "() => window.MacroDiv.findSaleRoot?.() || null") or root
         values = {

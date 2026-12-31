@@ -7,7 +7,7 @@ async function inspectGroupType(expectedUrl) {
   const groupId = value => { try { return new URL(value).pathname.match(/^\/groups\/([\w.-]+)(?:\/|$)/)?.[1] || null; } catch { return null; } };
   const expected = groupId(expectedUrl), started = Date.now();
   const sale = /^(vender algo|vender item|vender um item|sell something|sell an item|grupo de compra e venda|grupo de compras e vendas|buy and sell group|compra e venda|comprar e vender|buy and sell|itens a venda|items for sale)(?:\.\.\.|…)?$/;
-  const composer = /^(escreva algo|write something|crie uma publicacao|criar publicacao|create post|no que voce esta pensando\??|what's on your mind\??)(?:\.\.\.|…)?$/;
+  const composer = /^(escreva algo|write something|crie(?: uma)? publicacao|criar (?:uma )?(?:publicacao|post)|create post|no que voce esta pensando\??|what's on your mind\??)(?:\.\.\.|…)?$/;
   const normal = /^(tipo de grupo[: ]+)?(grupo geral|general group)$/;
   let stableNormal = 0, stableDiscussion = 0, lastNormal = '', lastDiscussion = '';
   function memberNumber(raw, suffix, word) {
