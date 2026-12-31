@@ -10,6 +10,49 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .urls import normalize_text
+
+
+def filter_log_entries(
+    items: list[dict[str, Any]], filters: dict[str, Any] | None = None, **overrides: Any,
+) -> list[dict[str, Any]]:
+    """Filter diagnostic events without changing the incremental log files."""
+    raw = dict(filters or {})
+    raw.update(overrides)
+    status = str(raw.get("status", "all") or "all").strip().lower()
+    aliases = {
+        "all": "all", "todos": "all", "": "all",
+        "erro": "attention", "erros": "attention", "error": "attention", "errors": "attention",
+        "atencao": "attention", "atenção": "attention", "attention": "attention",
+        "falha": "falha", "failed": "falha", "incerto": "incerto", "uncertain": "incerto",
+        "sucesso": "sucesso", "success": "sucesso",
+    }
+    if status not in aliases:
+        raise ValueError("O filtro de logs é inválido.")
+    status = aliases[status]
+    query = normalize_text(raw.get("query", ""))
+    result = []
+    for entry in items:
+        entry_status = str(entry.get("status") or "").lower()
+        # Do not infer a status for legacy/progress rows.  In particular, a
+        # bare reason is not proof of failure and a missing status is not proof
+        # of uncertainty; such rows remain visible only in the unfiltered view.
+        if status == "attention" and entry_status not in {"falha", "incerto"}:
+            continue
+        if status not in {"all", "attention"} and entry_status != status:
+            continue
+        if query:
+            modal = entry.get("modal") if isinstance(entry.get("modal"), dict) else {}
+            haystack = " ".join(str(value or "") for value in (
+                entry.get("event"), entry.get("reason"), entry.get("error"),
+                entry.get("status"), entry.get("submission_id"), entry.get("url"),
+                entry.get("grupo_url"), modal.get("open"), modal.get("count"),
+            ))
+            if query not in normalize_text(haystack):
+                continue
+        result.append(entry)
+    return result
+
 
 class LogManager:
     def __init__(self, directory: str | os.PathLike[str]):
@@ -57,12 +100,14 @@ class LogManager:
                 handle.flush()
         return entry
 
-    def read_jsonl(self, limit: int = 100) -> list[dict[str, Any]]:
+    def read_jsonl(self, limit: int = 100, filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         limit = max(1, min(1000, int(limit)))
         try:
-            lines = self.jsonl_path.read_text(encoding="utf-8").splitlines()[-limit:]
+            lines = self.jsonl_path.read_text(encoding="utf-8").splitlines()
         except FileNotFoundError:
             return []
+        if filters is None:
+            lines = lines[-limit:]
         result = []
         for line in lines:
             try:
@@ -71,7 +116,9 @@ class LogManager:
                     result.append(value)
             except json.JSONDecodeError:
                 continue
-        return result
+        if filters is not None:
+            result = filter_log_entries(result, filters)
+        return result[-limit:]
 
     def read_text(self, limit: int = 100) -> str:
         try:

@@ -16,11 +16,117 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .urls import MARKETPLACE_URL, group_url, normalize_mode, valid_message
+from .urls import MARKETPLACE_URL, group_url, normalize_mode, normalize_text, valid_message, variation_index
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def normalize_queue_filters(filters: dict[str, Any] | None = None, **overrides: Any) -> dict[str, Any]:
+    if filters is None:
+        raw: dict[str, Any] = {}
+    elif isinstance(filters, dict):
+        raw = dict(filters)
+    else:
+        raise ValueError("Os filtros da fila devem ser um objeto.")
+    raw.update(overrides)
+    status = str(raw.get("status", "all") or "all").strip().lower()
+    aliases = {
+        "": "all", "todos": "all", "all": "all",
+        "erro": "attention", "erros": "attention", "error": "attention", "errors": "attention",
+        "atencao": "attention", "atenção": "attention", "attention": "attention",
+        "falha": "falha", "failure": "falha", "failed": "falha",
+        "incerto": "incerto", "uncertain": "incerto",
+        "sucesso": "sucesso", "success": "sucesso", "succeeded": "sucesso",
+        "queued": "queued", "na fila": "queued", "running": "running", "executando": "running",
+    }
+    if status not in aliases:
+        raise ValueError("O filtro de status da fila é inválido.")
+    return {"status": aliases[status], "query": str(raw.get("query", "") or "")}
+
+
+def filter_queue_items(
+    items: list[dict[str, Any]], filters: dict[str, Any] | None = None, **overrides: Any,
+) -> list[dict[str, Any]]:
+    """Filter a copy for a view; never mutate persistent queue state."""
+    criteria = normalize_queue_filters(filters, **overrides)
+    status = criteria["status"]
+    query = normalize_text(criteria["query"])
+    result = []
+    for item in items:
+        if status == "attention" and item.get("status") not in {"falha", "incerto"}:
+            continue
+        if status not in {"all", "attention"} and item.get("status") != status:
+            continue
+        if query:
+            result_item = item.get("result") if isinstance(item.get("result"), dict) else {}
+            haystack = " ".join(str(value or "") for value in (
+                item.get("group_url"), item.get("message"), item.get("motivo"),
+                item.get("submission_id"), item.get("status"), result_item.get("reason"),
+                result_item.get("error"), result_item.get("status"),
+            ))
+            if query not in normalize_text(haystack):
+                continue
+        result.append(item)
+    return result
+
+
+def build_queue_entries(
+    payload: dict[str, Any],
+    default_urls: list[str] | None = None,
+    default_variations: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Build queue inputs in the domain layer, never in the browser UI.
+
+    The caller may provide explicit ``entries`` for compatibility, but normal
+    UI calls pass the draft fields here.  Marketplace destination, variation
+    selection and media inclusion are publication rules and belong here.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("Os dados da fila devem ser um objeto.")
+    mode = normalize_mode(payload.get("mode", "common"))
+    # Explicit empty lists are meaningful: do not resurrect an old draft and
+    # accidentally enqueue content the user just cleared.
+    urls = (payload.get("group_urls") or []) if "group_urls" in payload else (default_urls or [])
+    if not isinstance(urls, list):
+        raise ValueError("Os destinos da fila devem ser uma lista.")
+    if mode == "marketplace":
+        urls = [MARKETPLACE_URL]
+    variations = (payload.get("variations") or []) if "variations" in payload else (default_variations or [])
+    if not variations:
+        variations = [{
+            "id": "draft", "text": payload.get("message", ""),
+            "photos": payload.get("photos", []), "video": payload.get("video"),
+        }]
+    if not isinstance(variations, list):
+        raise ValueError("As variações da fila devem ser uma lista.")
+    if any(not isinstance(item, dict) for item in variations):
+        raise ValueError("Uma variação da fila é inválida.")
+    if payload.get("include_media") is False:
+        variations = [{**item, "photos": [], "video": None} for item in variations]
+    if mode == "marketplace":
+        variations = [item for item in variations if item.get("photos")]
+        if not variations:
+            raise ValueError("Adicione pelo menos uma foto para o Marketplace.")
+    if not variations:
+        raise ValueError("Adicione pelo menos uma mensagem com conteúdo.")
+
+    entries = []
+    previous = -1
+    for url in urls:
+        index = variation_index(len(variations), previous, random.random())
+        variation = variations[index]
+        if not isinstance(variation, dict):
+            raise ValueError("Uma variação da fila é inválida.")
+        previous = index
+        entries.append({
+            "group_url": url, "mode": mode,
+            "message": variation.get("text", variation.get("message", "")),
+            "photos": variation.get("photos", variation.get("media", [])) or [],
+            "video": variation.get("video"), "listing": payload.get("listing", {}),
+        })
+    return entries
 
 
 class QueueManager:
@@ -514,7 +620,7 @@ class QueueManager:
             self.repository.set("queue.json", state)
             return copy.deepcopy(state)
 
-    def get_state(self, recover: bool = True) -> dict[str, Any]:
+    def get_state(self, recover: bool = True, filters: dict[str, Any] | None = None) -> dict[str, Any]:
         # The lightweight boot snapshot must not perform process recovery.
         # Normal callers keep the historical implicit recovery behavior.
         if recover:
@@ -525,15 +631,34 @@ class QueueManager:
         state["working"] = bool(self._thread and self._thread.is_alive())
         state["paused"] = bool(state.get("paused", False))
         state["stop_requested"] = bool(state.get("stop_requested", False))
-        state["counts"] = {
-            "total": len(items),
-            "sucesso": sum(item.get("status") == "sucesso" for item in items),
-            "falha": sum(item.get("status") == "falha" for item in items),
-            "incerto": sum(item.get("status") == "incerto" for item in items),
-            "queued": sum(item.get("status") == "queued" for item in items),
-            "running": sum(item.get("status") == "running" for item in items),
-        }
+
+        def counts(rows: list[dict[str, Any]]) -> dict[str, int]:
+            return {
+                "total": len(rows),
+                "sucesso": sum(item.get("status") == "sucesso" for item in rows),
+                "falha": sum(item.get("status") == "falha" for item in rows),
+                "incerto": sum(item.get("status") == "incerto" for item in rows),
+                "queued": sum(item.get("status") == "queued" for item in rows),
+                "running": sum(item.get("status") == "running" for item in rows),
+            }
+
+        # Counts describe the persistent queue.  A filtered view is a fresh
+        # projection on every call and never changes the persisted items.
+        state["counts"] = counts(items)
+        if filters is not None:
+            visible = filter_queue_items(items, filters)
+            state["all_items"] = copy.deepcopy(items)
+            state["items"] = visible
+            state["visible_counts"] = counts(visible)
+            state["filters"] = normalize_queue_filters(filters)
+            state["filtered"] = True
+        else:
+            state["visible_counts"] = copy.deepcopy(state["counts"])
+            state["filtered"] = False
         return state
+
+    def get_filtered_state(self, filters: dict[str, Any] | None = None, recover: bool = True) -> dict[str, Any]:
+        return self.get_state(recover=recover, filters={} if filters is None else filters)
 
     def report(self) -> dict[str, Any]:
         state = self.get_state()

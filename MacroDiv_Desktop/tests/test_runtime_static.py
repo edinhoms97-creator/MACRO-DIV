@@ -9,11 +9,20 @@ ROOT = Path(__file__).resolve().parents[1]
 class RuntimeContractTests(unittest.TestCase):
     def test_all_javascript_ids_used_by_ui_exist(self):
         html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')
-        script = (ROOT / 'ui' / 'app.js').read_text(encoding='utf-8')
+        scripts = [ROOT / 'ui' / 'app.js', ROOT / 'ui' / 'core.js']
+        scripts += sorted((ROOT / 'ui' / 'screens').glob('*.js'))
         ids = set(re.findall(r'\bid=["\']([^"\']+)', html))
-        used = set(re.findall(r"\$\('([^']+)'\)", script))
+        used = set()
+        for script_path in scripts:
+            used.update(re.findall(r"\$\('([^']+)'\)", script_path.read_text(encoding='utf-8')))
         self.assertEqual([], sorted(used - ids))
         self.assertFalse([value for value in ids if ' ' in value])
+
+    def test_screen_scripts_are_classic_file_uri_compatible_scripts(self):
+        html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')
+        for name in ('core.js', 'screens/publish.js', 'screens/groups.js', 'screens/logs.js', 'screens/settings.js', 'app.js'):
+            self.assertIn(f'<script src="{name}"></script>', html)
+        self.assertNotIn('type="module"', html)
 
     def test_dom_exports_sale_and_common_guards(self):
         source = (ROOT / 'macrodiv' / 'page' / 'dom.js').read_text(encoding='utf-8')

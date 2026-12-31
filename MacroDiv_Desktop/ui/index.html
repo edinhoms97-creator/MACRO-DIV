@@ -99,6 +99,7 @@
           <div class="card">
             <div class="card-heading"><div><h2>Fila atual</h2><p id="queueRunLabel">Nenhuma execução</p></div><span class="badge soft" id="queueState">Pronto</span></div>
             <div class="stats" id="queueStats"><span>0 total</span><span class="success">0 sucesso</span><span class="failure">0 falha</span><span class="uncertain">0 incerto</span></div>
+            <div class="toolbar"><select id="queueStatusFilter" aria-label="Filtrar status da fila"><option value="all">Todos os status</option><option value="attention">Erros e incertos</option><option value="falha">Falhas</option><option value="incerto">Incertos</option><option value="sucesso">Sucessos</option><option value="queued">Na fila</option><option value="running">Executando</option></select><input id="queueQuery" placeholder="Filtrar fila" aria-label="Filtrar fila por texto"></div>
             <div id="queueItems" class="queue-items"><p class="empty">Os envios aparecerão aqui.</p></div>
             <div class="toolbar">
               <button class="btn secondary small" id="pauseQueue">Pausar</button>
@@ -122,7 +123,7 @@
       </div>
       <div class="card">
         <div class="card-heading"><div><h2>Biblioteca</h2><p>Filtre, selecione e envie os destinos para a publicação.</p></div><span class="badge soft" id="groupCount">0 grupos</span></div>
-        <div class="filters"><label>Nome contém<input id="groupKeyword" placeholder="Ex.: vendas, tecnologia"></label><label>Combinar<select id="groupMatch"><option value="all">Todos os termos</option><option value="any">Qualquer termo</option></select></label><label>Mín. membros<input id="groupMinMembers" type="number" min="0"></label><label>Tipo<select id="groupTypeFilter"><option value="all">Todos</option><option value="sale">Vendas</option><option value="discussion">Discussão</option><option value="normal">Comuns</option><option value="unknown">Não identificados</option></select></label><label class="check"><input type="checkbox" id="groupPostable"> Postar agora</label><label>Ordenar<select id="groupSort"><option value="relevance">Relevância</option><option value="members">Membros</option><option value="name">Nome</option></select></label><button class="btn secondary" id="applyGroupFilters">Filtrar</button></div>
+        <div class="filters"><label>Nome contém<input id="groupKeyword" placeholder="Ex.: vendas, tecnologia"></label><label>Combinar<select id="groupMatch"><option value="all">Todos os termos</option><option value="any">Qualquer termo</option></select></label><label>Mín. membros<input id="groupMinMembers" type="number" min="0"></label><label>Tipo<select id="groupTypeFilter"><option value="all">Todos</option><option value="sale">Vendas</option><option value="discussion">Discussão</option><option value="normal">Comuns</option><option value="unknown">Não identificados</option></select></label><label>Privacidade<select id="groupPrivacy"><option value="all">Todas</option><option value="public">Público</option><option value="private">Privado</option><option value="unknown">Não informado</option></select></label><label class="check"><input type="checkbox" id="groupPostable"> Postar agora</label><label>Ordenar<select id="groupSort"><option value="relevance">Relevância</option><option value="members">Membros</option><option value="name">Nome</option></select></label><button class="btn secondary" id="applyGroupFilters">Filtrar</button></div>
         <div class="toolbar"><button class="btn secondary small" id="selectFiltered">Selecionar resultados</button><button class="btn ghost small" id="selectAllGroups">Selecionar todos</button><button class="btn ghost small" id="clearAllGroups">Desmarcar todos</button><button class="btn primary small" id="useSelectedGroups">Usar selecionados na publicação</button><button class="btn ghost small" id="clearGroupResults">Limpar resultados salvos</button></div>
         <div class="table-wrap"><table class="data-table"><thead><tr><th></th><th>Grupo</th><th>Tipo</th><th>Membros</th><th>Disponível</th><th>Link</th></tr></thead><tbody id="groupResults"></tbody></table></div>
         <div id="discoveryWrap" class="hidden"><h3>Resultados da busca</h3><div class="toolbar"><button class="btn secondary small" id="selectDiscovery">Selecionar resultados</button><button class="btn ghost small" id="selectAllDiscovery">Selecionar todos</button><button class="btn ghost small" id="clearDiscovery">Desmarcar todos</button></div><div class="table-wrap"><table class="data-table"><thead><tr><th></th><th>Grupo</th><th>Tipo</th><th>Membros</th><th>Disponível</th><th>Link</th></tr></thead><tbody id="discoveryResults"></tbody></table></div></div>
@@ -142,7 +143,7 @@
 
     <section class="view" id="view-logs">
       <div class="card"><div class="card-heading"><div><h2>Logs de envios</h2><p>Registros incrementais em JSONL e TXT, com tentativa, estratégia, URL, motivo e estado do modal.</p></div><span class="badge soft" id="logCount">0 eventos</span></div>
-        <div class="toolbar"><button class="btn secondary" id="downloadTxt">Baixar .TXT</button><button class="btn secondary" id="downloadJsonl">Baixar .JSONL</button><button class="btn primary" id="openLogs">Abrir pasta</button><button class="btn ghost" id="refreshLogs">Atualizar</button></div>
+        <div class="toolbar"><button class="btn secondary" id="downloadTxt">Baixar .TXT</button><button class="btn secondary" id="downloadJsonl">Baixar .JSONL</button><button class="btn primary" id="openLogs">Abrir pasta</button><button class="btn ghost" id="refreshLogs">Atualizar</button><label class="inline-field">Status<select id="logStatusFilter"><option value="all">Todos</option><option value="attention">Erros e incertos</option><option value="falha">Falhas</option><option value="incerto">Incertos</option><option value="sucesso">Sucessos</option></select></label><input id="logQuery" placeholder="Filtrar eventos, motivo ou destino"></div>
         <p class="help" id="logPaths"></p>
         <div class="table-wrap"><table class="data-table"><thead><tr><th>Data</th><th>Evento</th><th>Destino</th><th>Estratégia</th><th>Resultado / motivo</th><th>Modal</th></tr></thead><tbody id="logEntries"></tbody></table></div>
       </div>
@@ -159,6 +160,11 @@
     <footer class="footer">Macro Divulgações Desktop · automatização local com Playwright/CDP · revise o Facebook antes de repetir resultados incertos.</footer>
   </main>
 </div>
+<script src="core.js"></script>
+<script src="screens/publish.js"></script>
+<script src="screens/groups.js"></script>
+<script src="screens/logs.js"></script>
+<script src="screens/settings.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

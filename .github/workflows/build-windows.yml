@@ -37,6 +37,8 @@ jobs:
           python -m unittest discover -s tests -v
           node tests/runtime_smoke.js
           node tests/runtime_rules.js
+          node tests/collector_filters.js
+          node tests/ui_smoke.js
 
       - name: Build Windows executable
         shell: bash

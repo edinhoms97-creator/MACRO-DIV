@@ -8,6 +8,84 @@ from typing import Any
 from .urls import group_search_fallback_urls, group_search_url, group_url, normalize_text
 
 
+DEFAULT_GROUP_CRITERIA = {
+    "keyword": "", "match": "all", "min_members": None,
+    "postable_only": False, "type_filter": "all", "sort": "relevance",
+    "privacy_filter": "all",
+}
+
+
+def _criteria_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "sim"}
+    return bool(value)
+
+
+def normalize_group_criteria(criteria: dict[str, Any] | None = None, **overrides: Any) -> dict[str, Any]:
+    """Return one JSON-safe criteria contract for Python and the scan runtime.
+
+    ``relevance`` is deliberately an order, not a score: it preserves the
+    collection/DOM order.  Unknown metadata is handled by the scan as pending;
+    :func:`filter_groups` remains the strict final projection.
+    """
+    if criteria is None:
+        raw: dict[str, Any] = {}
+    elif isinstance(criteria, dict):
+        raw = dict(criteria)
+    else:
+        raise ValueError("Os filtros de grupos devem ser um objeto.")
+    raw.update(overrides)
+    aliases = {
+        "query": "keyword", "minMembers": "min_members",
+        "postableOnly": "postable_only", "type": "type_filter",
+        "privacy": "privacy_filter",
+    }
+    for source, destination in aliases.items():
+        if source in raw and destination not in raw:
+            raw[destination] = raw[source]
+    normalized = {
+        "keyword": str(raw.get("keyword", "") or ""),
+        "match": str(raw.get("match", "all") or "all"),
+        "min_members": raw.get("min_members"),
+        "postable_only": _criteria_bool(raw.get("postable_only", False)),
+        "type_filter": str(raw.get("type_filter", "all") or "all"),
+        "sort": str(raw.get("sort", "relevance") or "relevance"),
+        "privacy_filter": raw.get("privacy_filter", "all") or "all",
+    }
+    if normalized["min_members"] in (None, ""):
+        normalized["min_members"] = None
+    else:
+        try:
+            normalized["min_members"] = int(normalized["min_members"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("O número mínimo de membros é inválido.") from exc
+    if normalized["sort"] not in {"relevance", "members", "name"}:
+        raise ValueError("A ordenação de grupos é inválida.")
+    # Reuse the public filter's validation so the two entry points cannot
+    # silently disagree about match/privacy/minimum values.
+    filter_groups([], **normalized)
+    type_aliases = {"vendas": "sale", "comum": "normal", "comuns": "normal", "discussao": "discussion"}
+    normalized["type_filter"] = type_aliases.get(normalized["type_filter"], normalized["type_filter"])
+    privacy_aliases = {
+        "public": "public", "publico": "public", "aberto": "public", "open": "public",
+        "private": "private", "privado": "private", "fechado": "private", "closed": "private",
+        "unknown": "unknown", "nao informado": "unknown",
+    }
+    privacy_key = normalize_text(normalized["privacy_filter"])
+    normalized["privacy_filter"] = privacy_aliases.get(privacy_key, normalized["privacy_filter"])
+    return normalized
+
+
+class GroupFilter:
+    """Reusable domain filter; no DOM or UI object is stored here."""
+
+    def __init__(self, criteria: dict[str, Any] | None = None, **overrides: Any):
+        self.criteria = normalize_group_criteria(criteria, **overrides)
+
+    def apply(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return filter_groups(items, **self.criteria)
+
+
 class GroupManager:
     def __init__(self, repository, browser, runtime_dir: str | Path | None = None):
         self.repository = repository
@@ -16,7 +94,12 @@ class GroupManager:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._state: dict[str, Any] = {"running": False, "target": None, "message": "Pronto", "items": [], "error": None}
+        self._active_criteria = normalize_group_criteria()
+        self._state: dict[str, Any] = {
+            "running": False, "target": None, "message": "Pronto",
+            "items": [], "all_items": [], "filters": copy.deepcopy(self._active_criteria),
+            "error": None,
+        }
         self._runtime_cache: dict[str, str] = {}
 
     def _runtime(self, name: str) -> str:
@@ -36,7 +119,11 @@ class GroupManager:
         except Exception:
             page.evaluate(source)
 
-    def start_collection(self, target: str = "mine", query: str = "", limit: Any = 0) -> dict[str, Any]:
+    def start_collection(
+        self, target: str = "mine", query: str = "", limit: Any = 0,
+        filters: dict[str, Any] | None = None, criteria: dict[str, Any] | None = None,
+        filter_criteria: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if target not in {"mine", "discovery"}:
             raise ValueError("Destino de coleta inválido.")
         query = str(query or "").strip()
@@ -48,31 +135,63 @@ class GroupManager:
             raise ValueError("A quantidade deve ser um inteiro ou vazia.") from exc
         if limit < 0:
             raise ValueError("A quantidade não pode ser negativa.")
+        supplied: dict[str, Any] = {}
+        for value in (filters, criteria, filter_criteria):
+            if value is not None:
+                if not isinstance(value, dict):
+                    raise ValueError("Os filtros de grupos devem ser um objeto.")
+                supplied.update(value)
+        active_criteria = normalize_group_criteria(supplied)
         with self._lock:
             if self._thread and self._thread.is_alive():
                 raise RuntimeError("Uma leitura de grupos já está em andamento.")
             self._stop_event.clear()
             file_name = "groups.json" if target == "mine" else "discovery.json"
-            previous = self.repository.get(file_name).get("items", []) if target == "mine" else []
+            # Existing library rows are retained as raw data.  New scan
+            # candidates are filtered before they enter that library; the
+            # visible projection is recomputed on every snapshot.
+            previous = self.repository.get(file_name).get("items", [])
+            visible = filter_groups(previous, **active_criteria)
+            self._active_criteria = active_criteria
             self._state = {
                 "running": True, "target": target, "query": query, "limit": limit,
-                "message": "Abrindo a sessão controlada do Facebook…", "items": copy.deepcopy(previous),
-                "error": None, "added": 0,
+                "message": "Abrindo a sessão controlada do Facebook…",
+                "items": copy.deepcopy(visible), "all_items": copy.deepcopy(previous),
+                "filters": copy.deepcopy(active_criteria), "error": None, "added": 0,
             }
-            self._thread = threading.Thread(target=self._run_collection, args=(target, query, limit, previous, file_name), name="macrodiv-groups", daemon=True)
+            self._thread = threading.Thread(
+                target=self._run_collection,
+                args=(target, query, limit, previous, file_name, active_criteria),
+                name="macrodiv-groups", daemon=True,
+            )
             self._thread.start()
             return copy.deepcopy(self._state)
 
-    def _run_collection(self, target: str, query: str, limit: int, previous: list[dict[str, Any]], file_name: str) -> None:
+    def _run_collection(
+        self, target: str, query: str, limit: int, previous: list[dict[str, Any]],
+        file_name: str, criteria: dict[str, Any],
+    ) -> None:
         try:
-            result = self.browser.call(lambda service: self._collect(service, target, query, limit, previous, file_name))
+            result = self.browser.call(
+                lambda service: self._collect(service, target, query, limit, previous, file_name, criteria)
+            )
             with self._lock:
-                self._state.update({"running": False, "message": result.get("message") or "Leitura concluída.", "items": result.get("items", self._state.get("items", [])), "error": None})
+                self._state.update({
+                    "running": False, "message": result.get("message") or "Leitura concluída.",
+                    "items": result.get("items", self._state.get("items", [])),
+                    "all_items": result.get("library_items", self._state.get("all_items", [])),
+                    "filters": copy.deepcopy(criteria), "error": None,
+                })
         except Exception as exc:
             with self._lock:
                 self._state.update({"running": False, "message": "A leitura parou; os resultados parciais foram preservados.", "error": str(exc)})
 
-    def _collect(self, service, target: str, query: str, limit: int, previous: list[dict[str, Any]], file_name: str) -> dict[str, Any]:
+    def _collect(
+        self, service, target: str, query: str, limit: int,
+        previous: list[dict[str, Any]], file_name: str,
+        criteria: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        criteria = self._active_criteria if criteria is None else normalize_group_criteria(criteria)
         if target == "mine":
             # joins is the route used by the current Facebook extension; keep
             # your_groups as a fallback for accounts using the older route.
@@ -85,20 +204,35 @@ class GroupManager:
             prefix = "https://www.facebook.com/search/groups"
         page = service.tool_page("group-collection", url, prefix=prefix, fallback_urls=fallbacks)
         self._inject(page, "collector_runtime.js", "MacroDivCollector")
-        items = copy.deepcopy(previous)
+        # ``library_items`` is the non-destructive raw library.  ``items`` is
+        # always the strict filtered projection returned to the UI.
+        library_items = copy.deepcopy(previous)
+        visible_items = filter_groups(library_items, **criteria)
         stable = 0
         max_steps = 45
-        for step in range(max_steps):
+        result: dict[str, Any] = {}
+        for _step in range(max_steps):
             if self._stop_event.is_set():
                 break
             result = page.evaluate("""args => globalThis.MacroDivCollector.collectGroupsStep(args.previous, args.options)""", {
-                "previous": items, "options": {"limit": limit, "delay": 700, "scroll": True},
+                "previous": library_items,
+                "options": {"limit": limit, "delay": 700, "scroll": True, "filters": criteria},
             })
-            items = copy.deepcopy(result.get("groups") or [])
-            self._save_items(file_name, items)
+            raw_result = result.get("libraryItems")
+            if not isinstance(raw_result, list):
+                # Compatibility with lightweight harnesses/older runtimes that
+                # return only the consolidated groups array.
+                raw_result = result.get("groups") or []
+            library_items = copy.deepcopy(raw_result)
+            # Python is the canonical authority even if a DOM runtime returns
+            # an unexpected row.  This happens before each consolidation/save.
+            visible_items = filter_groups(library_items, **criteria)
+            self._save_items(file_name, library_items)
             with self._lock:
-                self._state["items"] = copy.deepcopy(items)
-                self._state["message"] = f"Lendo resultados: {len(items)} grupo(s) preservado(s)."
+                self._state["items"] = copy.deepcopy(visible_items)
+                self._state["all_items"] = copy.deepcopy(library_items)
+                self._state["filters"] = copy.deepcopy(criteria)
+                self._state["message"] = f"Lendo resultados: {len(visible_items)} grupo(s) preservado(s)."
                 self._state["added"] = int(result.get("added") or 0)
             if result.get("limitReached") or result.get("stopped"):
                 break
@@ -106,40 +240,80 @@ class GroupManager:
             if stable >= 5 or self._stop_event.is_set():
                 break
         interrupted = self._stop_event.is_set() or bool(result.get("stopped"))
-        message = "Leitura interrompida; resultados parciais salvos." if interrupted else f"Leitura concluída: {len(items)} grupo(s)."
-        return {"items": items, "message": message}
+        message = "Leitura interrompida; resultados parciais salvos." if interrupted else f"Leitura concluída: {len(visible_items)} grupo(s)."
+        return {
+            "items": visible_items, "library_items": library_items,
+            "filters": copy.deepcopy(criteria), "message": message,
+        }
 
     def _save_items(self, file_name: str, items: list[dict[str, Any]]) -> None:
         from datetime import datetime, timezone
         self.repository.set(file_name, {"items": copy.deepcopy(items), "updated_at": datetime.now(timezone.utc).isoformat()})
 
-    def start_type_inspection(self, urls: list[dict[str, Any] | str] | None = None) -> dict[str, Any]:
+    def start_type_inspection(
+        self, urls: list[dict[str, Any] | str] | None = None,
+        filters: dict[str, Any] | None = None, criteria: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             if self._thread and self._thread.is_alive():
                 raise RuntimeError("Aguarde a leitura atual terminar.")
+            supplied: dict[str, Any] = {}
+            for value in (filters, criteria):
+                if value is not None:
+                    if not isinstance(value, dict):
+                        raise ValueError("Os filtros de grupos devem ser um objeto.")
+                    supplied.update(value)
+            active_criteria = normalize_group_criteria(supplied) if supplied else self._active_criteria
             stored = self.repository.get("groups.json").get("items", [])
             discovered = self.repository.get("discovery.json").get("items", [])
-            source = stored + discovered if urls is None else urls
-            selected = [group_url(item.get("url") if isinstance(item, dict) else item) for item in source]
+            library = stored + discovered
+            source = library if urls is None else [
+                item if isinstance(item, dict) else {"url": item} for item in urls
+            ]
+            selected = [group_url(item.get("url")) for item in source]
             selected = list(dict.fromkeys(url for url in selected if url))
             if not selected:
                 raise ValueError("Não há grupos para verificar.")
             self._stop_event.clear()
-            self._state = {"running": True, "target": "types", "message": "Verificando os tipos visíveis…", "items": copy.deepcopy(source), "error": None}
-            self._thread = threading.Thread(target=self._run_type_inspection, args=(selected,), name="macrodiv-group-types", daemon=True)
+            self._active_criteria = active_criteria
+            all_items = copy.deepcopy(library)
+            if urls is not None:
+                known = {group_url(item.get("url")) for item in all_items}
+                for item in source:
+                    canonical = group_url(item.get("url"))
+                    if canonical and canonical not in known:
+                        all_items.append(item)
+                        known.add(canonical)
+            visible = filter_groups(all_items, **active_criteria)
+            self._state = {
+                "running": True, "target": "types", "message": "Verificando os tipos visíveis…",
+                "items": copy.deepcopy(visible), "all_items": copy.deepcopy(all_items),
+                "filters": copy.deepcopy(active_criteria), "error": None,
+            }
+            self._thread = threading.Thread(
+                target=self._run_type_inspection, args=(selected, active_criteria),
+                name="macrodiv-group-types", daemon=True,
+            )
             self._thread.start()
             return copy.deepcopy(self._state)
 
-    def _run_type_inspection(self, urls: list[str]) -> None:
+    def _run_type_inspection(self, urls: list[str], criteria: dict[str, Any] | None = None) -> None:
         try:
-            result = self.browser.call(lambda service: self._inspect_types(service, urls))
+            result = self.browser.call(lambda service: self._inspect_types(service, urls, criteria))
             with self._lock:
-                self._state.update({"running": False, "message": result.get("message", "Tipos verificados."), "items": result.get("items", self._state.get("items", [])), "error": None})
+                self._state.update({
+                    "running": False, "message": result.get("message", "Tipos verificados."),
+                    "items": result.get("items", self._state.get("items", [])),
+                    "all_items": result.get("library_items", self._state.get("all_items", [])),
+                    "filters": copy.deepcopy(result.get("filters") or criteria or self._active_criteria),
+                    "error": None,
+                })
         except Exception as exc:
             with self._lock:
                 self._state.update({"running": False, "message": "A verificação de tipos parou.", "error": str(exc)})
 
-    def _inspect_types(self, service, urls: list[str]) -> dict[str, Any]:
+    def _inspect_types(self, service, urls: list[str], criteria: dict[str, Any] | None = None) -> dict[str, Any]:
+        criteria = self._active_criteria if criteria is None else normalize_group_criteria(criteria)
         groups_items = copy.deepcopy(self.repository.get("groups.json").get("items", []))
         discovery_items = copy.deepcopy(self.repository.get("discovery.json").get("items", []))
         # A URL can occur in both libraries. Keep both copies in sync, but
@@ -150,6 +324,10 @@ class GroupManager:
                 canonical = group_url(item.get("url"))
                 if canonical:
                     locations.setdefault(canonical, []).append((file_name, item))
+        # An explicitly selected URL is already represented by the current
+        # target. Never silently move a discovery-only result into my groups.
+        current_target = self._state.get("target")
+        default_library = "discovery.json" if current_target == "discovery" else "groups.json"
         dirty: set[str] = set()
         interrupted = False
         for index, url in enumerate(urls):
@@ -166,8 +344,11 @@ class GroupManager:
             matches = locations.get(url) or []
             if not matches:
                 current = {"url": url, "name": f"Grupo {url.rstrip('/').split('/')[-1]}"}
-                groups_items.append(current)
-                matches = [("groups.json", current)]
+                if default_library == "discovery.json":
+                    discovery_items.append(current)
+                else:
+                    groups_items.append(current)
+                matches = [(default_library, current)]
                 locations[url] = matches
             for file_name, current in matches:
                 current.update({
@@ -181,14 +362,22 @@ class GroupManager:
                 self._save_items(file_name, groups_items if file_name == "groups.json" else discovery_items)
             dirty.clear()
             items = groups_items + discovery_items
+            visible_items = filter_groups(items, **criteria)
             with self._lock:
-                self._state["items"] = copy.deepcopy(items)
+                self._state["items"] = copy.deepcopy(visible_items)
+                self._state["all_items"] = copy.deepcopy(items)
+                self._state["filters"] = copy.deepcopy(criteria)
                 self._state["message"] = f"Verificando {index + 1} de {len(urls)}…"
             if outcome.get("stop"):
                 interrupted = True
                 break
+        items = groups_items + discovery_items
+        visible_items = filter_groups(items, **criteria)
         message = "Verificação interrompida; resultados parciais salvos." if interrupted else "Verificação de tipos concluída; resultados parciais salvos."
-        return {"items": groups_items + discovery_items, "message": message}
+        return {
+            "items": visible_items, "library_items": items,
+            "filters": copy.deepcopy(criteria), "message": message,
+        }
 
     def stop(self) -> dict[str, Any]:
         with self._lock:
@@ -196,9 +385,47 @@ class GroupManager:
             self._state["message"] = "Parada solicitada; os resultados já lidos serão preservados."
             return copy.deepcopy(self._state)
 
-    def get_state(self) -> dict[str, Any]:
+    def set_filters(self, criteria: dict[str, Any] | None = None, **overrides: Any) -> dict[str, Any]:
+        """Recompute the visible projection without rewriting saved library data."""
+        with self._lock:
+            active = normalize_group_criteria(criteria, **overrides) if criteria is not None or overrides else self._active_criteria
+            # Reuse the same reactive library read as polling, then apply the
+            # requested view.  This avoids filtering an older in-memory list.
+            fresh = self.get_state()
+            all_items = fresh.get("all_items", fresh.get("items", []))
+            self._active_criteria = active
+            self._state["all_items"] = copy.deepcopy(all_items)
+            self._state["items"] = filter_groups(all_items, **active)
+            self._state["filters"] = copy.deepcopy(active)
+            state = copy.deepcopy(self._state)
+            state["working"] = bool(self._thread and self._thread.is_alive())
+            return state
+
+    def get_state(self, filters: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             state = copy.deepcopy(self._state)
+            # Read the persisted libraries on every poll.  This covers a fresh
+            # process, an inspection finished by another callback and ordinary
+            # polling without relying on a stale in-memory filtered array.
+            target = state.get("target")
+            try:
+                if target == "mine":
+                    all_items = self.repository.get("groups.json").get("items", [])
+                elif target == "discovery":
+                    all_items = self.repository.get("discovery.json").get("items", [])
+                else:
+                    all_items = self.repository.get("groups.json").get("items", []) + self.repository.get("discovery.json").get("items", [])
+            except (KeyError, FileNotFoundError):
+                # Lightweight integration repositories may expose only the
+                # library used by the current operation.  Real JSON/storage
+                # errors are intentionally not swallowed.
+                all_items = state.get("all_items", state.get("items", []))
+            active = normalize_group_criteria(filters) if filters is not None else self._active_criteria
+        state["all_items"] = copy.deepcopy(all_items)
+        # This is a fresh projection on every poll/inspection, never a cached
+        # filtered array copied from an earlier browser snapshot.
+        state["items"] = filter_groups(all_items, **active)
+        state["filters"] = copy.deepcopy(active)
         state["working"] = bool(self._thread and self._thread.is_alive())
         return state
 
@@ -228,6 +455,14 @@ def filter_groups(
     min_members: Any = None, postable_only: bool = False, type_filter: str = "all",
     sort: str = "relevance", privacy_filter: str = "all", privacy: str | None = None,
 ) -> list[dict[str, Any]]:
+    """Strictly project groups for display/selection.
+
+    ``sort='relevance'`` preserves collection/DOM order; it is not a ranking
+    score.  Unknown metadata does not satisfy a restrictive filter, while the
+    scan runtime may retain it as a pending raw candidate for later inspection.
+    """
+    if sort not in {"relevance", "members", "name"}:
+        raise ValueError("A ordenação de grupos é inválida.")
     if privacy is not None:
         privacy_filter = privacy
     if privacy_filter in (None, "", "all"):
@@ -263,7 +498,7 @@ def filter_groups(
             continue
         if postable_only and item.get("postableNow") is not True:
             continue
-        if type_filter != "all" and item.get("type", "unknown") != type_filter:
+        if type_filter != "all" and (item.get("type") or "unknown") != type_filter:
             continue
         if privacy_filter != "all" and _group_privacy(item) != privacy_filter:
             continue

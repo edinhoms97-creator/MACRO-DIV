@@ -4,7 +4,6 @@ from __future__ import annotations
 import copy
 import json
 import os
-import random
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,9 +16,9 @@ from .groups import GroupManager, filter_groups
 from .logs import LogManager
 from .media import MediaManager
 from .presets import build_message_bundle, parse_message_bundle, unique_id
-from .queue import QueueManager
+from .queue import QueueManager, build_queue_entries
 from .storage import AppPaths, DEFAULT_CHROME_PATH, LocalRepository
-from .urls import group_url, normalize_mode, text_key, variation_index
+from .urls import group_url, normalize_mode, text_key
 from .variations import MAX_VARIATIONS, validate_variations
 
 
@@ -108,12 +107,12 @@ class DesktopAPI:
         except Exception as exc:
             return self._error(exc)
 
-    def _queue_snapshot(self) -> dict[str, Any]:
+    def _queue_snapshot(self, filters: dict[str, Any] | None = None) -> dict[str, Any]:
         # Keep the historical call shape for normal API consumers. Only the
         # deferred boot path needs to suppress implicit process recovery.
         if self._startup_deferred:
-            return self.queue.get_state(recover=False)
-        return self.queue.get_state()
+            return self.queue.get_state(recover=False, filters=filters)
+        return self.queue.get_state(filters=filters)
 
     def _error(self, exc: BaseException) -> dict[str, Any]:
         return {"ok": False, "error": str(exc), "erro": str(exc)}
@@ -281,25 +280,36 @@ class DesktopAPI:
             return self._error(exc)
 
     # ----- groups -----------------------------------------------------
-    def start_group_collection(self, target: str = "mine", query: str = "", limit: Any = 0) -> dict[str, Any]:
+    def start_group_collection(
+        self, target: str = "mine", query: str = "", limit: Any = 0,
+        filters: dict[str, Any] | None = None, criteria: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         try:
             browser = self._ensure_browser()
             if not browser.status().get("connected"):
                 raise RuntimeError("Conecte ou inicie o Chromium antes de buscar grupos.")
             self._apply_saved_cookies(browser)
-            state = self.groups.start_collection(target, query, limit)
+            state = self.groups.start_collection(target, query, limit, filters=filters, criteria=criteria)
             return {"ok": True, "state": state}
         except Exception as exc:
             return self._error(exc)
 
-    def start_group_type_inspection(self, urls: list[dict[str, Any] | str] | None = None) -> dict[str, Any]:
+    def start_group_type_inspection(
+        self, urls: list[dict[str, Any] | str] | None = None,
+        filters: dict[str, Any] | None = None, criteria: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         try:
             browser = self._ensure_browser()
             if not browser.status().get("connected"):
                 raise RuntimeError("Conecte ou inicie o Chromium antes de verificar grupos.")
             self._apply_saved_cookies(browser)
             selected = None if urls is None else [item.get("url") if isinstance(item, dict) else item for item in urls]
-            state = self.groups.start_type_inspection(selected)
+            if filters is None and criteria is None:
+                # Preserve the original pywebview call contract for existing
+                # integrations and tests.
+                state = self.groups.start_type_inspection(selected)
+            else:
+                state = self.groups.start_type_inspection(selected, filters=filters, criteria=criteria)
             return {"ok": True, "state": state}
         except Exception as exc:
             return self._error(exc)
@@ -307,9 +317,13 @@ class DesktopAPI:
     def stop_group_collection(self) -> dict[str, Any]:
         return {"ok": True, "state": self.groups.stop()}
 
-    def filter_groups(self, items: list[dict[str, Any]], **criteria) -> dict[str, Any]:
+    def filter_groups(
+        self, items: list[dict[str, Any]], criteria: dict[str, Any] | None = None, **overrides: Any,
+    ) -> dict[str, Any]:
         try:
-            return {"ok": True, "items": filter_groups(items, **criteria)}
+            supplied = dict(criteria or {})
+            supplied.update(overrides)
+            return {"ok": True, "items": filter_groups(items, **supplied)}
         except Exception as exc:
             return self._error(exc)
 
@@ -318,26 +332,12 @@ class DesktopAPI:
         try:
             entries = payload.get("entries")
             if entries is None:
-                urls = payload.get("group_urls") or self.repository.get("draft.json").get("selected_group_urls", [])
-                variations = payload.get("variations") or self.repository.get("draft.json").get("variations") or []
-                if not variations:
-                    variations = [{"id": "draft", "text": payload.get("message", ""), "photos": payload.get("photos", []), "video": payload.get("video")}]
-                mode = normalize_mode(payload.get("mode", "common"))
-                if mode == "marketplace":
-                    variations = [variation for variation in variations if variation.get("photos")]
-                if not variations:
-                    raise ValueError("Adicione pelo menos uma mensagem com conteúdo.")
-                entries = []
-                previous = -1
-                for url in urls:
-                    index = variation_index(len(variations), previous, random.random())
-                    variation = variations[index]
-                    previous = index
-                    entries.append({
-                        "group_url": url, "mode": mode,
-                        "message": variation.get("text", variation.get("message", "")), "photos": variation.get("photos", []),
-                        "video": variation.get("video"), "listing": payload.get("listing", {}),
-                    })
+                draft = self.repository.get("draft.json")
+                entries = build_queue_entries(
+                    payload,
+                    default_urls=draft.get("selected_group_urls", []),
+                    default_variations=draft.get("variations", []),
+                )
             state = self.queue.enqueue(
                 entries, payload.get("delay_min", 45), payload.get("delay_max", 105),
                 replace=bool(payload.get("replace", False)),
@@ -559,8 +559,11 @@ class DesktopAPI:
         except Exception as exc:
             return self._error(exc)
 
-    def get_queue(self) -> dict[str, Any]:
-        return {"ok": True, "queue": self._queue_snapshot()}
+    def get_queue(self, filters: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            return {"ok": True, "queue": self._queue_snapshot(filters)}
+        except Exception as exc:
+            return self._error(exc)
 
     def export_report(self):
         try:
@@ -605,8 +608,14 @@ class DesktopAPI:
         return {"ok": True, "cookies": cookies, "summary": cookie_summary(cookies)}
 
     # ----- logs -------------------------------------------------------
-    def get_log_entries(self, limit: int = 100) -> dict[str, Any]:
-        return {"ok": True, "items": self.logs.read_jsonl(limit), "txt": str(self.logs.txt_path), "jsonl": str(self.logs.jsonl_path)}
+    def get_log_entries(self, limit: int = 100, filters: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            return {
+                "ok": True, "items": self.logs.read_jsonl(limit, filters=filters),
+                "txt": str(self.logs.txt_path), "jsonl": str(self.logs.jsonl_path),
+            }
+        except Exception as exc:
+            return self._error(exc)
 
     def download_log(self, format_name: str = "txt"):
         try:

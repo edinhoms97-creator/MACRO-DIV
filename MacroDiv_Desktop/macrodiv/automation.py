@@ -11,7 +11,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from .urls import exact_text, group_base_url, normalize_mode, same_destination, same_group, valid_message, validate_listing
+from .publisher_text import EditorWriter, prepare_message, same_editor_text
+from .urls import group_base_url, normalize_mode, same_destination, same_group, validate_listing
 from .variations import MAX_IMAGE_BYTES, MAX_VIDEO_BYTES
 
 PAGE_DIR = Path(__file__).resolve().parent / "page"
@@ -45,11 +46,25 @@ def _now_ms() -> int:
 
 
 class Publisher:
-    def __init__(self, log_manager=None, media_manager=None, runtime_dir: str | Path | None = None):
+    def __init__(self, log_manager=None, media_manager=None, runtime_dir: str | Path | None = None, editor_writer=None):
         self.log = log_manager
         self.media = media_manager
         self.runtime_dir = Path(runtime_dir) if runtime_dir else PAGE_DIR
+        # Text preparation/editor I/O is a separate domain adapter.  The
+        # Publisher still owns stability, final validation and the single click.
+        self.editor_writer = editor_writer or EditorWriter()
         self._runtime_cache: dict[str, str] = {}
+
+    @staticmethod
+    def prepare_message(value: Any) -> str:
+        """Prepare content before any browser action, without link rewriting."""
+        return prepare_message(value)
+
+    def _write_editor(self, editor, message: str) -> str:
+        return self.editor_writer.write(editor, message)
+
+    def _confirm_editor(self, editor, message: str) -> bool:
+        return self.editor_writer.confirmed(editor, message)
 
     def _runtime(self, name: str) -> str:
         if name not in self._runtime_cache:
@@ -149,7 +164,7 @@ class Publisher:
         elif not group_base_url(destination):
             raise PublishError("destination_invalid", "O link do grupo é inválido.")
         variation = item.get("variation") if isinstance(item.get("variation"), dict) else {}
-        message = valid_message(item.get("message", variation.get("text", variation.get("message", ""))))
+        message = self.prepare_message(item.get("message", variation.get("text", variation.get("message", ""))))
         state["url"] = destination
         page = service.page_for_destination(destination, create=True, key=item.get("submission_id") or destination)
         state["url"] = page.url
@@ -206,27 +221,32 @@ class Publisher:
         return self._wait_composer(page, 30)
 
     def _write_common_message(self, page, message: str) -> None:
+        """Write through Python, then confirm the *current* composer contents.
+
+        Preparation and writing are delegated to ``EditorWriter``; this method
+        only coordinates composer identity and the re-read barrier.  In
+        particular, a successful DOM write is not treated as a confirmed post.
+        """
+        message = self.prepare_message(message)
         composer = self._wait_composer(page, 1)
         if not composer:
             raise PublishError("editor_missing", "Nenhum editor comum foi localizado; nenhum modo de venda foi usado.")
-        root, editor = composer
-        current = editor.evaluate("el => window.MacroDiv.editorValue(el)")
-        if exact_text(current) != exact_text(message):
+        _root, editor = composer
+        current = self.editor_writer.read(editor)
+        if not same_editor_text(current, message):
             if str(current or "").strip():
                 raise PublishError("editor_not_empty", "O editor já contém outro texto. Revise-o antes de publicar.")
-            if editor.evaluate("el => el.matches('input,textarea')"):
-                editor.fill(message, timeout=5000)
-            else:
-                editor.evaluate("(el, value) => window.MacroDiv.writeEditor(el, value)", message)
+            self._write_editor(editor, message)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             current_composer = self._composer(page)
             if current_composer:
-                actual = current_composer[1].evaluate("el => window.MacroDiv.editorValue(el)")
-                if exact_text(actual) == exact_text(message):
+                # Re-acquire the editor on every iteration: React may have
+                # replaced the original handle after the input event.
+                if self._confirm_editor(current_composer[1], message):
                     return
             self._wait(page, 200)
-        raise PublishError("message_not_confirmed", "O Facebook não manteve a mensagem completa no editor.")
+        raise PublishError("message_not_confirmed", "O Facebook não manteve a mensagem completa no editor, incluindo parágrafos e links.")
 
     def _media_paths(self, item: dict[str, Any]) -> tuple[list[str], str | None]:
         if self.media is None:
@@ -352,8 +372,8 @@ class Publisher:
         root, editor = composer
         if not root.evaluate("el => el.isConnected") or not editor.evaluate("el => el.isConnected"):
             raise PublishError("modal_changed", "O composer foi remontado; a validação será refeita.")
-        actual = editor.evaluate("el => window.MacroDiv.editorValue(el)")
-        if exact_text(actual) != exact_text(message):
+        actual = self.editor_writer.read(editor)
+        if not same_editor_text(actual, message):
             raise PublishError("message_changed", "A mensagem mudou antes do envio; nenhum clique foi feito.")
         current_identity = self._identity(root)
         if not self._same_identity(page, identity, current_identity):
@@ -641,10 +661,8 @@ class Publisher:
         tag = field.evaluate("el => el.tagName")
         if tag == "SELECT":
             field.select_option(label=value, timeout=5000)
-        elif field.evaluate("el => el.matches('input,textarea')"):
-            field.fill(value, timeout=5000)
         else:
-            field.evaluate("(el, value) => window.MacroDiv.writeEditor(el, value)", value)
+            self._write_editor(field, value)
         self._wait(page, 350)
         if name == "location":
             # A typed city is not confirmation. If Facebook presents suggestions,
@@ -669,7 +687,7 @@ class Publisher:
             from .urls import parse_price
             if parse_price(actual) != parse_price(value):
                 raise PublishError("sale_value_changed", "O campo Preço não confirmou o valor informado.")
-        elif name != "location" and exact_text(actual) != exact_text(value):
+        elif name != "location" and not same_editor_text(actual, value):
             raise PublishError("sale_value_changed", f"O campo {name} não confirmou o valor informado.")
 
     def _validate_sale(self, page, original_root, listing: dict[str, Any], message: str, media: dict[str, Any], destination: str):
@@ -700,7 +718,7 @@ class Publisher:
             elif name == "location":
                 valid = window_location_match(actual, expected)
             else:
-                valid = exact_text(actual) == exact_text(expected)
+                valid = same_editor_text(actual, expected)
             if not valid:
                 raise PublishError("sale_value_changed", f"O campo {name} foi alterado antes do envio.")
         if media.get("preview_required"):
