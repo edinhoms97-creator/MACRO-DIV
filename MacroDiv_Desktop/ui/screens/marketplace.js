@@ -203,6 +203,7 @@
     data.items.forEach((item, index) => {
       if (!String(item.titulo || '').trim()) throw new Error(`Informe o título do slot ${index + 1}.`);
       if (!String(item.preco || '').trim()) throw new Error(`Informe o preço do slot ${index + 1}.`);
+      if (UI.sanitizePrice && !String(UI.sanitizePrice(item.preco) || '').trim()) throw new Error(`Preço inválido no slot ${index + 1}. Use, por exemplo, 32 ou 1.234,56.`);
       if (!String(item.localizacao || '').trim()) throw new Error(`Informe a localização do slot ${index + 1}.`);
       if (!String(item.descricao || '').trim()) throw new Error(`Informe a descrição do slot ${index + 1}.`);
       if (!String(item.disponibilidade || '').trim()) throw new Error(`Informe a disponibilidade do slot ${index + 1}.`);
@@ -369,7 +370,13 @@
   function handleField(event) {
     const target = event.target, index = Number(target.dataset?.slot), field = target.dataset?.field;
     if (!Number.isInteger(index) || !slots[index] || !field || field === 'fotos') return;
-    slots[index][field] = target.type === 'checkbox' ? target.checked : target.value;
+    if (field === 'preco') {
+      const cleaned = target.value.replace(/[^0-9.,]/g, '');
+      if (cleaned !== target.value) target.value = cleaned;
+      slots[index][field] = cleaned;
+    } else {
+      slots[index][field] = target.type === 'checkbox' ? target.checked : target.value;
+    }
     scheduleSave();
   }
   function handleAction(event) {

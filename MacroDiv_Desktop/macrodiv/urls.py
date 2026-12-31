@@ -198,13 +198,33 @@ def variation_index(count: int, previous: int = -1, random_value: float = 0.5) -
 
 
 def parse_price(value: Any) -> str | None:
+    """Return the canonical "1234.56" representation of a price.
+
+    The input is never re-masked: a value already formatted (``32``, ``32.5``,
+    ``1.234,56``) keeps its own decimal places instead of being multiplied or
+    divided.  Only unambiguous locale rules are applied: ``1.234,56`` is a dot
+    thousands separator with a decimal comma, ``32,50`` is a decimal comma, and
+    a dot followed by 1-2 digits is always a decimal point.
+    """
     text = str(value if value is not None else "").strip()
     text = re.sub(r"^R\$\s*", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\s+", "", text)
-    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?", text):
-        text = text.replace(".", "").replace(",", ".")
-    elif re.fullmatch(r"\d+(?:,\d{1,2})?", text):
-        text = text.replace(",", ".")
+    if not text:
+        return None
+    has_comma = "," in text
+    if has_comma:
+        # A comma can only be a decimal separator in the supported locales.
+        if text.count(",") > 1:
+            return None
+        if re.fullmatch(r"\d{1,3}(?:\.\d{3})*,\d{1,2}", text):
+            text = text.replace(".", "").replace(",", ".")
+        elif re.fullmatch(r"\d+,\d{1,2}", text):
+            text = text.replace(",", ".")
+        else:
+            return None
+    elif re.fullmatch(r"\d{1,3}(?:\.\d{3})+", text):
+        # "1.234" / "2.300" without decimals is a dot thousands separator.
+        text = text.replace(".", "")
     elif not re.fullmatch(r"\d+(?:\.\d{1,2})?", text):
         return None
     try:
@@ -214,6 +234,38 @@ def parse_price(value: Any) -> str | None:
     if not 0 <= number <= 999999999.99:
         return None
     return f"{number:.2f}"
+
+
+def price_field_value(value: Any) -> str | None:
+    """Return the value to type into the Facebook ``Preço`` field.
+
+    Never re-applies a mask to an already formatted value: ``32`` stays ``32``
+    and ``32.50`` stays ``32,50`` (the locale format accepted by the form).
+    Returns ``None`` when the value is not a valid price so the caller can
+    report it instead of typing a distorted number.
+    """
+    canonical = parse_price(value)
+    if canonical is None:
+        return None
+    whole, _, decimals = canonical.partition(".")
+    raw = re.sub(r"\s+", "", str(value if value is not None else ""))
+    raw = re.sub(r"^R\$", "", raw, flags=re.IGNORECASE)
+    # Keep the decimals the user actually typed (even ",00"); only drop the
+    # default ".00" when the input had no decimal part at all.
+    typed_decimals = bool(re.search(r"[.,]\d{1,2}$", raw)) and bool(
+        re.fullmatch(r"\d{1,3}(?:\.\d{3})*[.,]\d{1,2}", raw)
+        or re.fullmatch(r"\d+[.,]\d{1,2}", raw)
+    )
+    if decimals == "00" and not typed_decimals:
+        return whole
+    return f"{whole},{decimals}"
+
+
+def price_matches(actual: Any, expected: Any) -> bool:
+    """Compare a price read back from the form with the requested value."""
+    left = parse_price(actual)
+    right = parse_price(expected)
+    return bool(left is not None and right is not None and left == right)
 
 
 def validate_listing(value: dict[str, Any], mode: str = "sale") -> dict[str, Any]:

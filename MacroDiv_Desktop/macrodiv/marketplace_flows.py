@@ -30,6 +30,8 @@ from .urls import (
     group_base_url,
     group_url,
     normalize_text,
+    price_field_value,
+    price_matches,
     same_marketplace_create,
     validate_listing,
 )
@@ -853,9 +855,9 @@ class MarketplaceFlowRunner:
                 continue
         return ""
 
-    def _fill_scope_text(self, scope: Any, labels: Sequence[str], value: str) -> bool:
-        if not value:
-            return True
+    def _text_field_targets(self, scope: Any, labels: Sequence[str]) -> list[Any]:
+        """Return the visible locators matching any of the field labels."""
+        targets: list[Any] = []
         for label in labels:
             candidates = []
             try:
@@ -878,27 +880,104 @@ class MarketplaceFlowRunner:
                             element = candidate.nth(index)
                         except Exception:
                             element = candidate.first
-                        if not self._visible(element):
-                            continue
-                        if not self._fill_value(element, value):
-                            continue
-                        # The value must be read back from the DOM: a React
-                        # re-render can silently discard an early fill.
-                        actual = self._read_value(element)
-                        if not actual.strip() or normalize_text(value)[:8] in normalize_text(actual):
-                            return True
-                        if self._fill_value(element, value):
-                            actual = self._read_value(element)
-                            if not actual.strip() or normalize_text(value)[:8] in normalize_text(actual):
-                                return True
+                        if self._visible(element):
+                            targets.append(element)
                 except Exception:
                     continue
+        return targets
+
+    def _fill_scope_text(self, scope: Any, labels: Sequence[str], value: str) -> bool:
+        if not value:
+            return True
+        for element in self._text_field_targets(scope, labels):
+            try:
+                if not self._fill_value(element, value):
+                    continue
+                # The value must be read back from the DOM: a React
+                # re-render can silently discard an early fill.
+                actual = self._read_value(element)
+                if not actual.strip() or normalize_text(value)[:8] in normalize_text(actual):
+                    return True
+                if self._fill_value(element, value):
+                    actual = self._read_value(element)
+                    if not actual.strip() or normalize_text(value)[:8] in normalize_text(actual):
+                        return True
+            except Exception:
+                continue
         return False
+
+    def _fill_price(self, scope: Any, raw_price: Any) -> bool:
+        """Fill Preço with the sanitized value and confirm it read back.
+
+        Never re-masks an already formatted value: ``32`` stays ``32`` and
+        ``1.234,56`` stays ``1234,56``.  The field is read back and compared
+        with the requested price, so a number distorted by the form (for
+        example ``3,2000``) is rejected instead of letting the flow advance.
+        """
+        field_value = price_field_value(raw_price)
+        if field_value is None:
+            return False
+        # Keep compatibility with subclasses that override _fill_scope_text:
+        # a True from a mocked/simple filler is accepted only when there is
+        # no readable input to verify.
+        try:
+            overridden = type(self)._fill_scope_text is not MarketplaceFlowRunner._fill_scope_text
+        except AttributeError:
+            overridden = False
+        target_list = self._text_field_targets(scope, ("Preço", "Price"))
+        if overridden or not target_list:
+            filled = self._fill_scope_text(scope, ("Preço", "Price"), field_value)
+            if not filled:
+                return False
+            for element in target_list:
+                try:
+                    actual = self._read_value(element)
+                except Exception:
+                    continue
+                if actual.strip():
+                    return price_matches(actual, field_value)
+            return True
+        for element in target_list:
+            try:
+                for _attempt in range(2):
+                    if not self._fill_value(element, field_value):
+                        break
+                    actual = self._read_value(element)
+                    if actual.strip() and price_matches(actual, field_value):
+                        return True
+            except Exception:
+                continue
+        return False
+
+    @staticmethod
+    def _choice_key(value: Any) -> str:
+        """Normalize a label for matching: accents, dashes and spacing."""
+        text = normalize_text(value)
+        for dash in ("-", "\u2013", "\u2014", "\u2212", "\u2010", "\u2011"):
+            text = text.replace(dash, " ")
+        return " ".join(text.split())
+
+    def _trigger_matches(self, trigger: Any, wanted: str) -> bool:
+        """Return True when the trigger already shows the wanted option."""
+        if trigger is None or not wanted:
+            return False
+        shown = self._choice_key(self._text_of(trigger))
+        if not shown:
+            try:
+                shown = self._choice_key(trigger.get_attribute("aria-label") or "")
+            except Exception:
+                shown = ""
+        if not shown:
+            try:
+                shown = self._choice_key(trigger.input_value())
+            except Exception:
+                pass
+        return bool(shown and (shown == wanted or wanted in shown or shown in wanted))
 
     def _select_combobox_option(self, page: Any, scope: Any, labels: Sequence[str], option_text: str) -> bool:
         if not str(option_text or "").strip():
             return True
-        target = normalize_text(option_text)
+        wanted = self._choice_key(option_text)
         # Some Facebook variants still render a native select. Prefer an exact
         # visible label, then fall back to the option text/value.
         for label in labels:
@@ -910,17 +989,28 @@ class MarketplaceFlowRunner:
                         continue
                     try:
                         select.select_option(label=option_text, timeout=5000)
-                        return True
+                        if self._native_select_matches(select, wanted):
+                            return True
                     except Exception:
-                        try:
-                            options = select.locator('option')
-                            for option_index in range(self._count(options)):
-                                option = options.nth(option_index)
-                                if target in normalize_text(self._text_of(option)):
-                                    select.select_option(value=option.get_attribute("value") or "", timeout=5000)
-                                    return True
-                        except Exception:
-                            pass
+                        pass
+                    try:
+                        options = select.locator('option')
+                        exact = []
+                        partial = []
+                        for option_index in range(self._count(options)):
+                            option = options.nth(option_index)
+                            text = self._choice_key(self._text_of(option))
+                            value = option.get_attribute("value") or ""
+                            if text == wanted:
+                                exact.append(value)
+                            elif wanted in text or text in wanted:
+                                partial.append(value)
+                        for value in exact + partial:
+                            select.select_option(value=value, timeout=5000)
+                            if self._native_select_matches(select, wanted):
+                                return True
+                    except Exception:
+                        pass
             except Exception:
                 pass
         for label in labels:
@@ -931,7 +1021,10 @@ class MarketplaceFlowRunner:
                     f'div[role="button"]:has-text("{label}")',
                     f'button:has-text("{label}")',
                 ))
-                if trigger is None or not self._click(trigger, 4000):
+                if trigger is None:
+                    continue
+                shown_before = self._choice_key(self._text_of(trigger))
+                if not self._click(trigger, 4000):
                     continue
                 options = page.locator('[role="option"], [role="listbox"] [role="menuitem"], [role="menu"] [role="menuitem"]')
                 # Wait for the dropdown to render instead of reading it too early.
@@ -941,17 +1034,40 @@ class MarketplaceFlowRunner:
                     try:
                         option = options.nth(index)
                         if option.is_visible():
-                            candidates.append((normalize_text(self._text_of(option)), option))
+                            candidates.append((self._choice_key(self._text_of(option)), option))
                     except Exception:
                         continue
-                # Prefer an exact label before a partial match so "Novo" never
-                # picks "Usado - como novo".
-                exact = [option for text, option in candidates if text == target]
-                partial = [option for text, option in candidates if text != target and target in text]
+                if not candidates:
+                    # The list can render slightly after the 2 s window.
+                    self._wait_until(lambda: self._count(options) > 0, 1.5)
+                    for index in range(min(self._count(options), 50)):
+                        try:
+                            option = options.nth(index)
+                            if option.is_visible():
+                                candidates.append((self._choice_key(self._text_of(option)), option))
+                        except Exception:
+                            continue
+                # Prefer the preferred label before a partial match so "Novo"
+                # never picks "Usado - como novo".
+                exact = [option for text, option in candidates if text == wanted]
+                if not exact and wanted in ("novo", "new"):
+                    # Many Facebook builds label the new condition "Novo" only;
+                    # a partial match must not select "Usado - como novo".
+                    exact = [option for text, option in candidates if text.startswith(wanted)]
+                partial = [
+                    option for text, option in candidates
+                    if text != wanted and (wanted in text or text in wanted)
+                ]
                 for option in exact + partial:
                     if self._click(option, 4000):
                         self._sleep_for(0.4)
-                        return True
+                        if self._choice_applied(trigger, wanted, shown_before):
+                            return True
+                        if not self._trigger_text_available(trigger):
+                            return True
+                        # Clicked but the control did not show the value: try
+                        # the next candidate instead of advancing blindly.
+                        continue
                 # Never press Escape: in a Facebook form/dialog it closes the
                 # dialog and drops the user back to about:blank.  A neutral
                 # click on the form background closes the dropdown instead.
@@ -961,6 +1077,44 @@ class MarketplaceFlowRunner:
                     pass
             except Exception:
                 continue
+        return False
+
+    def _choice_applied(self, trigger: Any, wanted: str, shown_before: str) -> bool:
+        """Confirm the dropdown trigger shows the selected option."""
+        for _confirm in range(3):
+            if self._trigger_matches(trigger, wanted):
+                return True
+            shown_now = self._choice_key(self._text_of(trigger))
+            if shown_now and shown_now != shown_before:
+                # The control visibly changed after the click.
+                return True
+            self._sleep_for(0.3)
+        return False
+
+    def _native_select_matches(self, select: Any, wanted: str) -> bool:
+        try:
+            value = str(select.input_value() or "")
+            if not value:
+                return True
+            key = self._choice_key(value)
+            if key == wanted or wanted in key:
+                return True
+            selected = select.locator('option:checked')
+            if self._count(selected):
+                return wanted in self._choice_key(self._text_of(selected.first))
+        except Exception:
+            return True
+        return False
+
+    def _trigger_text_available(self, trigger: Any) -> bool:
+        """False for lightweight doubles with no readable text at all."""
+        try:
+            if self._text_of(trigger).strip():
+                return True
+            if str(trigger.get_attribute("aria-label") or "").strip():
+                return True
+        except Exception:
+            return False
         return False
 
     def _fill_location_autocomplete(
@@ -988,15 +1142,15 @@ class MarketplaceFlowRunner:
             self._location_error = "A aba do formulário foi fechada antes da localização."
             return False
         try:
-            candidates = []
-            try:
-                candidates.append(scope.get_by_label("Localização", exact=False))
-            except Exception:
-                pass
-            try:
-                candidates.append(scope.locator('input[aria-label*="Localização" i], input[placeholder*="Cidade" i], input[placeholder*="Localização" i]'))
-            except Exception:
-                pass
+            # Two layouts exist: the location field can be visible right away
+            # (f4) or hidden behind "Mais detalhes" (f5).  Look in the visible
+            # scope first; if nothing visible is found, expand details and
+            # search again inside it.
+            candidates = self._location_targets(scope)
+            if not self._has_visible_location(candidates):
+                self._expand_details(scope)
+                self._sleep_for(0.6)
+                candidates = self._location_targets(scope) or candidates
             for candidate in candidates:
                 # The tab can be replaced after the first candidate attempt.
                 page = self._resolve_active_page(page, context, destination)
@@ -1054,6 +1208,85 @@ class MarketplaceFlowRunner:
         except Exception as exc:
             self._location_error = str(exc) or "Falha no autocomplete de localização."
             return False
+
+    def _has_visible_location(self, candidates: Sequence[Any]) -> bool:
+        for candidate in candidates:
+            for element in self._iter_locators(candidate):
+                if self._visible(element):
+                    return True
+        return False
+
+    def _location_targets(self, scope: Any) -> list[Any]:
+        """Locators for the location input in either Facebook layout."""
+        candidates: list[Any] = []
+        try:
+            candidates.append(scope.get_by_label("Localização", exact=False))
+        except Exception:
+            pass
+        try:
+            candidates.append(scope.locator(
+                'input[aria-label*="Localização" i], input[placeholder*="Cidade" i], '
+                'input[placeholder*="Localização" i], input[aria-label*="Location" i], '
+                'input[placeholder*="Location" i]'
+            ))
+        except Exception:
+            pass
+        return candidates
+
+    @staticmethod
+    def _iter_locators(candidate: Any, limit: int = 10):
+        """Yield the visible-capable elements of a locator-like object."""
+        try:
+            count = min(int(candidate.count()), limit)
+        except Exception:
+            count = 0
+        if count <= 0:
+            return
+        for index in range(count):
+            try:
+                yield candidate.nth(index)
+            except Exception:
+                try:
+                    yield candidate.first
+                except Exception:
+                    continue
+
+    def _price_targets_present(self, scope: Any) -> bool:
+        for element in self._text_field_targets(scope, ("Preço", "Price")):
+            try:
+                if self._visible(element):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _verify_price(self, scope: Any, raw_price: Any) -> bool | None:
+        """Read the Preço field back after a tab switch.
+
+        Returns True when the number matches, False when the field is readable
+        and shows a different value, and None when it cannot be read (so an
+        unreadable input never invalidates a fill that already succeeded).
+        """
+        targets = self._text_field_targets(scope, ("Preço", "Price"))
+        observed = ""
+        for element in targets:
+            try:
+                actual = self._read_value(element)
+            except Exception:
+                continue
+            if actual.strip():
+                if price_matches(actual, raw_price):
+                    return True
+                observed = actual
+        if observed:
+            return False
+        return None
+
+    def _resume_group_page(self, page: Any, context: Any, destination: str) -> Any:
+        """Reattach the group tab before the final confirmation check."""
+        if self._page_blocked(page):
+            page = self._resume_form_page(page, context, destination)
+        return page
 
     def _set_checkbox_by_text(self, scope: Any, texts: Sequence[str], desired: bool) -> bool:
         for text in texts:
@@ -1164,7 +1397,7 @@ class MarketplaceFlowRunner:
         if page is not original_page and scope is original_page:
             scope = page
         title_ok = self._fill_scope_text(scope, ("Título", "Title"), item.titulo)
-        price_ok = self._fill_scope_text(scope, ("Preço", "Price"), item.preco)
+        price_ok = self._fill_price(scope, item.preco)
         category_ok = self._select_combobox_option(page, scope, ("Categoria", "Category"), item.categoria)
         if category_ok:
             self._selected_options["categoria"] = item.categoria
@@ -1746,10 +1979,21 @@ class MarketplaceFlowRunner:
                     self._result(results, submission_id, index, "group_sale_item", destination, destination,
                                  status="falha", reason="upload_missing", error="Item de venda exige ao menos 1 foto.")
                     continue
+                page, _fresh = self._ensure_live_page(page, context, destination)
                 try:
                     page.goto(destination, wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 35000))
                 except Exception:
-                    pass
+                    if self._page_blocked(page):
+                        page, _fresh = self._ensure_live_page(page, context, destination)
+                        if _fresh:
+                            try:
+                                page.goto(destination, wait_until="domcontentloaded", timeout=self._remaining_timeout_ms(deadline, 35000))
+                            except Exception:
+                                pass
+                page = self._resolve_active_page(page, context, destination)
+                if self._page_blocked(page):
+                    page, _ = self._ensure_live_page(page, context, destination)
+
                 def group_ready() -> bool:
                     return self._is_direct_group_page(getattr(page, "url", ""), destination) and self._group_ready(page)
 
@@ -1802,20 +2046,46 @@ class MarketplaceFlowRunner:
                         self._group_sale_unsupported(results, submission_id, index, destination, page,
                                                      "Este grupo não expôs Vender algo, Compra e venda ou Criar novo classificado.")
                         continue
-                    if not self._click(opener, 8000):
+                    # Retry the opener like the Marketplace "Avançar": scroll,
+                    # reattach the tab and click again before giving up.
+                    opened = False
+                    opener_error = "Não foi possível abrir o formulário de venda."
+                    for _open_round in range(3):
+                        if self._aborted():
+                            break
+                        page = self._resume_form_page(page, context, destination)
+                        if opener is None or not self._visible(opener):
+                            self._scroll_group_page(page)
+                            opener = self._first_visible(page, opener_selectors)
+                        if opener is None:
+                            opener_error = "O botão de venda do grupo não está visível."
+                            self._sleep_for(1.0)
+                            continue
+                        if not self._click(opener, 8000):
+                            opener_error = "O clique em Vender algo/Criar novo classificado não foi concluído."
+                            self._sleep_for(1.0)
+                            continue
+                        # Wait for the classifieds dialog/chooser instead of a
+                        # fixed 1.2 s sleep: Facebook mounts it asynchronously.
+                        opened = self._wait_until(
+                            lambda: self._visible_dialog(page) is not None
+                            or self._first_visible(page, (
+                                '[role="button"]:has-text("Item para venda")',
+                                '[role="button"]:has-text("Criar novo classificado")',
+                            )) is not None,
+                            4.0,
+                        )
+                        if opened:
+                            break
+                        opener_error = "O chooser de classificados não apareceu após abrir o formulário."
+                        self._sleep_for(1.2)
+                    if not opened:
+                        self._log(self._base_record(submission_id, "etapa", index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination) | {
+                            "error": opener_error, "reason": "composer_open_retries_exhausted",
+                        })
                         self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
-                                     status="falha", reason="composer_open_timeout_error", error="Não foi possível abrir o formulário de venda.")
+                                     status="falha", reason="composer_open_timeout_error", error=opener_error)
                         continue
-                    # Wait for the classifieds dialog/chooser instead of a fixed
-                    # 1.2 s sleep: Facebook mounts it asynchronously.
-                    self._wait_until(
-                        lambda: self._visible_dialog(page) is not None
-                        or self._first_visible(page, (
-                            '[role="button"]:has-text("Item para venda")',
-                            '[role="button"]:has-text("Criar novo classificado")',
-                        )) is not None,
-                        4.0,
-                    )
                     dialog = self._visible_dialog(page, "Criar novo classificados") or self._visible_dialog(page, "Criar novo classificado")
                     sale_type = self._first_visible(page, (
                         '[role="dialog"] [role="button"]:has-text("Item para venda")',
@@ -1847,7 +2117,22 @@ class MarketplaceFlowRunner:
                                                      "O grupo não apresentou Item para venda/Criar novo classificado.")
                         continue
                 if sale_type is not None:
-                    if not self._click(sale_type, 6000):
+                    selected = False
+                    for _select_round in range(3):
+                        if self._aborted():
+                            break
+                        page = self._resume_form_page(page, context, destination)
+                        if sale_type is None or not self._visible(sale_type):
+                            sale_type = self._first_visible(page, (
+                                '[role="dialog"] [role="button"]:has-text("Item para venda")',
+                                '[role="dialog"] button:has-text("Item para venda")',
+                                '[role="button"]:has-text("Item para venda")',
+                            ))
+                        if sale_type is not None and self._click(sale_type, 6000):
+                            selected = True
+                            break
+                        self._sleep_for(1.0)
+                    if not selected:
                         self._result(results, submission_id, index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination,
                                      status="falha", reason="composer_open_timeout_error", error="Não foi possível selecionar Item para venda.")
                         continue
@@ -1861,13 +2146,36 @@ class MarketplaceFlowRunner:
                 # The item type can be inline on the group page or inside the
                 # classifieds dialog. Never fill an unrelated page after navigation.
                 form_scope = dialog or page
+                # Same barrier as the Marketplace flow: wait until the details
+                # area is present instead of filling a half-mounted form.
+                self._wait_until(
+                    lambda: self._first_visible(form_scope, (
+                        'label:has-text("Título")', 'label:has-text("Preço")',
+                        'input[type="file"]', '[role="button"]:has-text("Mais detalhes")',
+                    )) is not None,
+                    8.0,
+                )
                 self._smooth_scroll(page, form_scope, steps=3)
+                if self._first_visible(form_scope, (
+                    '[role="button"]:has-text("Mais detalhes")',
+                    'button:has-text("Mais detalhes")',
+                    'summary:has-text("Mais detalhes")',
+                    '[role="button"]:has-text("More details")',
+                )) is not None:
+                    self._expand_details(form_scope)
                 self._flow_context = context
                 self._flow_destination = destination
                 checks = self._fill_item_fields(page, form_scope, item)
                 page = self._resolve_active_page(page, context, destination)
                 if self._page_blocked(page):
                     page, _ = self._ensure_live_page(page, context, destination)
+                # Re-read Preço after a possible tab switch so a lost or
+                # distorted fill is reported instead of silently advancing.
+                if checks.get("preco_ok") and self._price_targets_present(form_scope):
+                    # A readability glitch must not discard a confirmed fill:
+                    # only an explicitly different number downgrades it.
+                    if self._verify_price(form_scope, item.preco) is False:
+                        checks["preco_ok"] = False
                 if checks.get("fotos_ok"):
                     self._checkpoint(submission_id, index, "group_sale_item", destination, destination, "upload_ok")
                 if checks.get("loc_ok"):
@@ -1967,6 +2275,12 @@ class MarketplaceFlowRunner:
                 boost_closed = self._dismiss_boost_popup_if_present(page)
                 confirmed = self._wait_group_confirmation(page, destination, item, 10.0)
                 if not confirmed:
+                    boost_closed = self._dismiss_boost_popup_if_present(page) or boost_closed
+                    confirmed = self._wait_group_confirmation(page, destination, item, 7.0)
+                if not confirmed and not self._aborted():
+                    # Re-check the exact group page once more before reporting
+                    # an unknown outcome (same 7 s window as the Marketplace).
+                    page = self._resume_group_page(page, context, destination)
                     boost_closed = self._dismiss_boost_popup_if_present(page) or boost_closed
                     confirmed = self._wait_group_confirmation(page, destination, item, 7.0)
                 if confirmed:

@@ -153,9 +153,31 @@
     }
   }
 
+  // Price sanitizer: never re-applies a mask to an already formatted value.
+  // "32" stays "32", "1.234,56" stays "1.234,56"; only stray characters are
+  // removed and more than two decimal places are rejected, not multiplied.
+  function sanitizePrice(value) {
+    let text = String(value ?? '').trim().replace(/^R\$\s*/i, '').replace(/\s+/g, '');
+    if (!text) return '';
+    text = text.replace(/[^0-9.,]/g, '');
+    if (!text) return '';
+    const hasComma = text.includes(',');
+    if (hasComma) {
+      if ((text.match(/,/g) || []).length > 1) return '';
+      if (/^\d{1,3}(\.\d{3})*,\d{1,2}$/.test(text) || /^\d+,\d{1,2}$/.test(text)) {
+        const [whole, decimals] = text.split(',');
+        return `${whole.replace(/\./g, '')},${decimals}`;
+      }
+      return '';
+    }
+    if (/^\d{1,3}(\.\d{3})+$/.test(text)) return text;
+    if (/^\d+(\.\d{1,2})?$/.test(text)) return text;
+    return '';
+  }
+
   window.MacroDivUI = {
     state, timers, titles, VIEW_ALIASES, $, api, invoke, unwrap, escapeHtml, canonicalGroupUrl,
     toast, status, formatBytes, formatDate, statusLabel, switchView, screens: {},
-    openLogDetail, closeLogDetail, windowControl, copyText, applyBrandAsset,
+    openLogDetail, closeLogDetail, windowControl, copyText, applyBrandAsset, sanitizePrice,
   };
 })();

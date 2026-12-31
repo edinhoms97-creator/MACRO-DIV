@@ -8,7 +8,7 @@ from macrodiv.cookies import normalize_cookies, playwright_cookies
 from macrodiv.logs import LogManager
 from macrodiv.media import MediaManager
 from macrodiv.storage import AppPaths, LocalRepository
-from macrodiv.urls import MARKETPLACE_URL, exact_text, group_url, parse_price, same_destination, same_group, variation_index
+from macrodiv.urls import MARKETPLACE_URL, exact_text, group_url, parse_price, price_field_value, price_matches, same_destination, same_group, variation_index
 from macrodiv.variations import validate_variations
 
 
@@ -30,6 +30,21 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(parse_price('R$ 1.234,56'), '1234.56')
         self.assertEqual(parse_price('0'), '0.00')
         self.assertIsNone(parse_price('-2'))
+        # Never multiply or divide decimals on an already formatted value.
+        self.assertEqual(parse_price('32'), '32.00')
+        self.assertEqual(parse_price('32.5'), '32.50')
+        self.assertEqual(parse_price('32,5'), '32.50')
+        self.assertEqual(parse_price('2.300'), '2300.00')
+        self.assertEqual(parse_price('R$ 2.300'), '2300.00')
+        self.assertIsNone(parse_price('3,2000'))
+        self.assertIsNone(parse_price('1.2.3'))
+        self.assertEqual(price_field_value('32'), '32')
+        self.assertEqual(price_field_value('32,5'), '32,50')
+        self.assertEqual(price_field_value('1.234,56'), '1234,56')
+        self.assertEqual(price_field_value('R$ 2.300'), '2300')
+        self.assertTrue(price_matches('32', '32'))
+        self.assertTrue(price_matches('1.234,56', '1234.56'))
+        self.assertFalse(price_matches('3,2000', '32'))
         self.assertNotEqual(variation_index(3, 1, 0.0), 1)
 
     def test_cookie_aliases_and_playwright_schema(self):

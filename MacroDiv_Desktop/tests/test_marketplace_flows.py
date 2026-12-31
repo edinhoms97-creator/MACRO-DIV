@@ -599,5 +599,239 @@ class MarketplaceFlowTests(unittest.TestCase):
                 api.close()
 
 
+    def test_price_field_is_filled_without_remasking_and_confirmed(self):
+        class PriceInput:
+            def __init__(self, value=""):
+                self.value = value
+
+            def count(self):
+                return 1
+
+            def nth(self, _index):
+                return self
+
+            @property
+            def first(self):
+                return self
+
+            def is_visible(self):
+                return True
+
+            def click(self, **_kwargs):
+                return None
+
+            def fill(self, value):
+                self.value = value
+
+            def type(self, value, delay=0):
+                self.value = value
+
+            def input_value(self):
+                return self.value
+
+            def inner_text(self):
+                return self.value
+
+        class Scope:
+            def __init__(self, field):
+                self.field = field
+
+            def get_by_label(self, label, **_kwargs):
+                return self.field if label == "Preço" else EmptyLocator()
+
+            def locator(self, _selector):
+                return EmptyLocator()
+
+        field = PriceInput()
+        scope = Scope(field)
+        self.assertTrue(self.runner._fill_price(scope, "32"))
+        self.assertEqual(field.value, "32")
+        self.assertTrue(self.runner._fill_price(scope, "1.234,56"))
+        self.assertEqual(field.value, "1234,56")
+        # A distorted value never passes the read-back validation.
+        self.assertFalse(self.runner._fill_price(scope, "3,2000"))
+        # A field that changes the number is rejected instead of advancing.
+        field.value = "3,2000"
+        self.assertFalse(self.runner._verify_price(scope, "32") is True)
+
+    def test_combobox_matches_accented_and_dashed_labels_and_checks_trigger(self):
+        class Option:
+            def __init__(self, text):
+                self.text = text
+                self.clicks = 0
+
+            def count(self):
+                return 1
+
+            def nth(self, _index):
+                return self
+
+            @property
+            def first(self):
+                return self
+
+            def is_visible(self):
+                return True
+
+            def is_enabled(self):
+                return True
+
+            def wait_for(self, **_kwargs):
+                return None
+
+            def inner_text(self):
+                return self.text
+
+            def click(self, **_kwargs):
+                self.clicks += 1
+                trigger.text = self.text
+
+        class Trigger:
+            def __init__(self):
+                self.text = "Condição"
+                self.clicks = 0
+
+            def count(self):
+                return 1
+
+            def nth(self, _index):
+                return self
+
+            @property
+            def first(self):
+                return self
+
+            def is_visible(self):
+                return True
+
+            def is_enabled(self):
+                return True
+
+            def wait_for(self, **_kwargs):
+                return None
+
+            def inner_text(self):
+                return self.text
+
+            def click(self, **_kwargs):
+                self.clicks += 1
+
+        class Options:
+            def __init__(self, items):
+                self.items = items
+
+            def count(self):
+                return len(self.items)
+
+            def nth(self, index):
+                return self.items[index]
+
+        trigger = Trigger()
+        options = [Option("Usado — estado de novo"), Option("Novo")]
+        page = type("Page", (), {})()
+        page.locator = lambda _selector: Options(options)
+        page.mouse = type("Mouse", (), {"click": lambda self, *_a: None})()
+
+        class Scope:
+            def locator(self, _selector):
+                return EmptyLocator()
+
+            def get_by_label(self, *_args, **_kwargs):
+                return EmptyLocator()
+
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        runner._first_visible = lambda _scope, _selectors: trigger
+        self.assertTrue(runner._select_combobox_option(page, Scope(), ("Condição",), "Usado - estado de novo"))
+        self.assertEqual(trigger.text, "Usado — estado de novo")
+
+    def test_location_expands_details_when_field_is_hidden(self):
+        class Field:
+            def __init__(self):
+                self.visible = False
+                self.typed = []
+                self.value = ""
+
+            def count(self):
+                return 1
+
+            def nth(self, _index):
+                return self
+
+            @property
+            def first(self):
+                return self
+
+            def is_visible(self):
+                return self.visible
+
+            def click(self, **_kwargs):
+                return None
+
+            def fill(self, value):
+                self.value = value
+
+            def type(self, value, delay=0):
+                self.typed.append(value)
+                self.value = value
+
+            def input_value(self):
+                return self.value
+
+        class Option:
+            def __init__(self):
+                self.clicks = 0
+
+            def is_visible(self):
+                return True
+
+            def is_enabled(self):
+                return True
+
+            def wait_for(self, **_kwargs):
+                return None
+
+            def click(self, **_kwargs):
+                self.clicks += 1
+
+        field = Field()
+        option = Option()
+        page = type("Page", (), {})()
+        page.locator = lambda _selector: type("Opts", (), {"count": lambda self: 1, "nth": lambda self, _i: option})()
+        page.keyboard = type("Keyboard", (), {"press": lambda self, _k: (_ for _ in ()).throw(AssertionError("Escape"))})()
+
+        class Scope:
+            def __init__(self, field):
+                self.field = field
+                self.expanded = 0
+
+            def get_by_label(self, *_args, **_kwargs):
+                return self.field
+
+            def locator(self, selector):
+                if "Mais detalhes" in str(selector):
+                    return type("Btn", (), {
+                        "count": lambda self: 1, "nth": lambda self, _i: self, "first": self,
+                        "is_visible": lambda self: True, "is_enabled": lambda self: True,
+                        "wait_for": lambda self, **_k: None,
+                        "click": lambda self, **_k: setattr(self.scope, "expanded", self.scope.expanded + 1) or setattr(self.scope.field, "visible", True),
+                    })()
+                return EmptyLocator()
+
+        scope = Scope(field)
+        scope_locator = scope.locator
+        def locator(selector):
+            result = scope_locator(selector)
+            try:
+                result.scope = scope
+            except Exception:
+                pass
+            return result
+        scope.locator = locator
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        self.assertTrue(runner._fill_location_autocomplete(page, scope, "São Paulo, SP"))
+        self.assertEqual(scope.expanded, 1)
+        self.assertEqual(option.clicks, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
