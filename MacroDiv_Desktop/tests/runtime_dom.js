@@ -14,8 +14,8 @@ class Element {
   getClientRects() { return [{}]; }
   getAttribute(name) { return name === 'aria-label' ? this.innerText : null; }
   closest(selector) {
-    if (selector.includes('button,a[href]') && this.kind === 'opener') return this;
-    if (selector === '[role="dialog"]') return this.kind === 'dialogEditor' ? this.dialog : null;
+    if (selector.includes('button,a[href]') && (this.kind === 'opener' || this.kind === 'publish')) return this;
+    if (selector === '[role="dialog"]') return (this.kind === 'dialogEditor' || this.kind === 'publish') ? this.dialog : null;
     return null;
   }
   matches(selector) {
@@ -26,6 +26,7 @@ class Element {
   }
   querySelectorAll(selector) {
     if (this.kind === 'dialog' && selector === '[contenteditable="true"],textarea') return [this.editor];
+    if (this.kind === 'dialog' && selector.includes('button,[role="button"]')) return this.publish ? [this.publish] : [];
     if (this.kind === 'main' && selector.includes('button,[role="button"]')) return [this.opener];
     return [];
   }
@@ -34,7 +35,9 @@ class Element {
     return null;
   }
   contains(other) {
-    return this.kind === 'main' ? other === this.editor || other === this.opener : this.kind === 'dialog' ? other === this.editor : false;
+    if (this.kind === 'main') return other === this.editor || other === this.opener;
+    if (this.kind === 'dialog') return other === this.editor || other === this.publish;
+    return false;
   }
 }
 
@@ -107,9 +110,56 @@ const originalDialogQuery = dialog.querySelectorAll.bind(dialog);
 dialog.innerText = '';
 dialog.textContent = '';
 dialog.querySelectorAll = selector => {
-  if (selector === 'div,span,p,h1,h2,h3,[role="heading"]') return [plainTitle];
+  if (selector === 'div,span,p,h1,h2,h3,[role="heading"]' || selector === '[aria-label],[role="heading"],h1,h2,h3') return [plainTitle];
   return originalDialogQuery(selector);
 };
 const plainTitleComposer = context.MacroDiv.findComposer();
 if (!plainTitleComposer || plainTitleComposer.root !== dialog) throw Error('plain dialog title was not recognized');
 console.log('DOM_PLAIN_TITLE_PASS');
+
+// A visible but empty overlay with Postar must not outrank the filled composer.
+const postButton = new Element('Postar', 'publish');
+postButton.dialog = dialog;
+dialog.publish = postButton;
+const emptyPostButton = new Element('Postar', 'publish');
+emptyPostButton.dialog = emptyDialog;
+emptyDialog.publish = emptyPostButton;
+emptyDialog.innerText = 'Criar post';
+emptyDialog.textContent = 'Criar post';
+active.innerText = 'mensagem';
+active.textContent = 'mensagem';
+const recoveryComposer = context.MacroDiv.findComposer();
+if (!recoveryComposer || recoveryComposer.root !== dialog || recoveryComposer.editor !== active) {
+  throw Error('filled composer did not outrank empty overlay');
+}
+const recoveryState = context.MacroDiv.dialogState();
+if (recoveryState.count !== 2 || recoveryState.blockingComposerCount !== 1 || !recoveryState.activeComposer) {
+  throw Error('empty overlay was counted as a blocking composer ' + JSON.stringify(recoveryState));
+}
+const diagnostics = context.MacroDiv.modalDiagnostics();
+if (diagnostics.modal_count !== 2 || !diagnostics.composer_found || !diagnostics.post_btn_enabled ||
+    !diagnostics.editor_filled || !diagnostics.active_composer || !diagnostics.create_post_dialog ||
+    !diagnostics.dialog_labels.includes('criar post')) {
+  throw Error('bad modal diagnostics ' + JSON.stringify(diagnostics));
+}
+console.log('DOM_MODAL_RECOVERY_PASS');
+
+// Two filled composers are not resolved by DOM order or by a ready button.
+emptyEditor.innerText = 'outro rascunho';
+emptyEditor.textContent = 'outro rascunho';
+if (context.MacroDiv.findComposer() !== null) throw Error('two filled composers were guessed');
+if (context.MacroDiv.dialogState().blockingComposerCount !== 2) {
+  throw Error('two filled composers were not kept as a safety barrier');
+}
+console.log('DOM_TWO_FILLED_COMPOSERS_PASS');
+
+// Without an active dialog composer, never fall back to the feed behind even
+// an empty visible dialog.
+const inertOnlyDialog = new Element('', 'dialog');
+document.querySelectorAll = selector => {
+  if (selector === '[role="dialog"]') return [inertOnlyDialog];
+  if (selector === '[contenteditable="true"],textarea,input[type="text"]') return [background];
+  return originalQuerySelectorAll(selector);
+};
+if (context.MacroDiv.findComposer() !== null) throw Error('inline composer was selected behind a visible dialog');
+console.log('DOM_INLINE_BEHIND_DIALOG_PASS');

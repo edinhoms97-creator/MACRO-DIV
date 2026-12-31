@@ -11,9 +11,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from .logs import normalize_modal
+from .logs import DEBUG_MODAL_REASONS, normalize_modal
 from .publisher_text import EditorWriteError, EditorWriter, prepare_message, same_editor_text
-from .readiness import PageLoadTimeout, is_page_timeout
+from .readiness import PageLoadTimeout, is_page_timeout, wait_for_page_ready
 from .urls import group_base_url, normalize_mode, same_destination, same_group, validate_listing
 from .variations import MAX_IMAGE_BYTES, MAX_VIDEO_BYTES
 
@@ -49,10 +49,12 @@ def _now_ms() -> int:
 
 
 class Publisher:
-    def __init__(self, log_manager=None, media_manager=None, runtime_dir: str | Path | None = None, editor_writer=None):
+    def __init__(self, log_manager=None, media_manager=None, runtime_dir: str | Path | None = None, editor_writer=None, reload_attempts: int = 1, page_ready_timeout_ms: int = 45000):
         self.log = log_manager
         self.media = media_manager
         self.runtime_dir = Path(runtime_dir) if runtime_dir else PAGE_DIR
+        self.reload_attempts = max(0, int(reload_attempts))
+        self.page_ready_timeout_ms = max(1000, int(page_ready_timeout_ms))
         # Text preparation/editor I/O is a separate domain adapter.  The
         # Publisher still owns stability, final validation and the single click.
         self.editor_writer = editor_writer or EditorWriter()
@@ -75,8 +77,9 @@ class Publisher:
         return self._runtime_cache[name]
 
     def _inject(self, page) -> None:
+        ready_expression = "!!(globalThis.MacroDiv && globalThis.IIEvidence && globalThis.IIFeedReader && globalThis.IIVerification && globalThis.MacroDiv.runtimeVersion === 'modal-recovery-v1' && globalThis.IIEvidence.runtimeVersion === 'identity-fallback-v1' && typeof globalThis.MacroDiv.activeComposerDialog === 'function' && typeof globalThis.MacroDiv.modalDiagnostics === 'function')"
         try:
-            ready = page.evaluate("!!(globalThis.MacroDiv && globalThis.IIEvidence && globalThis.IIFeedReader && globalThis.IIVerification && typeof globalThis.MacroDiv.activeComposerDialog === 'function')")
+            ready = page.evaluate(ready_expression)
         except Exception:
             ready = False
         if ready:
@@ -90,6 +93,15 @@ class Publisher:
                 # evaluate executes in the page's main world without a server or
                 # extension isolated world and is the safe fallback here.
                 page.evaluate(source)
+        try:
+            ready = page.evaluate(ready_expression)
+        except Exception:
+            ready = False
+        if not ready:
+            raise PublishError(
+                "runtime_incompatible",
+                "O runtime de seleção de dialog não foi carregado; nenhum clique foi feito.",
+            )
 
     @staticmethod
     def _element(page, expression: str, argument: Any = None):
@@ -99,6 +111,159 @@ class Publisher:
     @staticmethod
     def _wait(page, milliseconds: int) -> None:
         page.wait_for_timeout(max(0, int(milliseconds)))
+
+    def _modal_diagnostics(self, page) -> dict[str, Any]:
+        """Read only safe, rendered modal metadata for failure diagnostics."""
+        if page is None:
+            return {"modal_count": None, "dialog_labels": [], "composer_found": False, "post_btn_enabled": False}
+        try:
+            value = page.evaluate("() => window.MacroDiv.modalDiagnostics()")
+            if isinstance(value, dict):
+                return value
+        except Exception:
+            pass
+        # Do not substitute the old dialog snapshot: it cannot distinguish an
+        # empty overlay from the active composer and must fail closed.
+        return {"modal_count": None, "dialog_labels": [], "composer_found": False, "post_btn_enabled": False}
+
+    def _capture_debug_modal(self, page, state: dict[str, Any]) -> dict[str, Any]:
+        diagnostics = self._modal_diagnostics(page)
+        diagnostics["url"] = getattr(page, "url", None) or state.get("url")
+        state["debug_modal"] = diagnostics
+        return diagnostics
+
+    def _write_debug_modal(self, item: dict[str, Any], state: dict[str, Any], result: dict[str, Any]) -> None:
+        reason = result.get("reason")
+        if not self.log or reason not in DEBUG_MODAL_REASONS:
+            return
+        if result.get("ok") is True or result.get("status") == "sucesso":
+            return
+        diagnostics = state.get("debug_modal") if isinstance(state.get("debug_modal"), dict) else {}
+        modal = result.get("modal") if isinstance(result.get("modal"), dict) else {}
+        modal_count = diagnostics.get("modal_count")
+        if modal_count is None:
+            modal_count = modal.get("count")
+        payload = {
+            "url": result.get("url") or item.get("group_url"),
+            "modal_count": modal_count,
+            "dialog_labels": diagnostics.get("dialog_labels") or modal.get("dialog_labels") or [],
+            "composer_found": diagnostics.get("composer_found") is True,
+            "post_btn_enabled": diagnostics.get("post_btn_enabled") is True,
+            "error": result.get("error") or result.get("motivo") or "",
+            "reason": reason,
+        }
+        try:
+            writer = getattr(self.log, "write_debug_modal", None)
+            if writer is not None:
+                writer(payload)
+        except Exception as exc:
+            # Diagnostic I/O must not change a known publication outcome.
+            state["debug_error"] = str(exc)
+
+    def _wait_before_opener(self, page, item: dict[str, Any], state: dict[str, Any]) -> None:
+        """Stabilize the group before opening a modal, never reload a draft."""
+        try:
+            existing = self._composer(page)
+            dialog_open = self._dialog_state(page).get("open")
+        except Exception as exc:
+            if not is_page_timeout(exc):
+                raise
+            # A timed-out read is precisely when the bounded readiness/reload
+            # barrier must run; do not authorize an opener from a stale DOM.
+            existing = None
+            dialog_open = False
+        if existing or dialog_open:
+            return
+        budget = state.setdefault("reload_budget", [0])
+        timeout_ms = max(1000, int(item.get("page_ready_timeout_ms", self.page_ready_timeout_ms)))
+        reload_attempts = max(0, int(item.get("reload_attempts", self.reload_attempts)))
+        before = budget[0]
+        wait_for_page_ready(
+            page, "composer", timeout_ms=timeout_ms, reload_attempts=reload_attempts,
+            reload_budget=budget, allow_reload=state.get("allow_reload", True), network_idle=True,
+        )
+        if budget[0] != before:
+            # A reload creates a new document and removes every injected helper.
+            self._inject(page)
+        state["url"] = page.url
+
+    def _scroll_and_recheck_opener(self, page, opener, reason: str, message: str):
+        """Re-check a failed opener after scrolling; retry only without a dialog."""
+        try:
+            opener.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+        except Exception:
+            try:
+                opener.scroll_into_view_if_needed(timeout=2000)
+            except Exception:
+                pass
+        self._wait(page, 750)
+        composer = self._wait_composer(page, 12)
+        if composer:
+            return composer
+        # If the first click opened any dialog, do not click behind it or
+        # create a second composer while React is still mounting.
+        if self._dialog_state(page).get("open"):
+            return None
+        fresh = self._element(page, "() => window.MacroDiv.findOpener()")
+        if fresh is None:
+            return None
+        try:
+            fresh.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+        except Exception:
+            pass
+        self._wait(page, 500)
+        composer = self._wait_composer(page, 8)
+        if composer:
+            return composer
+        if self._dialog_state(page).get("open"):
+            return None
+        self._click_before_send(fresh, reason, message)
+        return self._wait_composer(page, 40)
+
+    def _identity_fallback_allowed(self, page, message: str, state: dict[str, Any] | None = None) -> bool:
+        """Allow identity fallback only for a ready, filled active composer."""
+        try:
+            diagnostics = self._modal_diagnostics(page)
+            if not (
+                diagnostics.get("active_composer") is True
+                and diagnostics.get("dialog_open") is True
+                and diagnostics.get("composer_found") is True
+                and diagnostics.get("post_btn_enabled") is True
+            ):
+                return False
+            composer = self._composer(page)
+            if not composer or not self._composer_ready(composer):
+                return False
+            root, editor = composer
+            # The fallback is only for the already-open active dialog. Never
+            # borrow a ready composer from behind an unrelated overlay.
+            if not root.evaluate("""el => {
+              const dialog = el.closest('[role="dialog"]');
+              return !!dialog && window.MacroDiv.activeComposerDialog() === dialog;
+            }"""):
+                return False
+            if not same_editor_text(self.editor_writer.read(editor), message):
+                return False
+            if state is not None:
+                # Bind the non-blocking fallback to this exact root/editor pair.
+                # A later validator must not apply it to a different composer.
+                state["identity_fallback_token"] = self._mark_composer(composer, uuid.uuid4().hex)
+            return True
+        except Exception:
+            return False
+
+    def _log_identity_warning(self, item: dict[str, Any], state: dict[str, Any], error: BaseException) -> None:
+        if not self.log:
+            return
+        try:
+            self.log.record(
+                item.get("submission_id") or uuid.uuid4().hex, "aviso", attempt=1,
+                strategy=None, url=state.get("url") or item.get("group_url"),
+                grupo_url=item.get("group_url"), error=str(error), reason="identity_missing",
+                modal=state.get("modal"), status="aviso", identity_fallback=True,
+            )
+        except Exception as exc:
+            state["identity_warning_log_error"] = str(exc)
 
     def _capture_modal(self, page, state: dict[str, Any]) -> dict[str, Any]:
         """Keep the last real dialog snapshot available to error reporting."""
@@ -179,7 +344,7 @@ class Publisher:
 
     def publish(self, browser, item: dict[str, Any], cancel_event=None) -> dict[str, Any]:
         """Execute one queue item. This method never retries the item itself."""
-        state: dict[str, Any] = {"click_attempted": False, "click_known": False, "url": item.get("group_url")}
+        state: dict[str, Any] = {"click_attempted": False, "click_known": False, "url": item.get("group_url"), "reload_budget": [0]}
         if self.log:
             self.log.record(
                 item.get("submission_id") or uuid.uuid4().hex, "inicio",
@@ -190,6 +355,7 @@ class Publisher:
             result = browser.call(lambda service: self._publish(service, item, state, cancel_event))
         except BaseException as exc:
             result = self._error_result(item, state, exc)
+        self._write_debug_modal(item, state, result)
         if self.log:
             self.log.record(
                 item.get("submission_id") or uuid.uuid4().hex, "resultado",
@@ -212,11 +378,27 @@ class Publisher:
         message = self.prepare_message(item.get("message", variation.get("text", variation.get("message", ""))))
         state["url"] = destination
         readiness = "composer" if mode == "common" else "sale"
+        page_options = {}
+        if "reload_attempts" in item or self.reload_attempts != 1:
+            page_options["reload_attempts"] = item.get("reload_attempts", self.reload_attempts)
+        if "page_ready_timeout_ms" in item or self.page_ready_timeout_ms != 45000:
+            page_options["page_ready_timeout_ms"] = item.get("page_ready_timeout_ms", self.page_ready_timeout_ms)
         page = service.page_for_destination(
             destination, create=True, key=item.get("submission_id") or destination,
-            readiness=readiness,
+            readiness=readiness, **page_options,
         )
         state["url"] = page.url
+        try:
+            budget = service.reload_budget_for(page)
+            if isinstance(budget, list) and budget:
+                state["reload_budget"] = budget
+        except (AttributeError, TypeError):
+            pass
+        try:
+            state["allow_reload"] = service.reload_allowed_for(page)
+        except (AttributeError, TypeError):
+            # Without an explicit policy, do not risk reloading a reused draft.
+            state["allow_reload"] = False
         page.bring_to_front()
         self._inject(page)
         self._capture_modal(page, state)
@@ -238,6 +420,7 @@ class Publisher:
             return self._publish_sale(page, item, state, message, destination, mode, cancel_event)
         except BaseException:
             self._capture_modal(page, state)
+            self._capture_debug_modal(page, state)
             raise
 
     def _composer(self, page):
@@ -299,9 +482,51 @@ class Publisher:
             self._wait(page, 250)
         return None
 
-    def _open_common_composer(self, page, mode: str):
-        # The readiness barrier has already established a stable page. Prefer
-        # an existing dialog before looking for an opener in the feed.
+    def _click_composer_trigger(self, page, element, message: str):
+        reason = "composer_open_timeout_error"
+        try:
+            self._click_before_send(element, "composer_open_timeout", message)
+            composer = self._wait_composer(page, 40)
+            if composer:
+                return composer
+            failure = PublishError(reason, "O gatilho foi acionado, mas o composer não apareceu; nenhum envio foi acionado.")
+        except PublishError as exc:
+            if exc.reason not in {"composer_open_timeout", "composer_open_timeout_error"}:
+                raise
+            failure = PublishError(reason, exc.message) if exc.reason != reason else exc
+        except Exception as exc:
+            if not is_page_timeout(exc):
+                raise
+            failure = PublishError(reason, f"O gatilho do composer expirou; nenhum envio foi acionado. {exc}")
+
+        # Re-evaluate the trigger after scroll/wait. This is still preparation:
+        # only an opener is eligible for the one recovery click, never Postar.
+        try:
+            recovered = self._scroll_and_recheck_opener(page, element, reason, message)
+        except PublishError as exc:
+            if exc.reason in {"composer_open_timeout", "composer_open_timeout_error", "composer_open_timeout_error_error"}:
+                raise PublishError(reason, exc.message) from exc
+            raise
+        except Exception as exc:
+            if is_page_timeout(exc):
+                raise PublishError(reason, f"A reavaliação do gatilho expirou; nenhum envio foi acionado. {exc}") from exc
+            raise
+        if recovered:
+            return recovered
+        # A dialog may have opened while React was still mounting its editor.
+        # Preserve editor_missing for that case instead of clicking behind it.
+        try:
+            dialog_open = self._dialog_state(page).get("open")
+        except Exception as exc:
+            if is_page_timeout(exc):
+                raise PublishError(reason, f"A reavaliação do dialog expirou; nenhum envio foi acionado. {exc}") from exc
+            raise
+        if dialog_open:
+            return None
+        raise failure
+
+    def _open_common_composer(self, page, mode: str, item: dict[str, Any] | None = None, state: dict[str, Any] | None = None):
+        # Prefer an existing dialog before looking for an opener in the feed.
         composer = self._wait_composer(page, 4)
         if composer:
             return composer
@@ -309,6 +534,14 @@ class Publisher:
         # In particular, never fall through to a feed opener behind it.
         if self._dialog_state(page).get("open"):
             return self._wait_composer(page, 40)
+        if state is not None:
+            self._wait_before_opener(page, item or {}, state)
+            # A reload can change the DOM; re-check before finding a trigger.
+            composer = self._wait_composer(page, 4)
+            if composer:
+                return composer
+            if self._dialog_state(page).get("open"):
+                return self._wait_composer(page, 40)
         if mode == "discussion":
             discussion = self._element(page, "() => window.MacroDiv.findDiscussion()")
             if discussion is not None:
@@ -322,13 +555,12 @@ class Publisher:
         opener = self._element(page, "() => window.MacroDiv.findOpener()")
         if opener is None:
             return None
-        # Opening a composer is preparation, not the final POST. If this input
-        # fails, we stop rather than opening another composer and risking a duplicate.
-        self._click_before_send(
-            opener, "composer_open_timeout",
+        # Opening a composer is preparation, not the final POST. The retry is
+        # restricted to the opener and is never a second final Postar click.
+        return self._click_composer_trigger(
+            page, opener,
             "O gatilho do composer não ficou visível, habilitado e estável; nenhum envio foi acionado.",
         )
-        return self._wait_composer(page, 40)
 
     def _write_common_message(self, page, message: str) -> None:
         """Write through Python, then confirm the *current* composer contents.
@@ -479,14 +711,7 @@ class Publisher:
     def _active_dialog_root(self, page):
         return self._element(page, """() => {
           const api = window.MacroDiv;
-          if (typeof api.activeComposerDialog === 'function') {
-            return api.activeComposerDialog();
-          }
-          // Compatibility for a page that still has an older injected DOM
-          // adapter. New runtime versions always use the scoped selector above.
-          const dialogs = [...document.querySelectorAll('[role="dialog"]')]
-            .filter(dialog => api.visible(dialog));
-          return dialogs.find(dialog => dialog.querySelector('[contenteditable="true"],textarea')) || null;
+          return typeof api?.activeComposerDialog === 'function' ? api.activeComposerDialog() : null;
         }""")
 
     def _identity(self, root) -> dict[str, Any]:
@@ -556,6 +781,7 @@ class Publisher:
             "message": message, "destination": destination, "kind": kind,
             "identity": identity or {}, "expectedPhotos": media.get("photos", 0),
             "expectedVideos": media.get("video", 0),
+            "allowIdentityFallback": kind == "common" and identity is None,
         }
         try:
             context = page.evaluate("""options => {
@@ -566,6 +792,7 @@ class Publisher:
                 authorAvatar: identity.authorAvatar, authorAvatars: identity.authorAvatars || [],
                 source: identity.source, diagnostic: identity.diagnostic,
                 requireIdentity: options.kind === 'common',
+                allowMissingIdentity: options.allowIdentityFallback,
                 composerOpen: () => options.kind === 'sale' ? !!globalThis.MacroDiv.findSaleRoot?.() : !!globalThis.MacroDiv.findComposer(),
                 expectedPhotos: options.expectedPhotos, expectedVideos: options.expectedVideos,
               });
@@ -583,7 +810,7 @@ class Publisher:
     def _dialog_state(self, page) -> dict[str, Any]:
         return page.evaluate("() => window.MacroDiv.dialogState()")
 
-    def _validate_common(self, page, item, message: str, destination: str, identity: dict[str, Any], media: dict[str, Any], allow_next: bool = False, review_state: dict[str, int] | None = None):
+    def _validate_common(self, page, item, message: str, destination: str, identity: dict[str, Any] | None, media: dict[str, Any], allow_next: bool = False, review_state: dict[str, int] | None = None, allow_identity_fallback: bool = False, identity_fallback_token=None):
         if not same_group(page.url, destination):
             raise PublishError("destination_changed", "A página mudou para outro grupo; nenhum clique foi feito.")
         preflight = page.evaluate("() => window.MacroDiv.preflight()")
@@ -598,9 +825,17 @@ class Publisher:
         actual = self.editor_writer.read(editor)
         if not same_editor_text(actual, message):
             raise PublishError("message_changed", "A mensagem mudou antes do envio; nenhum clique foi feito.")
-        current_identity = self._identity(root)
-        if not self._same_identity(page, identity, current_identity):
-            raise PublishError("identity_changed", "A identidade do autor mudou; nenhum clique foi feito.")
+        if identity is None and allow_identity_fallback:
+            # The initial identity read was explicitly logged as a warning.
+            # Do not turn the same missing identity into a second barrier, but
+            # never apply that fallback to a replacement composer.
+            if identity_fallback_token is None or self._composer_token(composer) != identity_fallback_token:
+                raise PublishError("identity_missing", "O composer mudou durante o fallback de identidade; nenhum clique foi feito.")
+            current_identity = None
+        else:
+            current_identity = self._identity(root)
+            if identity is None or not self._same_identity(page, identity, current_identity):
+                raise PublishError("identity_changed", "A identidade do autor mudou; nenhum clique foi feito.")
         dialogs = self._dialog_state(page)
         root_in_dialog = root.evaluate("el => !!el.closest('[role=\"dialog\"]')")
         dialog_count = int(dialogs.get("count", 0) or 0)
@@ -608,30 +843,25 @@ class Publisher:
         composer_count = dialogs.get("composerCount")
         if root_in_dialog:
             if active_composer is None:
-                # Older test/page adapters do not expose scoped metadata;
-                # retain their conservative single-dialog contract.
-                if dialog_count != 1:
-                    raise PublishError("secondary_dialog" if dialog_count > 1 else "modal_missing", "O composer não está no único dialog visível.")
-            else:
-                if not active_composer:
-                    reason = "secondary_dialog" if int(composer_count or 0) > 1 else "modal_missing"
-                    raise PublishError(reason, "Não há um dialog de composer ativo e inequivoco para autorizar o clique.")
-                # The root and editor returned by _composer must belong to the
-                # same active dialog, not merely to any visible dialog.
-                root_is_active = root.evaluate("""el => {
-                  const dialog = el.closest('[role="dialog"]');
-                  return !!dialog && window.MacroDiv.activeComposerDialog() === dialog;
-                }""")
-                if not root_is_active:
-                    raise PublishError("modal_changed", "O composer foi trocado de dialog; a validação será refeita.")
-                blocking_count = dialogs.get("blockingComposerCount")
-                if blocking_count is not None and int(blocking_count) > 1:
-                    raise PublishError("secondary_dialog", "Há mais de um composer com Postar visível; feche o dialog irrelevante antes de continuar.")
+                raise PublishError("secondary_dialog" if dialog_count > 1 else "modal_missing", "O snapshot scoped do composer está indisponível; nenhum clique foi feito.")
+            if not active_composer:
+                reason = "secondary_dialog" if int(composer_count or 0) > 1 else "modal_missing"
+                raise PublishError(reason, "Não há um dialog de composer ativo e inequivoco para autorizar o clique.")
+            # The root and editor returned by _composer must belong to the
+            # same active dialog, not merely to any visible dialog.
+            root_is_active = root.evaluate("""el => {
+              const dialog = el.closest('[role="dialog"]');
+              return !!dialog && window.MacroDiv.activeComposerDialog() === dialog;
+            }""")
+            if not root_is_active:
+                raise PublishError("modal_changed", "O composer foi trocado de dialog; a validação será refeita.")
+            blocking_count = dialogs.get("blockingComposerCount")
+            if blocking_count is not None and int(blocking_count) > 1:
+                raise PublishError("secondary_dialog", "Há mais de um composer com Postar visível; feche o dialog irrelevante antes de continuar.")
         elif dialog_count > 0:
-            # Empty/inert dialogs are ignored only when the new runtime says
-            # there is no composer in them. Legacy snapshots stay strict.
-            if active_composer is None or int(composer_count or 0) > 0:
-                raise PublishError("secondary_dialog", "Há um dialog visível impedindo o composer inline.")
+            # Never click an inline composer behind a visible modal, including
+            # an empty overlay. The modal path must have an active composer.
+            raise PublishError("secondary_dialog", "Há um dialog visível impedindo o composer inline.")
         if root.evaluate("root => window.MacroDiv.busy(root)"):
             raise PublishError("busy", "O Facebook ainda está processando o composer.")
         if media.get("preview_required"):
@@ -654,7 +884,7 @@ class Publisher:
                         "O botão de revisão não ficou estável; o envio final não foi acionado.",
                     )
                     self._wait(page, 900)
-                    return self._validate_common(page, item, message, destination, identity, media, allow_next=False, review_state=review_state)
+                    return self._validate_common(page, item, message, destination, identity, media, allow_next=False, review_state=review_state, allow_identity_fallback=allow_identity_fallback, identity_fallback_token=identity_fallback_token)
             raise PublishError("button_missing", "Postar/Publicar não está habilitado ou exige uma etapa de revisão.")
         aria_disabled = button.evaluate("el => !!el.closest('[aria-disabled=\"true\"]')")
         if not button.is_visible() or not button.is_enabled() or button.get_attribute("aria-disabled") == "true" or aria_disabled:
@@ -850,7 +1080,9 @@ class Publisher:
         }
 
     def _publish_common(self, page, item: dict[str, Any], state: dict[str, Any], message: str, destination: str, cancel_event) -> dict[str, Any]:
-        composer = self._open_common_composer(page, str(item.get("original_mode") or item.get("mode") or "common"))
+        composer = self._open_common_composer(
+            page, str(item.get("original_mode") or item.get("mode") or "common"), item, state,
+        )
         if not composer:
             self._capture_modal(page, state)
             raise PublishError("editor_missing", "Não foi possível localizar um editor comum ou de Discussão visível; nenhum modo de venda foi usado.")
@@ -861,7 +1093,17 @@ class Publisher:
         if root is None:
             raise PublishError("editor_missing", "O editor fechou ou foi remontado antes do upload.")
         media = self._attach_media(page, item, root)
-        identity = self._wait_identity(page, root, attempts=40)
+        identity = None
+        identity_fallback = False
+        try:
+            identity = self._wait_identity(page, root, attempts=40)
+        except PublishError as exc:
+            if exc.reason != "identity_missing" or not self._identity_fallback_allowed(page, message, state):
+                raise
+            identity_fallback = True
+            state["identity_fallback"] = True
+            self._capture_debug_modal(page, state)
+            self._log_identity_warning(item, state, exc)
         self._capture_modal(page, state)
         baseline_context = self._arm_baseline(page, item, message, destination, media, identity, "common")
         state["baseline"] = baseline_context["baseline"]
@@ -871,11 +1113,19 @@ class Publisher:
 
         def validator():
             self._cancelled(cancel_event, state)
-            return self._validate_common(page, item, message, destination, identity, media, allow_next=True, review_state=review_state)
+            return self._validate_common(
+                page, item, message, destination, identity, media,
+                allow_next=True, review_state=review_state, allow_identity_fallback=identity_fallback,
+                identity_fallback_token=state.get("identity_fallback_token"),
+            )
 
         def final_validator():
             self._cancelled(cancel_event, state)
-            return self._validate_common(page, item, message, destination, identity, media, allow_next=False, review_state=review_state)
+            return self._validate_common(
+                page, item, message, destination, identity, media,
+                allow_next=False, review_state=review_state, allow_identity_fallback=identity_fallback,
+                identity_fallback_token=state.get("identity_fallback_token"),
+            )
 
         return self._click_and_observe(page, item, state, validator, baseline_context["baseline"], media, destination, int(item.get("confirmation_timeout_ms", 30000)), final_validator=final_validator)
 

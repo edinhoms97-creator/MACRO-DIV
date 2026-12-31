@@ -19,7 +19,23 @@ for (const name of ['shared.js', 'verification.js', 'evidence.js', 'feed-reader.
 for (const name of ['II', 'IIVerification', 'IIEvidence', 'IIFeedReader', 'MacroDiv', 'MacroDivCollector', 'MacroDivGroupType']) {
   if (!context[name]) throw Error('missing global ' + name);
 }
-for (const name of ['findComposer', 'findSaleRoot', 'findPublish', 'mediaCounts', 'preflight']) {
+if (context.MacroDiv.runtimeVersion !== 'modal-recovery-v1' || context.IIEvidence.runtimeVersion !== 'identity-fallback-v1') {
+  throw Error('runtime contract version mismatch');
+}
+for (const name of ['findComposer', 'findSaleRoot', 'findPublish', 'mediaCounts', 'preflight', 'modalDiagnostics']) {
   if (typeof context.MacroDiv[name] !== 'function') throw Error('missing MacroDiv.' + name);
 }
+const monitorOptions = {
+  message: 'mensagem', destination: 'https://www.facebook.com/groups/1/',
+  composerOpen: () => false, requireIdentity: true,
+};
+context.IIEvidence.createMonitor({ ...monitorOptions, allowMissingIdentity: true });
+let strictMonitorRejected = false;
+try {
+  context.IIEvidence.createMonitor(monitorOptions);
+} catch {
+  strictMonitorRejected = true;
+}
+if (!strictMonitorRejected) throw Error('strict identity barrier was removed');
 console.log('RUNTIME_GLOBALS_PASS');
+console.log('RUNTIME_IDENTITY_FALLBACK_PASS');

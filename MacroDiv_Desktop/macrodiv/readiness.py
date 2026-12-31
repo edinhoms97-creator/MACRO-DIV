@@ -95,19 +95,25 @@ def goto_with_reload(page: Any, url: str, reload_budget: list[int] | None = None
 def wait_for_page_ready(
     page: Any, mode: str = "group", timeout_ms: int = 45000,
     reload_attempts: int = 1, *, reload_budget: list[int] | None = None,
-    allow_reload: bool = True,
+    allow_reload: bool = True, network_idle: bool = False,
 ) -> Any:
-    """Wait for stable DOM, with at most one reload shared with navigation."""
+    """Wait for stable DOM (and optionally network), with bounded reloads."""
     if mode not in PAGE_READY_MODES:
         raise ValueError(f"Modo de carregamento inválido: {mode}")
     budget = _reload_budget(reload_budget)
-    allowed_reloads = min(1, max(0, int(reload_attempts)))
+    # The budget is shared with navigation. A navigation reload counts toward
+    # this same configured total; zero disables further reloads.
+    allowed_reloads = max(0, int(reload_attempts))
     while True:
         try:
             page.wait_for_function(
                 PAGE_READY_SCRIPT, arg={"mode": mode}, timeout=max(1000, int(timeout_ms)),
                 polling=100,
             )
+            if network_idle:
+                wait_for_load = getattr(page, "wait_for_load_state", None)
+                if wait_for_load is not None:
+                    wait_for_load("networkidle", timeout=min(10000, max(1000, int(timeout_ms))))
             return page
         except Exception as exc:
             if not is_page_timeout(exc):

@@ -3,6 +3,7 @@
    with ElementHandle.click(), after all guards have passed. */
 (() => {
   'use strict';
+  const runtimeVersion = 'modal-recovery-v1';
   const norm = value => String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
   const exactText = value => String(value ?? '').replace(/\r\n?/g, '\n');
   const textOf = element => String(element?.innerText || element?.textContent || '');
@@ -121,15 +122,17 @@
     const editors = dialogEditors(dialog);
     if (!editors.length) return null;
     const publish = findPublish(dialog, false);
+    const publishEnabled = !!publish && enabled(publish);
     const titled = dialogHasCreatePost(dialog);
     const described = editors.some(editorDescribed);
     const opener = dialogHasOpener(dialog);
     const bareTextbox = editors.some(editor => editor.matches('[contenteditable="true"],textarea'));
+    const editorFilled = editors.some(editor => String(editorValue(editor) || editor.textContent || '').trim().length > 0);
     // A second, empty dialog must not capture the composer scope. In a
     // multi-dialog page require a composer signal (title, opener, description
     // or Postar); a bare textbox is accepted only for a single-dialog DOM.
     if (!publish && !titled && !described && !opener && !(allowBareTextbox && bareTextbox)) return null;
-    return { dialog, editors, publish, titled, described, opener, bareTextbox };
+    return { dialog, editors, publish, publishEnabled, titled, described, opener, bareTextbox, editorFilled };
   }
   function composerDialogCandidates(dialogs = null) {
     const visibleDialogs = dialogs || [...document.querySelectorAll('[role="dialog"]')].filter(visible);
@@ -144,15 +147,26 @@
     const candidates = composerDialogCandidates();
     if (!candidates.length) return null;
     const active = document.activeElement;
-    const strong = candidates.filter(candidate => candidate.publish || candidate.titled || candidate.opener);
+    // A filled editor with an enabled Postar button is the strongest signal
+    // when Facebook leaves an empty dialog/overlay beside the real composer.
+    // Two equally ready composers remain ambiguous and are not guessed.
+    const ready = candidates.filter(candidate => candidate.editorFilled && candidate.publishEnabled);
+    if (ready.length === 1) return ready[0].dialog;
+    if (ready.length > 1) return null;
+    // An empty overlay must not win just because it has a title, an opener or
+    // focus. Prefer a uniquely filled composer even while Postar is mounting.
+    const filled = candidates.filter(candidate => candidate.editorFilled);
+    if (filled.length === 1) return filled[0].dialog;
+    if (filled.length > 1) return null;
+    // Never let focus in an empty overlay capture the composer scope. A
+    // candidate needs a real composer signal before focus is considered.
+    const strong = candidates.filter(candidate => candidate.publishEnabled || candidate.titled || candidate.opener || candidate.described);
     const focused = strong.filter(candidate => candidate.editors.some(editor =>
       active && (editor === active || editor.contains(active))
     ));
     if (focused.length === 1) return focused[0].dialog;
     if (focused.length > 1) return null;
-    // If Facebook leaves an inert dialog beside the real one, a single
-    // Postar-capable or explicitly titled composer beats DOM order.
-    const publishCandidates = candidates.filter(candidate => !!candidate.publish);
+    const publishCandidates = candidates.filter(candidate => candidate.publishEnabled);
     const titledCandidates = candidates.filter(candidate => candidate.titled);
     if (titledCandidates.length === 1 && publishCandidates.length === 0) return titledCandidates[0].dialog;
     if (publishCandidates.length === 1 && titledCandidates.length === 0) return publishCandidates[0].dialog;
@@ -198,9 +212,10 @@
       // a React remount. If the active dialog is not readable yet, wait.
       return editor ? { editor, root: activeDialog } : null;
     }
-    // An unrecognized or ambiguous modal editor must not make us fall back to
-    // an editor in the feed behind the modal.
-    if (dialogs.some(dialog => dialogEditors(dialog).length)) return null;
+    // An unrecognized, ambiguous or empty modal must not make us fall back to
+    // an editor in the feed behind a visible dialog. Only a dialog-backed
+    // activeComposerDialog() can authorize the modal path.
+    if (dialogs.length) return null;
     const candidates = editorCandidates()
       .filter(editor => !editor.closest('[role="dialog"]'))
       .map((editor, index) => {
@@ -307,9 +322,44 @@
       // composer separately so an inert second dialog cannot authorize/block
       // the wrong click.
       composerCount: candidates.length,
-      blockingComposerCount: candidates.filter(candidate => !!candidate.publish).length,
+      blockingComposerCount: (() => {
+        const filled = candidates.filter(candidate => candidate.editorFilled);
+        // Empty titled overlays are diagnostics, not a second publication
+        // target. Once any editor has content, all filled composers count so
+        // two different drafts can never be guessed between.
+        const blocking = filled.length ? filled : candidates.filter(candidate =>
+          candidate.publishEnabled && (candidate.titled || candidate.described || candidate.opener)
+        );
+        return blocking.length;
+      })(),
       activeComposer: composer,
       activeDialog: activeDialog ? dialogLabels(activeDialog)[0] || activeDialog.getAttribute('aria-label') || '' : null,
+    };
+  }
+  function modalDiagnostics() {
+    const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(visible);
+    let composer = null, activeDialog = null;
+    try {
+      composer = findComposer();
+      const selectedDialog = activeComposerDialog();
+      const rootDialog = composer?.root?.closest?.('[role="dialog"]') ||
+        (composer?.root && composer.root === selectedDialog ? composer.root : null);
+      activeDialog = composer ? rootDialog : selectedDialog;
+    } catch {
+      // Diagnostics must never replace the real publication error.
+    }
+    const button = activeDialog ? findPublish(activeDialog, false) : null;
+    const cleanLabel = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 180);
+    const labels = dialogs.flatMap(dialog => dialogLabels(dialog)).map(cleanLabel).filter(Boolean);
+    return {
+      modal_count: dialogs.length,
+      dialog_labels: labels.slice(0, 40),
+      composer_found: !!composer,
+      post_btn_enabled: !!button && enabled(button),
+      editor_filled: !!composer && String(editorValue(composer.editor) || composer.editor.textContent || '').trim().length > 0,
+      active_composer: !!activeDialog,
+      create_post_dialog: !!activeDialog && dialogHasCreatePost(activeDialog),
+      dialog_open: dialogs.length > 0,
     };
   }
   function saleDialog() {
@@ -398,8 +448,9 @@
     return { blocked: false, reason: null };
   }
   globalThis.MacroDiv = {
+    runtimeVersion,
     norm, exactText, textOf, visible, enabled, disabled, labels, findComposer, composerRoot, findOpener,
-    activeComposerDialog, findDiscussion, findPublish, findNext, editorValue, writeEditor, dialogState, saleDialog, findSaleRoot,
+    activeComposerDialog, findDiscussion, findPublish, findNext, editorValue, writeEditor, dialogState, modalDiagnostics, saleDialog, findSaleRoot,
     mediaCounts, busy, fileInputs, addMediaButton, field, noticeTexts, preflight, hasSaleFields,
   };
 })();

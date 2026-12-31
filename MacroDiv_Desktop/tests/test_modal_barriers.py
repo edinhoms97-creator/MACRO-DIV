@@ -73,12 +73,30 @@ class ModalBarrierTests(unittest.TestCase):
             self.validate(1, False)
         self.assertEqual(caught.exception.reason, 'secondary_dialog')
 
+    def test_inline_composer_rejects_an_inert_dialog_with_scoped_metadata(self):
+        scoped = {
+            'count': 1, 'open': True, 'activeComposer': False,
+            'composerCount': 0, 'blockingComposerCount': 0,
+        }
+        with self.assertRaises(PublishError) as caught:
+            self.validate(1, False, scoped=scoped)
+        self.assertEqual(caught.exception.reason, 'secondary_dialog')
+
     def test_one_dialog_is_allowed_but_zero_or_multiple_are_not(self):
-        self.assertEqual(self.validate(1, True)[-1].kind, 'button')
+        scoped = {
+            'count': 1, 'open': True, 'activeComposer': True,
+            'composerCount': 1, 'blockingComposerCount': 1,
+        }
+        self.assertEqual(self.validate(1, True, scoped=scoped)[-1].kind, 'button')
         with self.assertRaises(PublishError):
             self.validate(0, True)
         with self.assertRaises(PublishError):
             self.validate(2, True)
+
+    def test_missing_scoped_metadata_fails_closed(self):
+        with self.assertRaises(PublishError) as caught:
+            self.validate(1, True)
+        self.assertEqual(caught.exception.reason, 'modal_missing')
 
     def test_inert_second_dialog_does_not_block_the_active_composer(self):
         scoped = {

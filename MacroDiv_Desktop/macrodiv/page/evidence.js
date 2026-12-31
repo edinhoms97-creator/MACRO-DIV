@@ -1,6 +1,7 @@
 /* Visible Facebook feedback for the feed monitor. The modal catalog records its own explicit submissionId confirmation separately. */
 (() => {
   'use strict';
+  const runtimeVersion = 'identity-fallback-v1';
   const norm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
   const visible = el => !!el?.isConnected && !!el.getClientRects().length && !el.closest('[hidden], [aria-hidden="true"]') && getComputedStyle(el).visibility !== 'hidden';
   const textOf = el => (el.innerText || '').replace(/\s+/g, ' ').trim();
@@ -64,7 +65,7 @@
   function identityReady(value) {
     return globalThis.IIFeedReader?.identityReady(value) || false;
   }
-  function createMonitor({message,destination,composerOpen,authorUrl,authorName,authorAvatar,authorAvatars,source,diagnostic:identityDiagnostic,requireIdentity=false,ignoreTexts=[],resumeContext=null,expectedPhotos=0,expectedVideos=0}) {
+  function createMonitor({message,destination,composerOpen,authorUrl,authorName,authorAvatar,authorAvatars,source,diagnostic:identityDiagnostic,requireIdentity=false,allowMissingIdentity=false,ignoreTexts=[],resumeContext=null,expectedPhotos=0,expectedVideos=0}) {
     const rules=globalThis.IIVerification,reader=globalThis.IIFeedReader;
     if(!rules || !reader)throw Error('Atualização incompleta: copie também verification.js e feed-reader.js e recarregue a extensão.');
     const startedAt=resumeContext?.submittedAt || Date.now();
@@ -73,7 +74,10 @@
     let beforeNotices=new Set(resumeContext?.beforeNotices || []),baseline=resumeContext?.baseline || null;
     let armed=false,observer,dirty=true,lastSample=0,report=null,lastReason='not_submitted',best=null;
     const ready=requireIdentity?(reader.identityReady?reader.identityReady(identity):!!(identity.authorUrl || (identity.authorName && identity.authorAvatar))):true;
-    if(requireIdentity && !ready)throw Error('Autor não identificado antes do envio. Nenhuma publicação foi acionada.');
+    // The opener may proceed with an explicit, logged identity fallback only
+    // when the active composer is ready. Keep requireIdentity true in the
+    // confirmation rules: without a verified author the result stays incerto.
+    if(requireIdentity && !ready && !allowMissingIdentity)throw Error('Autor não identificado antes do envio. Nenhuma publicação foi acionada.');
     const scan=()=>reader.read({message,destination,...identity,startedAt,baselineNodes:oldNodes,requireIdentity});
     function captureBaseline() {
       beforeNotices=new Set(candidates().map(textOf).filter(value=>classify(value,true)));
@@ -165,5 +169,5 @@
     const monitor=createMonitor({message,destination,composerOpen,resumeContext:verification,expectedPhotos:verification.expectedPhotos || 0,expectedVideos:verification.expectedVideos || 0});
     monitor.arm();return monitor.wait(8000);
   }
-  globalThis.IIEvidence={norm,visible,textOf,classify,preflight,observation,createMonitor,composerIdentity,identityReady,recheck};
+  globalThis.IIEvidence={runtimeVersion,norm,visible,textOf,classify,preflight,observation,createMonitor,composerIdentity,identityReady,recheck};
 })();

@@ -3,14 +3,66 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
+import tempfile
 import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from .urls import normalize_text
+
+
+DEBUG_MODAL_REASONS = frozenset({
+    "editor_missing", "identity_missing", "composer_open_timeout_error",
+})
+
+
+def _safe_debug_url(value: Any) -> str | None:
+    """Keep a destination path, never query strings or userinfo credentials."""
+    if value is None or not isinstance(value, (str, int, float)):
+        return None
+    raw = str(value)
+    try:
+        parts = urlsplit(raw)
+        if parts.scheme in {"http", "https"} and parts.netloc:
+            # Remove userinfo as well as query/fragment, which can contain
+            # session or anti-CSRF values even when they are not named token.
+            if re.search(r"(?i)(?:cookie|token|secret|password|authorization|session|fb_dtsg|lsd|c_user|xs|datr|dtsg|reg_fb_gate|jwt|api[_-]?key)", unquote(parts.path)):
+                return None
+            netloc = parts.netloc.rsplit("@", 1)[-1]
+            return urlunsplit((parts.scheme, netloc, parts.path, "", ""))[:1000]
+        if raw in {"about:blank", "chrome://newtab"}:
+            return raw
+    except ValueError:
+        pass
+    return None
+
+
+def _safe_debug_text(value: Any) -> str:
+    """Redact common secret assignments without retaining browser payloads."""
+    if value is None:
+        return ""
+    if not isinstance(value, (str, int, float, bool)):
+        return "[redacted]"
+    text = str(value)
+    text = re.sub(r"https?://[^\s]+", lambda match: _safe_debug_url(match.group(0)) or "", text)
+    text = re.sub(r"([?&][^=&\s]+)=([^&\s]*)", r"\1=[redacted]", text)
+    sensitive = r"(?:cookies?|tokens?|secrets?|passwords?|authorization|session|fb_dtsg|lsd|c_user|xs|datr|dtsg|reg_fb_gate|jwt|api[_-]?key|access_token|refresh_token|id_token)"
+    # Redact every key/value assignment, including Facebook cookie names that
+    # are not labelled as "token". URLs were already reduced to path-only.
+    text = re.sub(
+        r"(?i)\b[a-z_][a-z0-9_-]*\b[\"']?\s*[:=]\s*[\"']?[^\s,;\"']+",
+        "[redacted]", text,
+    )
+    # A bare key followed by a value (for example, "cookie abc") is not a
+    # safe assignment to preserve. Redact the whole field in that case.
+    if re.search(rf"(?i)\b{sensitive}\b", text):
+        return "[redacted]"
+    return text[:1000]
 
 
 def filter_log_entries(
@@ -107,6 +159,7 @@ class LogManager:
         # Opening the UI must not touch the log folder until there is an event.
         self.jsonl_path = self.directory / "envios.jsonl"
         self.txt_path = self.directory / "envios.txt"
+        self.debug_modal_path = self.directory / "debug_modal.json"
         self._lock = threading.RLock()
 
     @staticmethod
@@ -167,6 +220,53 @@ class LogManager:
                 # the two file fsync operations above are the required barrier.
                 pass
         return entry
+
+    def write_debug_modal(self, payload: dict[str, Any]) -> Path | None:
+        """Write the small, whitelisted modal diagnostic only for known failures."""
+        reason = str(payload.get("reason") or "")
+        if reason not in DEBUG_MODAL_REASONS:
+            return None
+        count = payload.get("modal_count")
+        if isinstance(count, bool):
+            count = None
+        elif count is not None:
+            try:
+                count = int(count)
+                if count < 0:
+                    count = None
+            except (TypeError, ValueError):
+                count = None
+        labels = payload.get("dialog_labels")
+        if not isinstance(labels, list):
+            labels = []
+        safe_labels = [_safe_debug_text(label) for label in labels[:40] if label is not None]
+        safe = {
+            "url": _safe_debug_url(payload.get("url")),
+            "modal_count": count,
+            "dialog_labels": safe_labels,
+            "composer_found": payload.get("composer_found") is True,
+            "post_btn_enabled": payload.get("post_btn_enabled") is True,
+            "error": _safe_debug_text(payload.get("error") or payload.get("motivo") or ""),
+            "reason": reason,
+        }
+        temporary = None
+        with self._lock:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=self.directory,
+                    prefix=self.debug_modal_path.name + ".", suffix=".tmp", delete=False,
+                ) as handle:
+                    temporary = Path(handle.name)
+                    json.dump(safe, handle, ensure_ascii=False, indent=2)
+                    handle.write("\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, self.debug_modal_path)
+            finally:
+                if temporary and temporary.exists():
+                    temporary.unlink()
+        return self.debug_modal_path
 
     def read_jsonl(self, limit: int = 100, filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         limit = max(1, min(1000, int(limit)))

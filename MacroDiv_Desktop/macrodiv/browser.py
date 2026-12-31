@@ -45,6 +45,8 @@ class BrowserService:
         self._cdp_url = None
         self._profile_dir = None
         self._controlled: dict[str, Any] = {}
+        self._reload_budgets: dict[int, list[int]] = {}
+        self._reload_allowed: dict[int, bool] = {}
         self._tool_pages: dict[str, Any] = {}
         self._applied_cookies: list[dict[str, Any]] | None = None
         self._status_lock = threading.RLock()
@@ -224,18 +226,48 @@ class BrowserService:
             raise BrowserNotConnected("Conecte ou inicie o Chromium antes de continuar.")
         return self._context
 
-    def page_for_destination(self, destination: str, create: bool = True, key: str | None = None, readiness: str | None = None) -> Any:
+    def _remember_reload_budget(self, page: Any, budget: list[int]) -> Any:
+        if not hasattr(self, "_reload_budgets"):
+            self._reload_budgets = {}
+        self._reload_budgets[id(page)] = budget
+        return page
+
+    def reload_budget_for(self, page: Any) -> list[int]:
+        """Return the shared navigation/readiness reload budget for a tab."""
+        budgets = getattr(self, "_reload_budgets", None)
+        if budgets is None:
+            budgets = self._reload_budgets = {}
+        budget = budgets.get(id(page))
+        if budget is None:
+            budget = [0]
+            self._remember_reload_budget(page, budget)
+        return budget
+
+    def _remember_reload_policy(self, page: Any, allow_reload: bool) -> None:
+        if not hasattr(self, "_reload_allowed"):
+            self._reload_allowed = {}
+        self._reload_allowed[id(page)] = bool(allow_reload)
+
+    def reload_allowed_for(self, page: Any) -> bool:
+        """Only a newly navigated tab may reload before opening a composer."""
+        return bool(getattr(self, "_reload_allowed", {}).get(id(page), False))
+
+    def page_for_destination(self, destination: str, create: bool = True, key: str | None = None, readiness: str | None = None, reload_attempts: int = 1, page_ready_timeout_ms: int = 45000) -> Any:
         """Select an exact destination tab, or create one controlled tab.
 
         An existing tab is never guessed when several tabs match the same group.
         A tab previously created by this app is preferred because it is known to
         belong to the current controlled session. When ``readiness`` is supplied,
         the DOM barrier runs before the caller can open or inspect a composer.
+        ``reload_attempts`` is the total reload budget shared with navigation;
+        reused tabs never reload because they may contain a draft.
         """
         context = self._require_context()
         if readiness is not None and readiness not in PAGE_READY_MODES:
             raise ValueError(f"Modo de carregamento inválido: {readiness}")
         key = key or destination
+        reload_attempts = max(0, int(reload_attempts))
+        page_ready_timeout_ms = max(1000, int(page_ready_timeout_ms))
         is_marketplace = destination in {"marketplace", MARKETPLACE_URL}
         navigation_destination = MARKETPLACE_URL if destination == "marketplace" else destination
         if not is_marketplace and not group_base_url(destination):
@@ -246,12 +278,21 @@ class BrowserService:
         if mapped is not None and not mapped.is_closed():
             matches = same_marketplace_create(mapped.url) if is_marketplace else same_group(mapped.url, destination)
             if matches and not self._page_not_found(mapped):
+                reload_budget = getattr(self, "_reload_budgets", {}).get(id(mapped))
+                if reload_budget is None:
+                    reload_budget = [0]
+                self._remember_reload_budget(mapped, reload_budget)
+                self._remember_reload_policy(mapped, False)
                 if readiness:
                     if readiness in {"composer", "sale"}:
                         mapped.bring_to_front()
                     # A reused tab may contain a draft; never reload it merely
                     # because its readiness wait needs more time.
-                    wait_for_page_ready(mapped, readiness, allow_reload=False)
+                    wait_for_page_ready(
+                        mapped, readiness, reload_budget=reload_budget,
+                        reload_attempts=reload_attempts, timeout_ms=page_ready_timeout_ms,
+                        allow_reload=False,
+                    )
                 return mapped
             self._controlled.pop(key, None)
         if is_marketplace:
@@ -273,18 +314,24 @@ class BrowserService:
         else:
             page = context.new_page()
             navigated = True
-            response = goto_with_reload(page, navigation_destination, reload_budget)
+            response = goto_with_reload(
+                page, navigation_destination, reload_budget,
+                allow_reload=reload_attempts > 0,
+            )
             if self._response_failed(response) or self._page_not_found(page):
                 raise BrowserError(f"A navegação para o destino {navigation_destination} abriu uma página de erro.")
             valid_destination = same_marketplace_create(page.url) if is_marketplace else same_group(page.url, destination)
             if not valid_destination:
                 raise BrowserError("O Facebook não abriu o destino exato solicitado; nenhum envio foi autorizado.")
+        self._remember_reload_budget(page, reload_budget)
+        self._remember_reload_policy(page, navigated)
         self._controlled[key] = page
         if readiness:
             if readiness in {"composer", "sale"}:
                 page.bring_to_front()
             wait_for_page_ready(
                 page, readiness, reload_budget=reload_budget, allow_reload=navigated,
+                reload_attempts=reload_attempts, timeout_ms=page_ready_timeout_ms,
             )
         return page
 
@@ -405,6 +452,10 @@ class BrowserService:
             service._context = None
             service._browser = None
             service._controlled.clear()
+            if hasattr(service, "_reload_budgets"):
+                service._reload_budgets.clear()
+            if hasattr(service, "_reload_allowed"):
+                service._reload_allowed.clear()
             service._tool_pages.clear()
             service._applied_cookies = None
             self._refresh_status(service)
