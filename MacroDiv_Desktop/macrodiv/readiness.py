@@ -118,13 +118,22 @@ def wait_for_page_ready(
     # The budget is shared with navigation. A navigation reload counts toward
     # this same configured total; zero disables further reloads.
     allowed_reloads = max(0, int(reload_attempts))
+    composer_retry = False
     while True:
+        wait_timeout_ms = max(1000, int(timeout_ms))
+        if mode == "composer":
+            # The composer preparation has one bounded recovery cycle:
+            # 12 seconds before the reload and 8 seconds after it.
+            wait_timeout_ms = 8000 if composer_retry else 12000
         try:
             page.wait_for_function(
-                PAGE_READY_SCRIPT, arg={"mode": mode}, timeout=max(1000, int(timeout_ms)),
+                PAGE_READY_SCRIPT, arg={"mode": mode}, timeout=wait_timeout_ms,
                 polling=100,
             )
-            if network_idle:
+            # networkidle can time out after the composer DOM is already
+            # ready.  The composer barrier is DOM-based; other modes keep
+            # their existing network-idle behavior.
+            if network_idle and mode != "composer":
                 wait_for_load = getattr(page, "wait_for_load_state", None)
                 if wait_for_load is not None:
                     wait_for_load("networkidle", timeout=min(10000, max(1000, int(timeout_ms))))
@@ -144,3 +153,5 @@ def wait_for_page_ready(
                 raise PageLoadTimeout(
                     f"O reload da página para {mode} falhou; nenhum envio foi autorizado. {reload_error}"
                 ) from reload_error
+            if mode == "composer":
+                composer_retry = True
