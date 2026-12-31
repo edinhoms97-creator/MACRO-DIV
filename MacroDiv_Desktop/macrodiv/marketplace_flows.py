@@ -1616,23 +1616,25 @@ class MarketplaceFlowRunner:
     (args) => {
         const [aliases, scrollStep] = args;
         const norm = (value) => String(value || '')
-            .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+            .normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().trim();
         const visible = (el) => {
             const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return false;
             const style = window.getComputedStyle(el);
-            return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden'
-                && style.display !== 'none' && rect.bottom > 0 && rect.top < window.innerHeight;
+            if (style.visibility === 'hidden' || style.display === 'none') return false;
+            const bottom = rect.top + rect.height;
+            return bottom > 0 && rect.top < window.innerHeight;
         };
         const match = (text) => {
             const value = norm(text);
             return !!value && aliases.some((alias) => value === alias || value.startsWith(alias));
         };
+        const candidateNodes = () => [...document.querySelectorAll(
+            '[role="option"], [role="menuitem"], [role="button"], span, div'
+        )].filter(visible);
         const scan = () => {
-            const nodes = [...document.querySelectorAll(
-                '[role="option"], [role="menuitem"], [role="button"], span, div'
-            )].filter(visible);
             const hits = [];
-            for (const node of nodes) {
+            for (const node of candidateNodes()) {
                 const text = (node.innerText || node.textContent || '').trim();
                 if (!text || text.length > 80 || !match(text)) continue;
                 // Ignore wrappers that merely contain a deeper matching node.
@@ -1646,35 +1648,62 @@ class MarketplaceFlowRunner:
             hits.sort((a, b) => a.top - b.top);
             return hits;
         };
-        let hits = scan();
+        // The open Category menu/popover: the innermost VISIBLE scrollable
+        // container on top of the page that holds the options - never the
+        // outer column/page scrollbar.  Its center anchors the mouse wheel.
+        const menuContainer = () => {
+            const options = [...document.querySelectorAll(
+                '[role="option"], [role="menuitem"], [role="listbox"] [role="button"]'
+            )].filter(visible);
+            const scrollable = (el) => !!el && el.scrollHeight > el.clientHeight + 4;
+            // Innermost scrollable ancestor of an option: that is the menu
+            // itself, even when the whole column behind it also scrolls.
+            for (const option of options) {
+                let node = option.parentElement;
+                while (node && node !== document.body && node !== document.documentElement) {
+                    if (scrollable(node)) return node;
+                    node = node.parentElement;
+                }
+            }
+            // Fallback: a visible listbox/menu/dialog portal that scrolls.
+            const portals = [...document.querySelectorAll('[role="listbox"], [role="menu"], [role="dialog"]')].filter(visible);
+            for (const portal of portals) {
+                if (scrollable(portal)) return portal;
+            }
+            return null;
+        };
+        const hits = scan();
         if (hits.length) {
             const chosen = hits[0];
-            const target = [...document.querySelectorAll('[role="option"], [role="menuitem"], [role="button"], span, div')]
-                .filter(visible)
-                .find((node) => {
-                    const text = (node.innerText || node.textContent || '').trim();
-                    return text === chosen.text && Math.abs(node.getBoundingClientRect().top - chosen.top) < 2;
-                });
+            const target = candidateNodes().find((node) => {
+                const text = (node.innerText || node.textContent || '').trim();
+                return text === chosen.text && Math.abs(node.getBoundingClientRect().top - chosen.top) < 2;
+            });
             if (target) target.scrollIntoView({ block: 'nearest' });
             const rect = target ? target.getBoundingClientRect() : null;
             return {
                 found: true, text: chosen.text,
                 x: rect ? rect.left + rect.width / 2 : chosen.x,
                 y: rect ? rect.top + rect.height / 2 : chosen.y,
-                scans: 0,
             };
         }
-        // Incremental scroll inside the listbox / portal, one step per call.
-        const containers = [...document.querySelectorAll('[role="listbox"], [role="menu"], div[role="dialog"] [tabindex]')]
-            .filter((el) => el.scrollHeight > el.clientHeight + 4);
-        const listbox = document.querySelector('[role="listbox"]') || containers[0] || null;
-        if (listbox && listbox.scrollHeight > listbox.clientHeight + 4) {
-            const before = listbox.scrollTop;
-            listbox.scrollTop = before + Number(scrollStep || 360);
-            if (listbox.scrollTop === before) return { found: false, atEnd: true };
-            return { found: false, scrolled: 'listbox' };
+        const menu = menuContainer();
+        if (menu) {
+            const rect = menu.getBoundingClientRect();
+            const before = menu.scrollTop;
+            menu.scrollTop = before + Number(scrollStep || 360);
+            const center = {
+                left: rect.left, top: rect.top,
+                x: rect.left + rect.width / 2, y: rect.top + rect.height / 2,
+                width: rect.width, height: rect.height,
+                scrollTop: menu.scrollTop, scrolled: menu.scrollTop !== before,
+            };
+            if (menu.scrollTop === before) {
+                return { found: false, atEnd: true, menu: center };
+            }
+            return { found: false, scrolled: 'menu', menu: center };
         }
-        return { found: false, needsWheel: true };
+        return { found: false, needsWheel: true, menu: null };
     }
     """
 
@@ -1823,6 +1852,18 @@ class MarketplaceFlowRunner:
                         break
                 elif isinstance(result, dict) and result.get("atEnd"):
                     break
+                elif isinstance(result, dict) and isinstance(result.get("menu"), dict):
+                    # The inner menu/popover scrolled by scrollTop: move the
+                    # mouse to the center of that container and wheel there,
+                    # so the outer column/page never takes the scroll.
+                    menu = result["menu"]
+                    try:
+                        mouse = getattr(page, "mouse", None)
+                        if mouse is not None and menu.get("x") is not None:
+                            mouse.move(float(menu.get("x")), float(menu.get("y")))
+                            mouse.wheel(0, 240)
+                    except Exception:
+                        pass
                 self._sleep_for(0.2)
             if hit:
                 applied = self._mouse_click_at(page, hit.get("x"), hit.get("y"))
