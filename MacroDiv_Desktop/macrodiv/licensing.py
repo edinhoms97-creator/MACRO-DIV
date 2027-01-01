@@ -44,9 +44,13 @@ PLAN_DURATIONS = {
 PLAN_PREFIXES = {"MCR-T7-": "T7", "MCR-M1-": "M1", "MCR-M3-": "M3", "MCR-M6-": "M6", "MCR-M12-": "M12"}
 
 # Chave publica (publishable) — segura no cliente. Nao embutir segredos.
+# Projeto Supabase: knwyyngxbjeuxauzibcg (https://knwyyngxbjeuxauzibcg.supabase.co)
 SUPABASE_URL = "https://knwyyngxbjeuxauzibcg.supabase.co"
 SUPABASE_PUBLISHABLE_KEY = "sb_publishable_epxzVoI29mId9Z4REcqVnA_foPzhKKi"
+# RPC especifica do MACRODIV: filtra product_code='macrodiv' no servidor.
+# NAO usar a RPC generica validate_license (o default dela e product_code='was').
 VALIDATE_RPC = "validate_license_macrodiv"
+# Dentro do JSON, o parametro continua sendo p_plan_code (T7/M1/M3/M6/M12).
 
 _KEY_CHARS = re.compile(r"^[A-Z0-9-]{12,80}$")
 _NETWORK_TIMEOUT = 5.0
@@ -60,8 +64,24 @@ def normalize_key(value: Any) -> str:
     return text
 
 
+def hash_material(value: Any) -> str:
+    """Return the exact ASCII string that is hashed for p_key_hash.
+
+    The whole key is used (including ``MCR`` and the plan, e.g. ``T7``);
+    hyphens and spaces are removed, everything is uppercased and only the
+    remaining ASCII characters go through SHA-256.  Removing ``MCR``/``T7``
+    or keeping the hyphens produces a different digest and the license is
+    reported as not found by the RPC.
+    """
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    text = "".join(char for char in text if ord(char) >= 32)
+    text = re.sub(r"[\s-]+", "", text).upper()
+    return text.encode("ascii", "ignore").decode("ascii")
+
+
 def key_hash(key: Any) -> str:
-    return sha256(normalize_key(key).encode("utf-8")).hexdigest()
+    """SHA-256 (lowercase hex) of the normalized key material."""
+    return sha256(hash_material(key).encode("ascii")).hexdigest()
 
 
 def detect_plan(key: Any) -> tuple[str, str]:
@@ -196,19 +216,23 @@ class LicenseManager:
         info["produto"] = PRODUCT_CODE
         return info
 
-    def _validate_online(self, key: str, plan: str) -> dict[str, Any] | None:
-        if self._validator is not None:
-            try:
-                return self._validator(key_hash(key), plan)
-            except Exception:
-                return None
+    def _online_payload(self, digest: str, plan: str) -> dict[str, Any]:
+        """POST the MACRODIV RPC and classify the outcome explicitly.
+
+        Returns a dict with ``ok`` plus, when ok, the JSON object returned by
+        ``validate_license_macrodiv``.  Failures carry a reason:
+        ``network_error``, ``http_<status>``, ``invalid_json``,
+        ``invalid_response`` or ``rpc_not_configured`` — never collapsed into
+        ``not_found``.
+        """
         if not SUPABASE_PUBLISHABLE_KEY or not SUPABASE_URL:
-            return None
+            return {"ok": False, "reason": "rpc_not_configured"}
         try:
+            from urllib.error import HTTPError, URLError
             from urllib.request import Request, urlopen
         except Exception:
-            return None
-        body = json.dumps({"p_key_hash": key_hash(key), "p_plan_code": plan}).encode("utf-8")
+            return {"ok": False, "reason": "rpc_not_configured"}
+        body = json.dumps({"p_key_hash": digest, "p_plan_code": plan}).encode("utf-8")
         request = Request(
             f"{SUPABASE_URL}/rest/v1/rpc/{VALIDATE_RPC}",
             data=body,
@@ -221,10 +245,49 @@ class LicenseManager:
         )
         try:
             with urlopen(request, timeout=_NETWORK_TIMEOUT) as response:
-                payload = json.loads(response.read().decode("utf-8") or "{}")
-                return payload if isinstance(payload, dict) else None
+                raw = response.read()
+        except HTTPError as error:
+            # 400/401/403/404 have distinct meanings; never call them not_found.
+            return {"ok": False, "reason": f"http_{getattr(error, 'code', 'error')}"}
+        except (URLError, OSError, TimeoutError, ValueError):
+            return {"ok": False, "reason": "network_error"}
         except Exception:
-            return None
+            return {"ok": False, "reason": "network_error"}
+        try:
+            payload = json.loads((raw or b"").decode("utf-8") or "{}")
+        except Exception:
+            return {"ok": False, "reason": "invalid_json"}
+        if not isinstance(payload, dict):
+            return {"ok": False, "reason": "invalid_response"}
+        return {"ok": True, "payload": payload}
+
+    def _validate_online(self, digest: str, plan: str) -> dict[str, Any] | None:
+        """Backwards-compatible helper: payload or None (used by refresh())."""
+        if self._validator is not None:
+            try:
+                result = self._validator(digest, plan)
+                return result if isinstance(result, dict) else None
+            except Exception:
+                return None
+        outcome = self._online_payload(digest, plan)
+        return outcome.get("payload") if outcome.get("ok") else None
+
+    def _online_status(self, digest: str, plan: str) -> dict[str, Any]:
+        """Return (payload, error) for activation, keeping diagnostics."""
+        if self._validator is not None:
+            try:
+                result = self._validator(digest, plan)
+            except Exception:
+                return {"payload": None, "error": "network_error"}
+            if result is None:
+                return {"payload": None, "error": "network_error"}
+            if isinstance(result, dict):
+                return {"payload": result, "error": None}
+            return {"payload": None, "error": "invalid_response"}
+        outcome = self._online_payload(digest, plan)
+        if outcome.get("ok"):
+            return {"payload": outcome.get("payload"), "error": None}
+        return {"payload": None, "error": str(outcome.get("reason") or "network_error")}
 
     def activate(self, raw_key: Any) -> dict[str, Any]:
         """Validate an MCR- key, persist license.dat and return the status."""
@@ -247,11 +310,15 @@ class LicenseManager:
 
         digest = key_hash(key)
         now = self._now().astimezone(timezone.utc)
-        online = self._validate_online(key, plan)
+        online_status = self._online_status(digest, plan)
+        online = online_status.get("payload")
+        online_error = online_status.get("error")
         if isinstance(online, dict):
             status = str(online.get("status") or "").lower()
             expires = self._parse_expiry(online.get("expires_at"))
             if online.get("valid") is not True:
+                # "não encontrada" only when the server says not_found; every
+                # other server state keeps its own reason/message.
                 reasons = {
                     "not_found": ("Chave não encontrada no servidor.", "key_not_found"),
                     "revoked": ("Esta licença foi revogada.", "license_revoked"),
@@ -259,13 +326,35 @@ class LicenseManager:
                     "invalid": ("Chave inválida no servidor.", "invalid_key"),
                 }
                 message, reason = reasons.get(status, ("Não foi possível validar a chave no servidor.", "online_invalid"))
-                return self._reject(message, reason)
+                rejected = self._reject(message, reason)
+                rejected["online_status"] = status
+                rejected["online_error"] = None
+                return rejected
             if expires is None:
                 expires = now + PLAN_DURATIONS[plan]
             issued_raw = online.get("issued_at")
             activated_raw = online.get("activated_at")
+            # product_code is optional: the current validate_license_macrodiv
+            # RPC does not return it. Only reject a contradictory value.
+            product = str(online.get("product_code") or "").lower()
+            if product and product != PRODUCT_CODE:
+                rejected = self._reject(
+                    "Esta chave não pertence ao produto MACRODIV.", "product_scope_mismatch",
+                )
+                rejected["online_status"] = status
+                return rejected
+        elif online_error in {"http_401", "http_403"}:
+            # The publishable key was rejected by the project: say so instead
+            # of pretending the key was not found.
+            rejected = self._reject(
+                "O servidor recusou a chave pública do aplicativo. Verifique a configuração.",
+                "server_auth_error",
+            )
+            rejected["online_error"] = online_error
+            return rejected
         else:
-            # Offline: accept the well-formed MCR- key and derive dates locally.
+            # Offline / transport failure: accept the well-formed MCR- key and
+            # derive dates locally, recording why the server was not reached.
             expires = now + PLAN_DURATIONS[plan]
             issued_raw = self._now_iso()
             activated_raw = self._now_iso()
@@ -280,12 +369,17 @@ class LicenseManager:
             "expires_at": expires.astimezone(timezone.utc).isoformat(timespec="seconds"),
             "last_validated_at": now.isoformat(timespec="seconds"),
             "validated_offline": not isinstance(online, dict),
+            "online_error": None if isinstance(online, dict) else online_error,
             "updated_at": now.isoformat(timespec="seconds"),
         }
         if not self._write_local(record):
             return self._reject("Não foi possível salvar a licença local.", "license_write_failed")
         result = self.status()
-        result.update({"ok": True, "message": "Licença ativada.", "activated_now": True})
+        result.update({
+            "ok": True, "message": "Licença ativada.", "activated_now": True,
+            "validated_offline": not isinstance(online, dict),
+            "online_error": None if isinstance(online, dict) else online_error,
+        })
         return result
 
     def refresh(self) -> dict[str, Any]:
@@ -303,16 +397,32 @@ class LicenseManager:
             plan = str(record.get("plan_code") or "")
             digest = str(record.get("key_hash") or "")
             if plan in PLAN_DURATIONS and re.fullmatch(r"[0-9a-f]{64}", digest):
-                online = self._validate_online(digest, plan)
-                if isinstance(online, dict) and online.get("valid") is True:
+                result = self._online_status(digest, plan)
+                online = result.get("payload")
+                if isinstance(online, dict):
+                    status = str(online.get("status") or "").lower()
                     expires = self._parse_expiry(online.get("expires_at"))
-                    if expires is not None and expires > self._now():
-                        record.update({
+                    if online.get("valid") is True and expires is not None and expires > self._now():
+                        update = {
                             "status": "active",
                             "expires_at": expires.astimezone(timezone.utc).isoformat(timespec="seconds"),
                             "last_validated_at": self._now_iso(),
+                            "validated_offline": False,
+                            "online_error": None,
                             "updated_at": self._now_iso(),
-                        })
+                        }
+                        issued = online.get("issued_at")
+                        activated = online.get("activated_at")
+                        if issued:
+                            update["issued_at"] = issued
+                        if activated:
+                            update["activated_at"] = activated
+                        record.update(update)
+                        self._write_local(record)
+                        return self.status()
+                    if status == "revoked":
+                        record.update({"status": "revoked", "updated_at": self._now_iso(),
+                                       "last_validated_at": self._now_iso()})
                         self._write_local(record)
                         return self.status()
         return info
@@ -322,4 +432,31 @@ class LicenseManager:
         return {"ok": False, "valid": False, "status": "invalida", "reason": reason,
                 "error": message, "erro": message, "path": self.last_diagnostic_path(),
                 "produto": PRODUCT_CODE}
+
+    # ------------------------------------------------------- diagnostics
+    def validate_current(self) -> dict[str, Any]:
+        """Re-validate the stored key hash online and report the raw outcome.
+
+        Used for diagnostics: shows which RPC/params were sent and what the
+        server answered, so HTTP/network/JSON problems are not confused with
+        a genuine ``not_found``.
+        """
+        try:
+            record = json.loads(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
+        except Exception:
+            record = {}
+        plan = str(record.get("plan_code") or "") if isinstance(record, dict) else ""
+        digest = str(record.get("key_hash") or "") if isinstance(record, dict) else ""
+        if plan not in PLAN_DURATIONS or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return {"ok": False, "reason": "license_file_missing", "produto": PRODUCT_CODE}
+        outcome = self._online_payload(digest, plan)
+        return {
+            "ok": bool(outcome.get("ok")),
+            "reason": None if outcome.get("ok") else outcome.get("reason"),
+            "rpc": VALIDATE_RPC,
+            "url": f"{SUPABASE_URL}/rest/v1/rpc/{VALIDATE_RPC}",
+            "params": {"p_key_hash": digest, "p_plan_code": plan},
+            "response": outcome.get("payload") if outcome.get("ok") else None,
+            "produto": PRODUCT_CODE,
+        }
 

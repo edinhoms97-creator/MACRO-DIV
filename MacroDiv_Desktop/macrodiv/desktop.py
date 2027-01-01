@@ -1480,11 +1480,20 @@ class DesktopAPI:
                     produto=result.get("produto"), plan_code=result.get("plan_code"),
                     path=self.license.last_diagnostic_path(),
                     ok=bool(result.get("valid")),
+                    detail=result.get("reason") or result.get("online_status"),
+                    online_error=result.get("online_error"),
                 )
             except Exception:
                 pass
             result["path"] = self.license.last_diagnostic_path()
             return result
+        except Exception as exc:
+            return self._error(exc)
+
+    def diagnose_license(self) -> dict[str, Any]:
+        """Re-run the online check and return the raw RPC request/response."""
+        try:
+            return self.license.validate_current()
         except Exception as exc:
             return self._error(exc)
 
