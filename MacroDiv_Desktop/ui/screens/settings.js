@@ -104,23 +104,51 @@
     if (feedback) feedback.textContent = 'Abrindo o WhatsApp de atendimento.';
   }
 
-  function showSupportPopup() {
+  function showSupportPopup(info) {
     const popup = $('support-popup');
     if (popup) popup.hidden = false;
-    renderLicenseStatus();
+    renderLicenseStatus(info);
+  }
+
+  function licensePageOnly() {
+    return document.body?.dataset?.licensePage === '1';
+  }
+
+  async function closeLicenseModal() {
+    // No boot bloqueado (window.macrodiv_license_only) nao existe "entrar sem
+    // ativar": Cancelar/Fechar encerra o aplicativo. Dentro do app, so fecha.
+    let blocked = licensePageOnly();
+    if (!blocked) {
+      try { const status = unwrap(await invoke('get_license_status')); blocked = !status.valid && !!window.macrodivLicenseOnly; } catch (_) { blocked = false; }
+    }
+    if (blocked) {
+      try { await invoke('quit_app'); } catch (_) {}
+      return 'quit';
+    }
+    const popup = $('support-popup');
+    if (popup) popup.hidden = true;
+    return 'closed';
   }
 
   function renderLicenseStatus(info) {
     const line = $('license-status-text');
-    if (!line) return;
     const data = info || state.license || {};
-    if (data.valid) {
-      line.textContent = `Licença ${data.plan_code || ''} ativa até ${String(data.expires_at || '').slice(0, 10) || '-'}.`;
-    } else if (data.reason === 'license_file_missing' || !data.reason) {
-      line.textContent = 'Nenhuma licença encontrada neste computador.';
-    } else {
-      line.textContent = `Licença inválida (${data.reason || data.status || 'desconhecida'}).`;
+    const status = data.valid
+      ? 'Ativa'
+      : (data.reason === 'license_expired' ? 'Expirada'
+        : (data.reason === 'license_revoked' ? 'Revogada'
+          : (data.reason === 'license_file_missing' || !data.reason ? 'Sem licença' : 'Inválida')));
+    if (line) {
+      line.textContent = data.valid
+        ? `Licença ${data.plan_code || ''} ativa até ${String(data.expires_at || '').slice(0, 10) || '-'}.`
+        : (status === 'Sem licença'
+          ? 'Nenhuma licença encontrada neste computador.'
+          : `Licença ${status.toLowerCase()} (${data.reason || data.status || 'desconhecida'}).`);
     }
+    const set = (id, value) => { const el = $(id); if (el) el.textContent = value; };
+    set('license-data-status', data.valid ? 'Ativa' : status);
+    set('license-data-plan', data.plan_code ? `${data.plan_code} (MCR-${data.plan_code}-)` : '-');
+    set('license-data-expires', data.expires_at ? String(data.expires_at).slice(0, 10) : '-');
   }
 
   async function activateLicense() {
@@ -133,11 +161,16 @@
       const result = await invoke('activate_license', key);
       if (result && result.valid) {
         state.license = result;
-        if (feedback) feedback.textContent = 'Licença ativada.';
+        if (feedback) feedback.textContent = 'Licença ativada. Abrindo o MACRODIV…';
         renderLicenseStatus(result);
         const popup = $('support-popup');
         if (popup) popup.hidden = true;
         toast('Licença ativada com sucesso.', 'success');
+        // Semanticas do pywebview: no ativador, troca a janela pelo app
+        // principal; dentro do app, apenas segue.
+        if (licensePageOnly()) {
+          try { await invoke('open_main_after_activation'); } catch (_) {}
+        }
         return result;
       }
       if (feedback) feedback.textContent = (result && (result.error || result.erro)) || 'Chave inválida.';
@@ -168,6 +201,7 @@
     on('btn-activate-license', 'click', activateLicense);
     on('license-key-input', 'keydown', event => { if (event.key === 'Enter') { event.preventDefault(); activateLicense(); } });
     on('btn-open-mp-popup', 'click', openSupport); on('btn-support-continue', 'click', closeSupportPopup);
+    on('btn-license-cancel', 'click', closeLicenseModal);
     document.querySelectorAll('[data-pref-step]').forEach(button => button.addEventListener('click', () => {
       const input = document.getElementById(button.dataset.prefStep === 'min' ? 'range-min-interval' : 'range-max-interval'); if (!input) return;
       input.value = String(Math.max(Number(input.min || 5), Math.min(Number(input.max || 86400), Number(input.value) + Number(button.dataset.delta || 0))));
@@ -178,7 +212,7 @@
   UI.screens.settings = {
     bind, saveSettings, resetData, readCookieFile, saveCookiePayload,
     refreshCookies, renderCookieSummary, cookieExpiration, copyCdp, openSupport,
-    showSupportPopup, closeSupportPopup, copyPixKey, openSupportFromPopup: openSupport,
+    showSupportPopup, closeSupportPopup, closeLicenseModal, copyPixKey, openSupportFromPopup: openSupport,
     activateLicense, renderLicenseStatus,
   };
 })();

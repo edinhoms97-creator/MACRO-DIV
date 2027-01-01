@@ -24,7 +24,10 @@ class DesktopEntrypointTests(unittest.TestCase):
     def test_window_uses_file_uri_and_disables_http_server(self):
         fake_webview = types.ModuleType('webview')
         captured = {}
-        fake_api = types.SimpleNamespace(close=lambda: None)
+        fake_api = types.SimpleNamespace(
+            close=lambda: None,
+            get_license_status=lambda: {'ok': True, 'valid': True, 'plan_code': 'M1'},
+        )
 
         def create_window(title, **kwargs):
             captured.update(kwargs)
@@ -64,6 +67,7 @@ class DesktopEntrypointTests(unittest.TestCase):
         finished = threading.Event()
         fake_api = types.SimpleNamespace(
             close=lambda: None,
+            get_license_status=lambda: {'ok': True, 'valid': True, 'plan_code': 'M1'},
             finish_startup=Mock(side_effect=lambda: finished.set() or {'ok': True}),
         )
         with patch.dict(sys.modules, {'webview': fake_webview}), \
@@ -74,6 +78,124 @@ class DesktopEntrypointTests(unittest.TestCase):
             loaded.fire()
             self.assertTrue(finished.wait(2), 'deferred startup was not triggered')
         fake_api.finish_startup.assert_called_once_with()
+
+
+class LicenseGateTests(unittest.TestCase):
+    """Boot gate: no valid license.dat => only the activador window opens."""
+
+    def fake_webview(self, license_info):
+        created = []
+
+        class Window:
+            def __init__(self, title, **kwargs):
+                self.title = title
+                self.url = kwargs.get('url')
+                self.kwargs = kwargs
+                self.destroyed = False
+                self.events = types.SimpleNamespace(loaded=self._hook())
+            def _hook(self):
+                class Hook:
+                    def __iadd__(inner, callback):
+                        inner.callback = callback
+                        return inner
+                return Hook()
+            def destroy(self):
+                self.destroyed = True
+
+        fake = types.ModuleType('webview')
+        fake.create_window = lambda title, **kwargs: created.append(Window(title, **kwargs)) or created[-1]
+        fake.start = lambda **kwargs: None
+        created_api = []
+
+        class Api:
+            def __init__(self):
+                self.finish_startup = Mock()
+                self.license_only = False
+            def get_license_status(self):
+                return dict(license_info)
+            def set_license_only_window(self, value=True):
+                self.license_only = bool(value)
+                return {'ok': True}
+
+        api = Api()
+        return fake, api, created
+
+    def run_gate(self, license_info, asset_dir):
+        fake, api, created = self.fake_webview(license_info)
+        windows = []
+        main_calls = []
+
+        def create_main():
+            main_calls.append(1)
+            window = fake.create_window('MACRODIV', url=main.window_url('ui/index.html'))
+            windows.append(window)
+            return window
+
+        with patch.object(main, 'brand_asset_path'), \
+             patch.object(main, 'ensure_default_profile_dir'), \
+             patch.object(main, 'window_url', lambda rel: 'file:///' + rel), \
+             patch.dict(sys.modules, {'webview': fake}), \
+             patch('macrodiv.desktop.DesktopAPI', return_value=api), \
+             patch('atexit.register'):
+            gate = main._LicenseActivator(fake, api, create_main)
+            gate.run()
+        return fake, api, gate, created, main_calls
+
+    def test_invalid_license_opens_only_the_activator_window(self):
+        fake, api, gate, created, main_calls = self.run_gate(
+            {'ok': True, 'valid': False, 'reason': 'license_file_missing'}, Path('.'))
+        self.assertEqual(main_calls, [])
+        self.assertEqual(len(created), 1)
+        window = created[0]
+        self.assertIn('?license=1', window.url)
+        self.assertIn('Ativa', window.title)
+        self.assertTrue(window.kwargs.get('resizable') is False)
+        self.assertTrue(api.license_only)
+        self.assertIs(gate._activator, window)
+        self.assertIsNone(gate._main_window)
+        # No bypass: activador exposes no "Continuar" entry in the HTML.
+        html = (Path(__file__).resolve().parents[1] / 'ui' / 'index.html').read_text(encoding='utf-8')
+        popup = html.split('id="support-popup"', 1)[1].split('<!-- Modal de Detalhes', 1)[0]
+        self.assertNotIn('btn-support-continue', popup)
+        self.assertNotIn('>Continuar<', popup)
+
+    def test_valid_license_opens_the_main_window_directly(self):
+        fake, api, gate, created, main_calls = self.run_gate(
+            {'ok': True, 'valid': True, 'plan_code': 'M1'}, Path('.'))
+        self.assertEqual(len(main_calls), 1)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].title, 'MACRODIV')
+        self.assertEqual(created[0].url, 'file:///ui/index.html')
+        self.assertFalse(api.license_only)
+        self.assertIsNone(gate._activator)
+
+    def test_activation_closes_activator_and_opens_main_window(self):
+        fake, api, gate, created, main_calls = self.run_gate(
+            {'ok': True, 'valid': False, 'reason': 'license_file_missing'}, Path('.'))
+        self.assertEqual(main_calls, [])
+        # Simulate the successful activation writing license.dat.
+        api.get_license_status = lambda: {'ok': True, 'valid': True, 'plan_code': 'M1'}
+        result = gate.open_main_after_activation()
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(len(main_calls), 1)
+        self.assertTrue(created[0].destroyed)
+        self.assertIsNotNone(gate._main_window)
+
+    def test_activation_without_valid_license_does_not_open_the_app(self):
+        fake, api, gate, created, main_calls = self.run_gate(
+            {'ok': True, 'valid': False, 'reason': 'license_file_missing'}, Path('.'))
+        result = gate.open_main_after_activation()
+        self.assertFalse(result['ok'])
+        self.assertEqual(main_calls, [])
+        self.assertFalse(created[0].destroyed)
+
+    def test_cancel_closes_the_activator_and_never_shows_the_app(self):
+        fake, api, gate, created, main_calls = self.run_gate(
+            {'ok': True, 'valid': False, 'reason': 'license_expired'}, Path('.'))
+        gate.quit()
+        self.assertTrue(created[0].destroyed)
+        self.assertEqual(main_calls, [])
+        self.assertIsNone(gate._main_window)
 
 
 class DesktopApiTests(unittest.TestCase):

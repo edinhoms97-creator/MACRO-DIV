@@ -383,3 +383,113 @@
   flex: 0 0 auto;
 }
 .attachment-actions { justify-content: flex-start; flex-wrap: wrap; }
+
+
+/* ---------------------------------------------------------------- license
+   Standalone activador / license modal: horizontal compact layout (field +
+   Ativar/Cancelar, status/plano/validade and WhatsApp block side by side).
+   Only used by the MACRODIV license activation screen. */
+body[data-license-page="1"] { background: #1e1f22; }
+body[data-license-page="1"] .support-popup-backdrop {
+  background: #1e1f22;
+  padding: 0;
+  z-index: 9999;
+}
+body[data-license-page="1"] .support-popup {
+  width: 100%;
+  max-width: 100vw;
+  min-height: 100vh;
+  max-height: 100vh;
+  border: none;
+  border-radius: 0;
+  background: #1e1f22;
+  box-shadow: none;
+  display: flex;
+}
+body[data-license-page="1"] .license-grid {
+  width: 100%;
+  border: none !important;
+  border-radius: 0 !important;
+  padding: 22px 24px;
+}
+
+.license-grid {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1.6fr) minmax(190px, 0.9fr);
+  grid-template-areas:
+    "head side"
+    "main side";
+  align-items: start;
+  gap: 14px 20px;
+  text-align: left !important;
+}
+.license-head {
+  grid-area: head;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.license-logo {
+  width: 64px;
+  max-width: 30%;
+  aspect-ratio: 2 / 1;
+  object-fit: contain;
+  border-radius: 6px;
+  background: #232428;
+  padding: 3px;
+  flex: 0 0 auto;
+}
+.license-head-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.license-sub { font-size: 12px; }
+.license-main {
+  grid-area: main;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.license-field-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.license-key-input {
+  font-family: var(--font-mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.license-btn { min-width: 96px; justify-content: center; }
+.license-status-panel { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.license-data {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin: 0;
+  font-size: 12px;
+}
+.license-data > div { display: flex; align-items: baseline; gap: 6px; }
+.license-data dt { color: #b9bbbe; }
+.license-data dd { margin: 0; color: #f2f3f5; font-weight: 600; }
+.license-side {
+  grid-area: side;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding-left: 16px;
+  border-left: 1px solid #3a3b3f;
+}
+.license-side .support-popup-qr-wrapper { padding: 8px; }
+.license-side .support-popup-qr { width: 132px; height: 132px; }
+.license-side .support-popup-message { font-size: 12px; text-align: center; }
+.support-popup-feedback { min-height: 18px; font-size: 12px; }
+@media (max-width: 700px) {
+  .license-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "head" "main" "side";
+  }
+  .license-side { border-left: none; padding-left: 0; }
+}

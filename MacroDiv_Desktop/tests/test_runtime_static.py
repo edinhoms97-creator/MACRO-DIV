@@ -104,10 +104,24 @@ class RuntimeContractTests(unittest.TestCase):
             self.assertNotIn(forbidden, html)
         for element_id in (
             'support-popup', 'support-popup-qr', 'license-key-input',
-            'btn-activate-license', 'license-feedback', 'license-status-text',
-            'mp-popup-feedback', 'btn-support-continue', 'btn-open-mp-popup',
+            'btn-activate-license', 'btn-license-cancel', 'license-feedback',
+            'license-status-text', 'license-status-panel', 'license-data-status',
+            'license-data-plan', 'license-data-expires', 'license-logo',
+            'mp-popup-feedback', 'btn-open-mp-popup',
         ):
             self.assertIn(f'id="{element_id}"', html)
+        # No bypass: the activador has no "Continuar" entry.
+        self.assertNotIn('btn-support-continue', html)
+        self.assertNotIn('>Continuar<', html)
+        # Horizontal layout (same fields as Was a Sender, MACRODIV skin).
+        self.assertIn('license-grid', html)
+        self.assertIn('license-field-row', html)
+        self.assertIn('license-status-panel', html)
+        self.assertIn('license-data', html)
+        self.assertIn('license-side', html)
+        css_compat = (ROOT / 'ui' / 'compat.css').read_text(encoding='utf-8')
+        self.assertIn('grid-template-columns: minmax(0, 1.6fr) minmax(190px, 0.9fr)', css_compat)
+        self.assertIn('data-license-page', html)
         popup = html.split('id="support-popup"', 1)[1].split('<!-- Modal de Detalhes', 1)[0]
         self.assertIn('MCR-', popup)
         self.assertIn('assets/suporte-whatsapp.png', popup)

@@ -56,11 +56,14 @@ const fixture = {
   queue: { items: [], counts: { total: 0 } }, browser: { connected: false, operation: { message: 'ok' } },
   cookies: { count: 0 }, group_scan: { running: false, message: 'ok' },
 };
-const calls = { enqueued: [], started: 0, imported: 0, licenseKeys: [] };
+const calls = { enqueued: [], started: 0, imported: 0, licenseKeys: [], openedMain: 0, quit: 0 };
 const api = {
   get_boot_state: async () => ({ ok: true, settings: fixture.settings, draft: fixture.draft,
     license: { valid: false, status: 'missing', reason: 'license_file_missing' } }),
   get_license_status: async () => ({ ok: true, valid: false, status: 'missing', reason: 'license_file_missing' }),
+  set_license_only_window: async () => ({ ok: true }),
+  open_main_after_activation: async () => { calls.openedMain += 1; return { ok: true }; },
+  quit_app: async () => { calls.quit += 1; return { ok: true }; },
   activate_license: async key => {
     calls.licenseKeys.push(key);
     if (String(key || '').toUpperCase().startsWith('MCR-')) {
@@ -139,6 +142,11 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   elements['license-key-input'].value = 'mcr-m1-teste-local-0001';
   let okLicense = await context.MacroDivUI.screens.settings.activateLicense();
   if (!okLicense || !okLicense.valid) throw Error('MCR- key must activate');
+  if (calls.openedMain !== 0) throw Error('inside the main app activation must not reopen the main window');
+  // Status panel data (same fields as Was a Sender): status/plano/validade.
+  if (elements['license-data-status'].textContent !== 'Ativa') throw Error('license status field missing');
+  if (!elements['license-data-plan'].textContent.includes('M1')) throw Error('license plan field missing');
+  if (!/\d{4}-\d{2}-\d{2}/.test(elements['license-data-expires'].textContent)) throw Error('license expiry field missing');
   if (context.MacroDivUI.state.license.plan_code !== 'M1') throw Error('license state missing plan');
   if (!calls.licenseKeys.some(key => key.startsWith('was-'))) throw Error('WAS- key was not sent for validation');
   // Reopen to test the "already licensed" flow: the modal is hidden by activateLicense.
@@ -262,8 +270,12 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   if (calls.enqueued.length !== 2 || calls.started !== 1) throw Error('Adicionar à fila was blocked by the legacy sale flag');
   if (elements['toast'].textContent.includes('rascunho é de venda')) throw Error('Legacy sale toast blocked the common queue');
 
-  elements['btn-support-continue'].listeners.click[0]();
-  if (elements['support-popup'].hidden !== true) throw Error('Continue did not close popup');
+  // Inside the main app, Cancelar closes the license modal (no bypass: there
+  // is no "Continuar" entry anymore).
+  if (elements['btn-support-continue']) throw Error('Continuar bypass still present');
+  elements['btn-license-cancel'].listeners.click[0]();
+  await new Promise(resolve => setImmediate(resolve));
+  if (elements['support-popup'].hidden !== true) throw Error('Cancelar did not close the license modal');
   console.log('UI_BOOT_PASS');
   console.log('UI_LOG_DOWNLOAD_REMOVED_PASS');
   console.log('UI_PREVIEW_POPUP_PASS');

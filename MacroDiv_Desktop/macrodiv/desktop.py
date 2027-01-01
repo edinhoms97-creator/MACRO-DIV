@@ -68,6 +68,7 @@ class DesktopAPI:
             manager._serializable = False
         self._browser_operation: dict[str, Any] = {"running": False, "message": "Não conectado", "error": None}
         self._operation_thread: threading.Thread | None = None
+        self._license_only_window = False
 
     def get_brand_asset_url(self) -> dict[str, Any]:
         """Return the packaged brand as a file URI for the local file:// UI."""
@@ -163,6 +164,7 @@ class DesktopAPI:
                 "draft": copy_draft(self.repository.get("draft.json")),
                 "marketplace_draft": copy_draft(self.repository.get("marketplace.json")),
                 "license": self._license_status(),
+                "license_only": bool(self._license_only_window),
             }
         except Exception as exc:
             return self._error(exc)
@@ -1464,6 +1466,7 @@ class DesktopAPI:
             info = self._license_status()
             info.setdefault("ok", True)
             info["path"] = self.license.last_diagnostic_path()
+            info["license_only"] = bool(self._license_only_window)
             return info
         except Exception as exc:
             return self._error(exc)
@@ -1493,6 +1496,11 @@ class DesktopAPI:
             return info
         except Exception as exc:
             return self._error(exc)
+
+    def set_license_only_window(self, value: bool = True) -> dict[str, Any]:
+        """Mark that the only open window is the standalone activador."""
+        self._license_only_window = bool(value)
+        return {"ok": True, "license_only": self._license_only_window}
 
     def clear_license(self) -> dict[str, Any]:
         """Remove the local license file so another key can be tested."""

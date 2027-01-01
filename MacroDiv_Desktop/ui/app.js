@@ -49,18 +49,36 @@
   async function init() {
     bindEvents();
     await UI.applyBrandAsset();
+    // Modo ativador: o boot so abriu esta janela quando NAO ha licenca valida.
+    // O app principal fica oculto e so aparece depois de ativar.
+    let licenseOnly = false;
+    try { licenseOnly = /[?&]license=1(?:&|$)/.test(String(location.search || '')); } catch (_) { licenseOnly = false; }
+    if (licenseOnly) {
+      document.body.dataset.licensePage = '1';
+      const shell = document.getElementById('app-shell');
+      if (shell) shell.style.display = 'none';
+    }
     UI.screens.publish.toggleConnectionFields(); UI.screens.publish.toggleMode();
     let loaded = false;
-    try {
-      const boot = unwrap(await invoke('get_boot_state'));
-      state.settings = boot.settings || state.settings; state.draft = boot.draft || state.draft;
-      state.marketplaceDraft = boot.marketplace_draft || state.marketplaceDraft;
-      state.license = boot.license || null;
-      UI.screens.publish.clearSelectedGroups?.();
-      UI.screens.publish.populateDraft(); UI.screens.marketplace?.populateDraft?.(); UI.screens.publish.renderConnection(); UI.screens.publish.renderQueue(); UI.screens.groups.renderScan();
-      loaded = true;
-    } catch (_) {
-      // Older/local test shells may not expose the lightweight boot method.
+    if (!licenseOnly) {
+      try {
+        const boot = unwrap(await invoke('get_boot_state'));
+        state.settings = boot.settings || state.settings; state.draft = boot.draft || state.draft;
+        state.marketplaceDraft = boot.marketplace_draft || state.marketplaceDraft;
+        state.license = boot.license || null;
+        UI.screens.publish.clearSelectedGroups?.();
+        UI.screens.publish.populateDraft(); UI.screens.marketplace?.populateDraft?.(); UI.screens.publish.renderConnection(); UI.screens.publish.renderQueue(); UI.screens.groups.renderScan();
+        loaded = true;
+      } catch (_) {
+        // Older/local test shells may not expose the lightweight boot method.
+      }
+    }
+    if (licenseOnly) {
+      window.macrodivLicenseOnly = true;
+      let info = null;
+      try { info = unwrap(await invoke('get_license_status')); state.license = info; } catch (_) { info = state.license; }
+      UI.screens.settings.showSupportPopup(info);
+      return;
     }
     await refresh(!loaded);
     // A licenca local e lida PRIMEIRO: o modal de ativacao so abre quando o

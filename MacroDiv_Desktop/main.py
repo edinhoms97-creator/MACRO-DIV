@@ -40,6 +40,105 @@ def brand_asset_path() -> Path:
     return path
 
 
+def license_url() -> str:
+    """file:// URL of the standalone activador (no main app behind it)."""
+    return window_url("ui/index.html") + "?license=1"
+
+
+class _LicenseActivator:
+    """Boot gate: main window only with a valid license, otherwise the activador.
+
+    - ``license.dat`` valid -> main window only (deferred startup on loaded).
+    - missing/invalid/expired -> activador window ONLY; the main app is never
+      created in the background and there is no "Continuar" bypass.
+    - After a successful activation the activador closes and the main window
+      opens.  Cancelar/Fechar in the activador closes the app.
+    """
+
+    def __init__(self, webview, api, main_window_factory):
+        self.webview = webview
+        self.api = api
+        self.main_window_factory = main_window_factory
+        self._main_window = None
+        self._activator = None
+
+    def _license_valid(self) -> bool:
+        try:
+            info = self.api.get_license_status()
+            return bool(isinstance(info, dict) and info.get("valid"))
+        except Exception:
+            return False
+
+    def _register_api_actions(self) -> None:
+        """Expose the two window actions used by the standalone activador."""
+        handler = self
+
+        def open_main_after_activation():
+            result = handler.open_main_after_activation()
+            # The activador page expects a plain dict; never leak a Mock/Exception.
+            return result if isinstance(result, dict) else {"ok": False, "error": "activation_failed"}
+
+        def quit_app():
+            result = handler.quit()
+            return result if isinstance(result, dict) else {"ok": True}
+
+        try:
+            self.api.open_main_after_activation = open_main_after_activation
+            self.api.quit_app = quit_app
+        except Exception:
+            pass
+
+    def open_main_after_activation(self) -> dict:
+        if not self._license_valid():
+            # The activador stays open so the user can type another key.
+            return {"ok": False, "error": "license_not_valid"}
+        activator = self._activator
+        self._activator = None
+        try:
+            if activator is not None:
+                activator.destroy()
+        except Exception:
+            pass
+        window = None
+        try:
+            window = self._main_window or self.main_window_factory()
+            self._main_window = window
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "main": bool(window is not None)}
+
+    def quit(self) -> dict:
+        activator = self._activator
+        self._activator = None
+        try:
+            if activator is not None:
+                activator.destroy()
+        except Exception:
+            pass
+        return {"ok": True}
+
+    def run(self) -> None:
+        self._register_api_actions()
+        if self._license_valid():
+            window = self.main_window_factory()
+            self._main_window = window
+            self.webview.start(debug=False, http_server=False)
+            return
+        activador = self.webview.create_window(
+            "MACRODIV — Ativação de licença",
+            url=license_url(),
+            width=760, height=480, min_size=(720, 440),
+            resizable=False,
+            js_api=self.api,
+        )
+        self._activator = activador
+        try:
+            self.api.set_license_only_window(True)
+        except Exception:
+            pass
+        self.webview.start(debug=False, http_server=False)
+
+
 def main() -> None:
     # Fail early if a future package omits the brand instead of showing the old UI.
     brand_asset_path()
@@ -56,6 +155,8 @@ def main() -> None:
     # before Chromium/CDP or pending publications are touched.
     api = DesktopAPI(asset_dir=resource_path(""), defer_startup=True)
     atexit.register(api.close)
+    startup_started = False
+    startup_lock = threading.Lock()
 
     def deferred_startup() -> None:
         try:
@@ -65,34 +166,40 @@ def main() -> None:
             # allowed to prevent the already-loaded local interface painting.
             pass
 
-    window = webview.create_window(
-        "MACRODIV",
-        url=window_url("ui/index.html"),
-        width=1440, height=960, min_size=(1050, 700),
-        js_api=api,
-    )
-    startup_started = False
-    startup_lock = threading.Lock()
+    def create_main_window():
+        window = webview.create_window(
+            "MACRODIV",
+            url=window_url("ui/index.html"),
+            width=1440, height=960, min_size=(1050, 700),
+            js_api=api,
+        )
 
-    def start_deferred_startup(*_args) -> None:
-        nonlocal startup_started
-        with startup_lock:
-            if startup_started:
-                return
-            startup_started = True
-        threading.Thread(target=deferred_startup, name="macrodiv-startup", daemon=True).start()
+        def start_deferred_startup(*_args) -> None:
+            nonlocal startup_started
+            with startup_lock:
+                if startup_started:
+                    return
+                startup_started = True
+            threading.Thread(target=deferred_startup, name="macrodiv-startup", daemon=True).start()
 
-    try:
-        # pywebview's loaded event fires after the local file:// document has
-        # been loaded. No Chromium/CDP connection is made by this callback.
-        window.events.loaded += start_deferred_startup
-    except (AttributeError, TypeError):
-        # Lightweight test doubles and older pywebview versions may not expose
-        # window events; retain a deferred fallback without blocking startup.
-        start_deferred_startup()
+        try:
+            # pywebview's loaded event fires after the local file:// document has
+            # been loaded. No Chromium/CDP connection is made by this callback.
+            window.events.loaded += start_deferred_startup
+        except (AttributeError, TypeError):
+            # Lightweight test doubles and older pywebview versions may not expose
+            # window events; retain a deferred fallback without blocking startup.
+            start_deferred_startup()
+        try:
+            window._start_startup = start_deferred_startup  # exposed for the gate/tests
+        except Exception:
+            pass
+        return window
+
+    gate = _LicenseActivator(webview, api, create_main_window)
     # pywebview loads the local HTML file directly. There is no MV3 extension,
     # localhost API, HTTP handler or bridge_cdp_postar server in this app.
-    webview.start(debug=False, http_server=False)
+    gate.run()
 
 
 if __name__ == "__main__":
