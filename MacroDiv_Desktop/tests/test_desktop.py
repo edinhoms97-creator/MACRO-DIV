@@ -182,9 +182,12 @@ class LicenseGateTests(unittest.TestCase):
         self.assertEqual(main_calls, [])
         self.assertEqual(len(created), 1)
         window = created[0]
-        self.assertIn('?license=1', window.url)
+        self.assertIn('#license=1', window.url)
+        self.assertNotIn('?license=1', window.url)
         self.assertIn('Ativa', window.title)
         self.assertTrue(window.kwargs.get('resizable') is False)
+        self.assertEqual(window.kwargs.get('width'), 660)
+        self.assertEqual(window.kwargs.get('height'), 400)
         self.assertTrue(api.license_only)
         self.assertIs(gate._activator, window)
         self.assertIsNone(gate._main_window)

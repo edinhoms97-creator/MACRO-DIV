@@ -49,10 +49,16 @@
   async function init() {
     bindEvents();
     await UI.applyBrandAsset();
+    if (document.body && document.body.dataset) document.body.dataset.licensePage = '0';
     // Modo ativador: o boot so abriu esta janela quando NAO ha licenca valida.
     // O app principal fica oculto e so aparece depois de ativar.
     let licenseOnly = false;
-    try { licenseOnly = /[?&]license=1(?:&|$)/.test(String(location.search || '')); } catch (_) { licenseOnly = false; }
+    try {
+      // The activador URL uses a #license=1 fragment: WebView2 on Windows fails
+      // to load file:// URLs that carry a query string (ERR_FILE_NOT_FOUND).
+      const where = String(location.search || '') + String(location.hash || '');
+      licenseOnly = /[?&#]license=1(?:&|$)/.test(where);
+    } catch (_) { licenseOnly = false; }
     if (licenseOnly) {
       document.body.dataset.licensePage = '1';
       const shell = document.getElementById('app-shell');
@@ -72,6 +78,19 @@
       } catch (_) {
         // Older/local test shells may not expose the lightweight boot method.
       }
+    }
+    // The Python side also flags the activador window; rely on it when the
+    // page was opened without the fragment (same window, same behaviour).
+    if (!licenseOnly) {
+      try {
+        const probe = unwrap(await invoke('get_license_status'));
+        if (probe && probe.license_only) {
+          licenseOnly = true;
+          document.body.dataset.licensePage = '1';
+          const shell = document.getElementById('app-shell');
+          if (shell) shell.style.display = 'none';
+        }
+      } catch (_) { /* ignore: normal main-window flow */ }
     }
     if (licenseOnly) {
       window.macrodivLicenseOnly = true;

@@ -60,7 +60,7 @@ const calls = { enqueued: [], started: 0, imported: 0, licenseKeys: [], openedMa
 const api = {
   get_boot_state: async () => ({ ok: true, settings: fixture.settings, draft: fixture.draft,
     license: { valid: false, status: 'missing', reason: 'license_file_missing' } }),
-  get_license_status: async () => ({ ok: true, valid: false, status: 'missing', reason: 'license_file_missing' }),
+  get_license_status: async () => ({ ok: true, valid: false, status: 'missing', reason: 'license_file_missing', license_only: false }),
   set_license_only_window: async () => ({ ok: true }),
   open_main_after_activation: async () => { calls.openedMain += 1; return { ok: true }; },
   quit_app: async () => { calls.quit += 1; return { ok: true }; },

@@ -884,45 +884,53 @@
   </div>
 
   <!-- Modal de ativação / bloqueio de licença (chaves MCR-, sem pagamento no app).
-       Layout horizontal compacto (campo + Ativar/Cancelar, status/plano e WhatsApp). -->
+       Estrutura idêntica ao ativador do Was a Sender: cabeçalho com ícone + nome
+       + badge, campo de chave com dica e botões ATIVAR/CANCELAR, e a coluna
+       "Suporte / Chave" com QR. Só mudam a paleta (grafite/laranja) e o ícone. -->
   <div id="support-popup" class="modal-backdrop support-popup-backdrop" hidden>
     <div class="modal support-popup" role="dialog" aria-modal="true" aria-labelledby="support-popup-title">
-      <div class="support-popup-content license-grid" style="background: #1e1f22; color: #f2f3f5; border: 1px solid #3a3b3f; border-radius: 10px;">
+      <div class="support-popup-content license-card">
         <div class="license-head">
-          <img id="license-logo" class="license-logo" src="assets/Macro.jpg" alt="MACRODIV" />
+          <img id="license-logo" class="license-logo" src="assets/icon-128.png" alt="MACRODIV" />
           <div class="license-head-text">
-            <h2 id="support-popup-title" class="support-popup-title" style="color: #ff8a1f; margin: 0;">Ativar licença MACRODIV</h2>
-            <span class="license-sub" style="color: #b9bbbe;">Chave MCR- · pagamento fora do app</span>
+            <h2 id="support-popup-title" class="license-title">MACRODIV</h2>
+            <span class="license-sub">Ativação de licença &bull; Acesso desktop</span>
           </div>
+          <span id="license-mode-badge" class="license-badge">Online / MCR</span>
         </div>
 
-        <div class="license-main">
-          <div class="license-field-row">
-            <input type="text" id="license-key-input" class="input license-key-input" autocomplete="off" spellcheck="false" placeholder="MCR-M1-XXXX-XXXX-XXXX" aria-label="Chave de licença MCR-" style="flex: 1 1 auto; min-width: 0; background: #232428; color: #f2f3f5; border: 1px solid #3a3b3f; border-radius: 8px; padding: 9px 10px;" />
-            <button type="button" id="btn-activate-license" class="btn btn--primary license-btn" style="background: #ff8a1f; color: #17181a; border: none; font-weight: 700; white-space: nowrap;">Ativar</button>
-            <button type="button" id="btn-license-cancel" class="btn support-popup-continue license-btn" style="background: #2b2c30; color: #f2f3f5; border: 1px solid #3a3b3f; white-space: nowrap;">Cancelar</button>
-          </div>
-          <div id="license-status-panel" class="license-status-panel" style="background: #232428; border: 1px solid #3a3b3f; border-radius: 8px; padding: 8px 10px;">
-            <p id="license-status-text" class="support-popup-message" style="background: transparent; color: #e8e9eb; border: none; padding: 0; margin: 0;">Verificando licença…</p>
-            <dl class="license-data" id="license-data">
-              <div><dt>Status</dt><dd id="license-data-status">-</dd></div>
-              <div><dt>Plano</dt><dd id="license-data-plan">-</dd></div>
-              <div><dt>Validade</dt><dd id="license-data-expires">-</dd></div>
-            </dl>
-          </div>
-          <span id="license-feedback" class="support-popup-feedback" role="status" aria-live="polite" style="color: #ffb066;"></span>
-        </div>
+        <div class="license-body">
+          <div class="license-main">
+            <label class="license-label" for="license-key-input">Digite sua chave de acesso:</label>
+            <span class="license-hint">Online: MCR-T7/M1/M3/M6/M12</span>
+            <input type="text" id="license-key-input" class="input license-key-input" autocomplete="off" spellcheck="false" placeholder="MCR-M1-XXXX-XXXX-XXXX" aria-label="Chave de licença MCR-" />
 
-        <div class="license-side">
-          <div class="support-popup-qr-wrapper" style="background: #ffffff;">
-            <div class="support-popup-qr-item">
-              <img id="support-popup-qr" src="assets/suporte-whatsapp.png" alt="QR Code do WhatsApp de atendimento" class="support-popup-qr" data-wa-url="https://wa.me/5511913028882" />
-              <span class="support-popup-qr-label" style="color: #26272b;">WhatsApp</span>
+            <div class="license-actions">
+              <button type="button" id="btn-activate-license" class="btn license-btn license-btn--primary">ATIVAR</button>
+              <button type="button" id="btn-license-cancel" class="btn license-btn license-btn--ghost">CANCELAR</button>
             </div>
+
+            <p id="license-status-text" class="license-status-line">Verificando licença…</p>
+            <div id="license-status-panel" class="license-status-panel">
+              <dl class="license-data" id="license-data">
+                <div><dt>Status</dt><dd id="license-data-status">-</dd></div>
+                <div><dt>Plano</dt><dd id="license-data-plan">-</dd></div>
+                <div><dt>Validade</dt><dd id="license-data-expires">-</dd></div>
+              </dl>
+            </div>
+            <span id="license-feedback" class="support-popup-feedback" role="status" aria-live="polite"></span>
           </div>
-          <p id="support-popup-message" class="support-popup-message" style="background: transparent; color: #e8e9eb; border: none; padding: 0; margin: 0;">Compra e renovação são feitas fora do app. Fale com o atendimento:</p>
-          <button type="button" id="btn-open-mp-popup" class="btn support-popup-copy support-popup-copy--mp" data-wa-url="https://wa.me/5511913028882" style="background: #2b2c30; color: #f2f3f5; border: 1px solid #3a3b3f; width: 100%;">WhatsApp de atendimento</button>
-          <span id="mp-popup-feedback" class="support-popup-feedback" role="status" aria-live="polite" style="color: #ffb066;"></span>
+
+          <div class="license-side">
+            <span class="license-side-title">Suporte / Chave</span>
+            <div class="support-popup-qr-wrapper">
+              <div class="support-popup-qr-item">
+                <img id="support-popup-qr" src="assets/suporte-whatsapp.png" alt="QR Code do WhatsApp de atendimento" class="support-popup-qr" data-wa-url="https://wa.me/5511913028882" />
+              </div>
+            </div>
+            <button type="button" id="btn-open-mp-popup" class="license-side-link" data-wa-url="https://wa.me/5511913028882" title="Compra e renovação são feitas fora do app, pelo WhatsApp de atendimento.">Escaneie ou clique</button>
+            <span id="mp-popup-feedback" class="support-popup-feedback" role="status" aria-live="polite"></span>
+          </div>
         </div>
       </div>
     </div>

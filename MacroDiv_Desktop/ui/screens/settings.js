@@ -146,6 +146,9 @@
           : `Licença ${status.toLowerCase()} (${data.reason || data.status || 'desconhecida'}).`);
     }
     const set = (id, value) => { const el = $(id); if (el) el.textContent = value; };
+    // Badge igual ao do Was a Sender: Online / WAS1 -> Online / MCR.
+    const badge = $('license-mode-badge');
+    if (badge) badge.textContent = data.validated_offline ? 'Offline / MCR' : 'Online / MCR';
     set('license-data-status', data.valid ? 'Ativa' : status);
     set('license-data-plan', data.plan_code ? `${data.plan_code} (MCR-${data.plan_code}-)` : '-');
     set('license-data-expires', data.expires_at ? String(data.expires_at).slice(0, 10) : '-');

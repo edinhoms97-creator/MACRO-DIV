@@ -113,15 +113,27 @@ class RuntimeContractTests(unittest.TestCase):
         # No bypass: the activador has no "Continuar" entry.
         self.assertNotIn('btn-support-continue', html)
         self.assertNotIn('>Continuar<', html)
-        # Horizontal layout (same fields as Was a Sender, MACRODIV skin).
-        self.assertIn('license-grid', html)
-        self.assertIn('license-field-row', html)
-        self.assertIn('license-status-panel', html)
-        self.assertIn('license-data', html)
-        self.assertIn('license-side', html)
+        # Layout identical to the Was a Sender activador (MACRODIV skin/icon).
+        for marker in (
+            'license-card', 'license-head', 'license-body', 'license-main',
+            'license-side', 'license-status-panel', 'license-data',
+            'license-side-title', 'license-label', 'license-hint',
+            'license-actions', 'license-btn--primary', 'license-btn--ghost',
+            'license-mode-badge', 'license-status-line',
+        ):
+            self.assertIn(marker, html)
+        self.assertIn('Ativação de licença', html)
+        self.assertIn('Digite sua chave de acesso:', html)
+        self.assertIn('Suporte / Chave', html)
+        self.assertIn('>ATIVAR<', html)
+        self.assertIn('>CANCELAR<', html)
+        self.assertIn('src="assets/icon-128.png"', html)
         css_compat = (ROOT / 'ui' / 'compat.css').read_text(encoding='utf-8')
-        self.assertIn('grid-template-columns: minmax(0, 1.6fr) minmax(190px, 0.9fr)', css_compat)
+        self.assertIn('grid-template-columns: minmax(0, 1.55fr) minmax(160px, 0.85fr)', css_compat)
+        self.assertIn('body[data-license-page="1"]', css_compat)
         self.assertIn('data-license-page', html)
+        main_py = (ROOT / 'main.py').read_text(encoding='utf-8')
+        self.assertIn('+ "#license=1"', main_py)
         popup = html.split('id="support-popup"', 1)[1].split('<!-- Modal de Detalhes', 1)[0]
         self.assertIn('MCR-', popup)
         self.assertIn('assets/suporte-whatsapp.png', popup)

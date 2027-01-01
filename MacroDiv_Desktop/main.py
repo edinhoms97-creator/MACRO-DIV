@@ -41,8 +41,13 @@ def brand_asset_path() -> Path:
 
 
 def license_url() -> str:
-    """file:// URL of the standalone activador (no main app behind it)."""
-    return window_url("ui/index.html") + "?license=1"
+    """file:// URL of the standalone activador (no main app behind it).
+
+    A ``#license=1`` fragment is used instead of a query string: WebView2 on
+    Windows fails to load ``file://.../index.html?license=1`` with
+    ERR_FILE_NOT_FOUND, while a fragment keeps the same file and works.
+    """
+    return window_url("ui/index.html") + "#license=1"
 
 
 class _LicenseActivator:
@@ -127,7 +132,7 @@ class _LicenseActivator:
         activador = self.webview.create_window(
             "MACRODIV — Ativação de licença",
             url=license_url(),
-            width=760, height=480, min_size=(720, 440),
+            width=660, height=400, min_size=(620, 380),
             resizable=False,
             js_api=self.api,
         )
