@@ -50,6 +50,53 @@ def license_url() -> str:
     return window_url("ui/index.html") + "#license=1"
 
 
+def turn_into_app_window(window, on_loaded=None) -> None:
+    """Turn the activador window into the unlocked app window.
+
+    The same OS window is reused: closing the activador first would make
+    pywebview exit its GUI loop (``Application.Exit()`` on WinForms) and the
+    app would never open.
+    """
+    if on_loaded is not None:
+        try:
+            window.events.loaded += on_loaded
+        except Exception:
+            pass
+    try:
+        window.events.loaded.clear()
+    except Exception:
+        pass
+    # The activador is created with resizable=False (FixedSingle border,
+    # MaximizeBox off); the app window must be resizable and maximizable.
+    try:
+        from webview.platforms import winforms as fx
+        form = fx.BrowserView.instances.get(getattr(window, "uid", None))
+        if form is not None:
+            def apply():
+                try:
+                    form.FormBorderStyle = fx.WinForms.FormBorderStyle.Sizable
+                    form.MaximizeBox = True
+                    form.MinimumSize = fx.WinForms.Size(1050, 700)
+                except Exception:
+                    pass
+            form.Invoke(fx.Func[fx.Type](apply))
+    except Exception:
+        pass
+    window.load_url(window_url("ui/index.html"))
+    try:
+        window.title = "MACRODIV"
+    except Exception:
+        pass
+    try:
+        window.resize(1440, 960)
+    except Exception:
+        pass
+    try:
+        window.maximize()
+    except Exception:
+        pass
+
+
 class _LicenseActivator:
     """Boot gate: main window only with a valid license, otherwise the activador.
 
@@ -97,13 +144,6 @@ class _LicenseActivator:
         if not self._license_valid():
             # The activador stays open so the user can type another key.
             return {"ok": False, "error": "license_not_valid"}
-        activator = self._activator
-        self._activator = None
-        try:
-            if activator is not None:
-                activator.destroy()
-        except Exception:
-            pass
         window = None
         try:
             # The activador is the validation screen: once the license is
@@ -113,11 +153,49 @@ class _LicenseActivator:
                 self.api.set_license_only_window(False)
             except Exception:
                 pass
-            window = self._main_window or self.main_window_factory()
+            window = self._main_window or self._open_app_from_activator()
             self._main_window = window
         except Exception as exc:
+            # The activador is still open so the user can try again.
+            try:
+                self.api.set_license_only_window(True)
+            except Exception:
+                pass
             return {"ok": False, "error": str(exc)}
+        activator = self._activator
+        self._activator = None
+        try:
+            # Only close the activador when it is NOT the window that now hosts
+            # the app: destroying the app window would close the application.
+            if activator is not None and activator is not window:
+                activator.destroy()
+        except Exception:
+            pass
         return {"ok": True, "main": bool(window is not None)}
+
+    def _open_app_from_activator(self):
+        """Open the unlocked app window BEFORE the activador is closed.
+
+        pywebview exits its GUI loop as soon as the last window is destroyed
+        (``Application.Exit()`` on WinForms), so destroying the activador
+        first closed the app instead of opening it.
+        """
+        activate = getattr(self, "_activate_main_content", None)
+        activator = self._activator
+        if activator is None or not callable(activate):
+            return self.main_window_factory()
+        try:
+            from webview.platforms import winforms as winforms
+            alive = len(winforms.BrowserView.instances) > 0
+        except Exception:
+            # Not running on the WinForms backend: no window map to preserve.
+            alive = True
+        if not alive:
+            return self.main_window_factory()
+        # The activador window itself becomes the app window: no window is
+        # closed, so the GUI loop keeps running.
+        activate(activator)
+        return activator
 
     def quit(self) -> dict:
         activator = self._activator
@@ -210,6 +288,9 @@ def main() -> None:
         return window
 
     gate = _LicenseActivator(webview, api, create_main_window)
+    # Used when the activador window itself becomes the app window, so the app
+    # starts (browser/queue recovery) exactly like a window created at boot.
+    gate._activate_main_content = lambda activator: turn_into_app_window(activator, start_deferred_startup)
     # pywebview loads the local HTML file directly. There is no MV3 extension,
     # localhost API, HTTP handler or bridge_cdp_postar server in this app.
     gate.run()

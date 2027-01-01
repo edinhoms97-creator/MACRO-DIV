@@ -169,10 +169,19 @@
         const popup = $('support-popup');
         if (popup) popup.hidden = true;
         toast('Licença ativada com sucesso.', 'success');
-        // Semanticas do pywebview: no ativador, troca a janela pelo app
-        // principal; dentro do app, apenas segue.
+        // Semanticas do pywebview: no ativador, a janela atual passa a ser o
+        // app principal; dentro do app, apenas segue.
         if (licensePageOnly()) {
-          try { await invoke('open_main_after_activation'); } catch (_) {}
+          try {
+            const opened = await invoke('open_main_after_activation');
+            if (opened && opened.ok === false) {
+              const reason = opened.error || 'falha ao abrir o aplicativo';
+              if (feedback) feedback.textContent = `Licença ativada, mas o aplicativo não abriu (${reason}). Feche e abra o MACRODIV.`;
+            }
+          } catch (error) {
+            // Nunca esconder a falha: sem isso o ativador fica parado.
+            if (feedback) feedback.textContent = `Licença ativada, mas o aplicativo não abriu (${error.message}). Feche e abra o MACRODIV.`;
+          }
         }
         return result;
       }

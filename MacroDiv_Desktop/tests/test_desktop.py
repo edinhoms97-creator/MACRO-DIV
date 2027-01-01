@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import threading
@@ -124,16 +125,31 @@ class LicenseGateTests(unittest.TestCase):
         class Window:
             def __init__(self, title, **kwargs):
                 self.title = title
+                self.uid = 'master' if not created else 'child_%d' % len(created)
                 self.url = kwargs.get('url')
                 self.kwargs = kwargs
                 self.destroyed = False
+                self.loaded_urls = []
+                self.resized = []
+                self.maximized = False
                 self.events = types.SimpleNamespace(loaded=self._hook())
             def _hook(self):
                 class Hook:
                     def __iadd__(inner, callback):
                         inner.callback = callback
                         return inner
+                    def clear(inner):
+                        return None
+                    def wait(inner, timeout=None):
+                        return True
                 return Hook()
+            def load_url(self, url):
+                self.url = url
+                self.loaded_urls.append(url)
+            def resize(self, width, height):
+                self.resized.append((width, height))
+            def maximize(self):
+                self.maximized = True
             def destroy(self):
                 self.destroyed = True
 
@@ -207,17 +223,55 @@ class LicenseGateTests(unittest.TestCase):
         self.assertFalse(api.license_only)
         self.assertIsNone(gate._activator)
 
-    def test_activation_closes_activator_and_opens_main_window(self):
+    def test_activation_turns_the_activator_into_the_main_window(self):
+        """Validated license -> the activador window BECOMES the app window.
+
+        Closing it before another window existed made pywebview exit its GUI
+        loop (Application.Exit on WinForms), so the app never opened.
+        """
         fake, api, gate, created, main_calls = self.run_gate(
             {'ok': True, 'valid': False, 'reason': 'license_file_missing'}, Path('.'))
         self.assertEqual(main_calls, [])
+        window = created[0]
+        gate._activate_main_content = lambda activator: main.turn_into_app_window(activator)
         # Simulate the successful activation writing license.dat.
         api.get_license_status = lambda: {'ok': True, 'valid': True, 'plan_code': 'M1'}
         result = gate.open_main_after_activation()
         self.assertTrue(result['ok'], result)
+        # No window was destroyed: the activador itself is now the app window.
+        self.assertFalse(window.destroyed)
+        self.assertEqual(len(window.loaded_urls), 1)
+        self.assertTrue(window.loaded_urls[0].startswith('file://'))
+        self.assertTrue(window.loaded_urls[0].endswith('/ui/index.html'))
+        self.assertEqual(window.title, 'MACRODIV')
+        self.assertTrue(window.maximized)
+        self.assertIn((1440, 960), window.resized)
+        # And no second window was created (single-window app).
+        self.assertEqual(len(created), 1)
+        self.assertIs(gate._main_window, window)
+
+    def test_activation_without_the_activador_falls_back_to_the_main_window(self):
+        """No activador window left (e.g. unlocked from the app): create one."""
+        fake, api, gate, created, main_calls = self.run_gate(
+            {'ok': True, 'valid': False, 'reason': 'license_file_missing'}, Path('.'))
+        gate._activator = None
+        api.get_license_status = lambda: {'ok': True, 'valid': True, 'plan_code': 'M1'}
+        result = gate.open_main_after_activation()
+        self.assertTrue(result['ok'], result)
         self.assertEqual(len(main_calls), 1)
-        self.assertTrue(created[0].destroyed)
-        self.assertIsNotNone(gate._main_window)
+        self.assertFalse(created[0].destroyed)
+
+    def test_activation_failure_keeps_the_activator_open(self):
+        fake, api, gate, created, main_calls = self.run_gate(
+            {'ok': True, 'valid': False, 'reason': 'license_file_missing'}, Path('.'))
+        api.get_license_status = lambda: {'ok': True, 'valid': True, 'plan_code': 'M1'}
+        gate._activate_main_content = lambda activator: (_ for _ in ()).throw(RuntimeError('boom'))
+        result = gate.open_main_after_activation()
+        self.assertFalse(result['ok'])
+        self.assertIn('boom', result['error'])
+        self.assertTrue(api.license_only)
+        self.assertFalse(created[0].destroyed)
+        self.assertEqual(main_calls, [])
 
     def test_activation_without_valid_license_does_not_open_the_app(self):
         fake, api, gate, created, main_calls = self.run_gate(
@@ -232,13 +286,17 @@ class LicenseGateTests(unittest.TestCase):
         fake, api, gate, created, main_calls = self.run_gate(
             {'ok': True, 'valid': False, 'reason': 'license_file_missing'}, Path('.'))
         self.assertTrue(api.license_only)
+        gate._activate_main_content = lambda activator: main.turn_into_app_window(activator)
         api.get_license_status = lambda: {'ok': True, 'valid': True, 'plan_code': 'M1'}
         result = gate.open_main_after_activation()
         self.assertTrue(result['ok'], result)
         # Flag cleared so the app window loads unlocked and never asks again.
         self.assertFalse(api.license_only)
-        self.assertEqual(len(main_calls), 1)
-        self.assertTrue(created[0].destroyed)
+        # The same window now hosts the unlocked app (nothing was destroyed).
+        self.assertFalse(created[0].destroyed)
+        self.assertEqual(len(created[0].loaded_urls), 1)
+        self.assertTrue(created[0].loaded_urls[0].endswith('/ui/index.html'))
+        self.assertIs(gate._main_window, created[0])
 
     def test_cancel_closes_the_activator_and_never_shows_the_app(self):
         fake, api, gate, created, main_calls = self.run_gate(
@@ -341,9 +399,23 @@ class DesktopApiTests(unittest.TestCase):
 
     @staticmethod
     def fake_webview(window):
+        """Fake matching pywebview 6: only ``FileDialog`` exists.
+
+        ``webview.file_dialog`` never existed in pywebview (5.x exposes
+        ``SAVE_DIALOG``/``OPEN_DIALOG``), so the fake must not provide it.
+        """
         module = types.ModuleType('webview')
         module.windows = [window] if window is not None else []
-        module.file_dialog = types.SimpleNamespace(SAVE_FILE='save')
+        module.FileDialog = types.SimpleNamespace(OPEN=10, FOLDER=20, SAVE=30)
+        return module
+
+    @staticmethod
+    def fake_webview_5(window):
+        module = types.ModuleType('webview')
+        module.windows = [window] if window is not None else []
+        module.OPEN_DIALOG = 10
+        module.FOLDER_DIALOG = 20
+        module.SAVE_DIALOG = 30
         return module
 
     def test_log_download_api_is_not_exposed_and_automatic_logs_remain(self):
@@ -370,6 +442,80 @@ class DesktopApiTests(unittest.TestCase):
             self.assertTrue(result['ok'], result)
             self.assertEqual(result['path'], str(target))
             self.assertTrue(target.is_file())
+            api.close()
+
+    def test_dialog_kind_supports_pywebview_5_and_6(self):
+        api = DesktopAPI(data_dir=tempfile.mkdtemp(), asset_dir=Path(__file__).resolve().parents[1], defer_startup=True)
+        try:
+            self.assertEqual(api._dialog_kind(self.fake_webview(None), 'SAVE'),
+                             self.fake_webview(None).FileDialog.SAVE)
+            self.assertEqual(api._dialog_kind(self.fake_webview(None), 'OPEN'),
+                             self.fake_webview(None).FileDialog.OPEN)
+            self.assertEqual(api._dialog_kind(self.fake_webview_5(None), 'SAVE'), 30)
+            self.assertEqual(api._dialog_kind(self.fake_webview_5(None), 'OPEN'), 10)
+            # A module without any constant still resolves the pywebview values.
+            bare = types.ModuleType('webview')
+            self.assertEqual(api._dialog_kind(bare, 'SAVE'), 30)
+            self.assertEqual(api._dialog_kind(bare, 'OPEN'), 10)
+        finally:
+            api.close()
+
+    def test_download_messages_writes_the_json_and_import_messages_reads_it_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=Path(__file__).resolve().parents[1], defer_startup=True)
+            saved = api.save_draft({
+                'mode': 'common', 'message': 'Mensagem salva no JSON',
+                'variations': [{'id': 'draft', 'text': 'Mensagem salva no JSON'}],
+                'selected_group_urls': [],
+            })
+            self.assertTrue(saved['ok'], saved)
+            target = Path(directory) / 'macrodiv-mensagens.json'
+            window = Mock()
+            window.create_file_dialog.return_value = [str(target)]
+            with patch.dict(sys.modules, {'webview': self.fake_webview(window)}):
+                result = api.download_messages(True)
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(Path(result['path']), target)
+            self.assertTrue(target.is_file())
+            self.assertEqual(result['messages'], 1)
+            # The dialog received pywebview's SAVE constant (not a fake attr).
+            self.assertEqual(window.create_file_dialog.call_args[0][0], 30)
+            bundle = json.loads(target.read_text(encoding='utf-8'))
+            self.assertEqual(bundle['format'], 'macrodiv-messages')
+            self.assertEqual(bundle['messages'][0]['text'], 'Mensagem salva no JSON')
+            # Clear the draft and load the exported file back.
+            api.save_draft({'mode': 'common', 'message': '', 'variations': [], 'selected_group_urls': []})
+            imported = api.import_messages(bundle, True, True)
+            self.assertTrue(imported['ok'], imported)
+            self.assertEqual(imported['imported'], 1)
+            self.assertEqual(imported['draft']['variations'][0]['text'], 'Mensagem salva no JSON')
+            api.close()
+
+    def test_download_messages_reports_a_cancelled_dialog(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=Path(__file__).resolve().parents[1], defer_startup=True)
+            window = Mock()
+            window.create_file_dialog.return_value = None
+            with patch.dict(sys.modules, {'webview': self.fake_webview(window)}):
+                result = api.download_messages(True)
+            self.assertFalse(result['ok'])
+            self.assertIn('cancelada', result['error'])
+            api.close()
+
+    def test_download_messages_works_on_pywebview_5(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=Path(__file__).resolve().parents[1], defer_startup=True)
+            api.save_draft({'mode': 'common', 'message': 'Pywebview 5',
+                            'variations': [{'id': 'draft', 'text': 'Pywebview 5'}],
+                            'selected_group_urls': []})
+            target = Path(directory) / 'v5.json'
+            window = Mock()
+            window.create_file_dialog.return_value = [str(target)]
+            with patch.dict(sys.modules, {'webview': self.fake_webview_5(window)}):
+                result = api.download_messages(True)
+            self.assertTrue(result['ok'], result)
+            self.assertTrue(target.is_file())
+            self.assertEqual(window.create_file_dialog.call_args[0][0], 30)
             api.close()
 
 

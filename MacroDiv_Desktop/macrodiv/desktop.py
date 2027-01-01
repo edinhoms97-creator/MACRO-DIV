@@ -179,6 +179,24 @@ class DesktopAPI:
     def _error(self, exc: BaseException) -> dict[str, Any]:
         return {"ok": False, "error": str(exc), "erro": str(exc)}
 
+    @staticmethod
+    def _dialog_kind(webview, kind: str):
+        """Return the dialog constant for the installed pywebview version.
+
+        pywebview 5.x exposes ``webview.SAVE_DIALOG`` / ``OPEN_DIALOG`` and
+        6.x exposes the ``webview.FileDialog`` enum; the old ``file_dialog``
+        attribute lookup raised AttributeError and broke save/open dialogs.
+        """
+        name = "SAVE" if str(kind).upper() == "SAVE" else "OPEN"
+        dialog_enum = getattr(webview, "FileDialog", None)
+        if dialog_enum is not None and hasattr(dialog_enum, name):
+            return getattr(dialog_enum, name)
+        for candidate in (f"{name}_DIALOG", name, f"{name}_FILE"):
+            if hasattr(webview, candidate):
+                return getattr(webview, candidate)
+        # Numeric fallback used by pywebview (OPEN=10, SAVE=30).
+        return 30 if name == "SAVE" else 10
+
     def _save_file_path(self, filename: str) -> str | None:
         """Ask pywebview for one save destination with explicit failures."""
         try:
@@ -191,7 +209,7 @@ class DesktopAPI:
         window = windows[0]
         if not hasattr(window, "create_file_dialog"):
             raise RuntimeError("O pywebview não oferece a caixa de salvar arquivos.")
-        paths = window.create_file_dialog(webview.file_dialog.SAVE_FILE, save_filename=filename)
+        paths = window.create_file_dialog(self._dialog_kind(webview, "SAVE"), save_filename=filename)
         if not paths:
             return None
         if isinstance(paths, (str, os.PathLike)):
@@ -913,7 +931,7 @@ class DesktopAPI:
         try:
             import webview
             window = webview.windows[0]
-            paths = window.create_file_dialog(webview.file_dialog.OPEN, allow_multiple=False)
+            paths = window.create_file_dialog(self._dialog_kind(webview, "OPEN"), allow_multiple=False)
             return paths[0] if paths else None
         except Exception as exc:
             return self._error(exc)
@@ -1267,7 +1285,7 @@ class DesktopAPI:
             import webview
             window = webview.windows[0]
             filename = "macro-divulgacoes-mensagens-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".json"
-            paths = window.create_file_dialog(webview.file_dialog.SAVE_FILE, save_filename=filename)
+            paths = window.create_file_dialog(self._dialog_kind(webview, "SAVE"), save_filename=filename)
             if not paths:
                 return {"ok": False, "error": "Exportação cancelada."}
             draft = copy_draft(self.repository.get("draft.json"))
