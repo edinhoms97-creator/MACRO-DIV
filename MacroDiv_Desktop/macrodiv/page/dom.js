@@ -27,7 +27,7 @@
   // patterns accept the known variations instead of failing on an unknown one,
   // while still excluding sale/dialog controls (never a final "Publicar").
   const openerPattern = /^(escreva algo|write something|crie(?: uma)? publicacao|criar (?:uma )?(?:publicacao|post)|nova publicacao|novo post|create post|no que voce esta pensando|what's on your mind|adicionar publicacao|add post|fazer (?:uma )?publicacao|fazer publicacao|publicar no grupo|publicar algo|vender algo|sell something|create a post|add a post|publicacao|postar no grupo)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
-  const discussionPattern = /^(discussao|discussion|discussao geral|general discussion|debate)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
+  const discussionPattern = /^(discussao|discussion|discussao geral|general discussion|debate|conversa|conversas|publicacoes|publicacoes do grupo|posts)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
   const openerContains = /^(criar (?:uma )?(?:publicacao|post)|nova publicacao|novo post|create (?:a )?post|adicionar publicacao|add post|escreva algo|write something|no que voce esta pensando|what's on your mind|publicar no grupo|postar no grupo|vender algo|sell something|fazer publicacao|fazer uma publicacao)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
   const fieldPatterns = {
     title: /^(titulo|title|o que voce esta vendendo\??|what are you selling\??)$/,
@@ -239,6 +239,19 @@
     }
     return candidates[0] || null;
   }
+  // Sale groups open on their buy/sell tab (Item para venda / classificado).
+  // These markers identify that surface before the composer is touched.
+  const saleSurfacePattern = /^(item para venda|itens para venda|vender algo|vender item|vender um item|sell something|sell an item|criar novo classificado|novo classificado|create listing|create a listing|classificado|classificados)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
+  function findDiscussionTab(destination = '') {
+    return findDiscussion(destination);
+  }
+  function saleSurfaceVisible() {
+    const root = document.querySelector('[role="main"],main') || document;
+    const controls = [...root.querySelectorAll('button,[role="button"],[role="tab"],a[href],[role="radio"],[role="checkbox"],label')].filter(enabled);
+    if (controls.some(element => !element.closest(excluded) && labels(element).concat([sanitizeLabel(textOf(element))]).some(label => label && saleSurfacePattern.test(label)))) return true;
+    if (hasSaleFields(root)) return true;
+    return /\/(buy_sell|buy_sell_discussion)(?:\/|$)/.test(location.pathname);
+  }
   function findDiscussion(destination = '') {
     const root = document.querySelector('[role="main"],main') || document;
     const expected = destination ? globalThis.II?.groupBaseUrl?.(destination) : null;
@@ -444,7 +457,7 @@
   globalThis.MacroDiv = {
     runtimeVersion,
     norm, exactText, textOf, visible, enabled, disabled, labels, findComposer, composerRoot, findOpener,
-    activeComposerDialog, isActiveComposerRoot, isActiveComposerEditor, isActiveComposerControl, findDiscussion, findPublish, findNext, editorValue, writeEditor, dialogState, modalDiagnostics, saleDialog, findSaleRoot,
+    activeComposerDialog, isActiveComposerRoot, isActiveComposerEditor, isActiveComposerControl, findDiscussion, findDiscussionTab, saleSurfaceVisible, findPublish, findNext, editorValue, writeEditor, dialogState, modalDiagnostics, saleDialog, findSaleRoot,
     mediaCounts, busy, fileInputs, addMediaButton, field, noticeTexts, preflight, hasSaleFields,
   };
 })();

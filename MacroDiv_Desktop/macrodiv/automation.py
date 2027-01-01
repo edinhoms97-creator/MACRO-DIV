@@ -675,6 +675,136 @@ class Publisher:
             self._wait(page, 250)
         return None
 
+    def _record_discussion_log(self, item: dict[str, Any], reason: str, **extra: Any) -> None:
+        """Record a discussion-tab event without raising or dropping the flow."""
+        if not self.log:
+            return
+        try:
+            self.log.record(
+                item.get("submission_id"), "discussao", reason=reason,
+                grupo_url=item.get("group_url") or item.get("url"), **extra,
+            )
+        except Exception:
+            pass
+
+    def _discussion_tab_probe(self, page, destination: str = "") -> dict[str, Any]:
+        """Read sale-mode markers and locate the Discussion tab (read-only)."""
+        script = """(destination) => {
+            const api = globalThis.MacroDiv || {};
+            const finder = api.findDiscussionTab || api.findDiscussion;
+            const tab = typeof finder === 'function' ? finder(destination) : null;
+            const sale = typeof api.saleSurfaceVisible === 'function' ? !!api.saleSurfaceVisible() : false;
+            const preflight = typeof api.preflight === 'function' ? api.preflight() : { blocked: false };
+            const main = document.querySelector('[role="main"],main') || document;
+            const norm = value => String(value || '').normalize('NFD')
+                .replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+            const labels = element => [element.getAttribute && element.getAttribute('aria-label'),
+                element.getAttribute && element.getAttribute('title'), element.innerText]
+                .filter(Boolean).map(norm);
+            const salePattern = /^(item para venda|itens para venda|vender algo|vender item|vender um item|sell something|sell an item|criar novo classificado|novo classificado|create listing|classificado|classificados)(?:\s*\d+)?(?:\s*(?:\.\.\.|…))?$/;
+            const controls = [...main.querySelectorAll('button,[role="button"],[role="tab"],a[href],[role="radio"],[role="checkbox"],label')];
+            const saleControl = controls.find(element => labels(element).some(label => salePattern.test(label)));
+            const tabLabel = tab ? [tab.getAttribute && tab.getAttribute('aria-label'), tab.innerText]
+                .filter(Boolean).map(value => String(value).replace(/\s+/g, ' ').trim())[0] || '' : '';
+            return {
+                hasTab: !!tab,
+                tabLabel: tabLabel.slice(0, 120),
+                saleMode: sale || !!saleControl || !!(preflight && preflight.reason === 'sale_dialog'),
+                saleSignal: saleControl ? String(saleControl.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120) : '',
+                blocked: !!(preflight && preflight.blocked),
+                blockReason: (preflight && preflight.reason) || null,
+                url: location.href,
+            };
+        }"""
+        try:
+            probe = page.evaluate(script, destination)
+        except Exception:
+            probe = None
+        if not isinstance(probe, dict):
+            probe = {}
+        # Fallback for lightweight adapters without the JS probe.
+        if not probe.get("hasTab") and "hasTab" not in probe:
+            try:
+                tab = self._element(page, "() => (window.MacroDiv.findDiscussionTab || window.MacroDiv.findDiscussion)()")
+            except Exception:
+                tab = None
+            probe = {"hasTab": tab is not None, "saleMode": False, "blocked": False, "blockReason": None}
+        return probe
+
+    def _ensure_discussion_tab(self, page, item: dict[str, Any], state: dict[str, Any] | None) -> bool:
+        """Sale groups open on the classifieds surface: switch to Discussion first.
+
+        Returns True when the Discussion tab was clicked and the real DOM
+        transition is expected (the caller then waits for the composer).
+        A group without a sale surface is left untouched.  A failed switch is
+        only recorded in the log -- it never raises into the frozen flows.
+        """
+        destination = str(
+            item.get("group_url") or item.get("url")
+            or (state.get("url") if isinstance(state, dict) else "") or ""
+        )
+        try:
+            probe = self._discussion_tab_probe(page, destination)
+        except Exception as exc:
+            self._record_discussion_log(item, "discussion_probe_error", detail=str(exc)[:200])
+            return False
+        if probe.get("blocked") and probe.get("blockReason") not in {"sale_dialog", None}:
+            self._record_discussion_log(item, "discussion_blocked", block=probe.get("blockReason"))
+            return False
+        if not probe.get("hasTab"):
+            if probe.get("saleMode"):
+                self._record_discussion_log(
+                    item, "discussion_tab_missing", sale_signal=str(probe.get("saleSignal") or "")[:120],
+                )
+            return False
+        if not probe.get("saleMode"):
+            return False
+        before_url = str(probe.get("url") or getattr(page, "url", "") or "")
+        try:
+            tab = self._element(page, "() => (window.MacroDiv.findDiscussionTab || window.MacroDiv.findDiscussion)()")
+            if tab is None:
+                self._record_discussion_log(item, "discussion_tab_missing", sale_signal=str(probe.get("saleSignal") or "")[:120])
+                return False
+            self._click_before_send(
+                tab, "discussion_tab_timeout",
+                "A aba Discussão não ficou estável para abrir o composer; nenhum envio foi acionado.",
+            )
+        except PublishError as exc:
+            self._record_discussion_log(item, "discussion_tab_click_failed", detail=exc.message[:200])
+            return False
+        except Exception as exc:
+            self._record_discussion_log(item, "discussion_tab_click_failed", detail=str(exc)[:200])
+            return False
+        changed = False
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            self._wait(page, 350)
+            try:
+                after = self._discussion_tab_probe(page, destination)
+            except Exception:
+                after = {}
+            url_now = str(after.get("url") or getattr(page, "url", "") or "")
+            if not after.get("saleMode") or url_now != before_url:
+                changed = True
+                break
+            try:
+                if self._composer(page):
+                    changed = True
+                    break
+            except Exception:
+                pass
+        if not changed:
+            self._record_discussion_log(
+                item, "discussion_mode_not_changed",
+                sale_signal=str(probe.get("saleSignal") or "")[:120], url=before_url,
+            )
+        else:
+            self._record_discussion_log(
+                item, "discussion_tab_opened", tab=str(probe.get("tabLabel") or "")[:80],
+                sale_signal=str(probe.get("saleSignal") or "")[:120],
+            )
+        return True
+
     def _click_composer_trigger(self, page, element, message: str):
         reason = "composer_open_timeout_error"
         try:
@@ -747,13 +877,8 @@ class Publisher:
                 return composer
             if self._dialog_state(page).get("open"):
                 return self._wait_composer(page, 40)
-        if mode == "discussion":
-            discussion = self._element(page, "() => window.MacroDiv.findDiscussion()")
-            if discussion is not None:
-                self._click_before_send(
-                    discussion, "composer_open_timeout",
-                    "A aba Discussão não ficou estável para abrir o composer; nenhum envio foi acionado.",
-                )
+        if mode in {"discussion", "common"}:
+            if self._ensure_discussion_tab(page, item or {}, state):
                 composer = self._wait_composer(page, 30)
                 if composer:
                     return composer
@@ -1588,8 +1713,12 @@ class Publisher:
         }
 
     def _publish_common(self, page, item: dict[str, Any], state: dict[str, Any], message: str, destination: str, cancel_event) -> dict[str, Any]:
+        # A sale group opens on its classifieds surface; move to the Discussion
+        # tab (and wait for the real transition) before touching the composer.
+        if not self._composer(page):
+            self._ensure_discussion_tab(page, item, state)
         composer = self._open_common_composer(
-            page, str(item.get("original_mode") or item.get("mode") or "common"), item, state,
+            page, "discussion", item, state,
         )
         if not composer:
             self._capture_modal(page, state)
