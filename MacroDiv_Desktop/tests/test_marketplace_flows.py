@@ -54,7 +54,11 @@ class MarketplaceFlowTests(unittest.TestCase):
     def _activate_test_license(api, directory):
         from pathlib import Path as _Path
         from macrodiv.licensing import LicenseManager
-        api.license = LicenseManager(_Path(directory) / "license")
+        # Offline validator: CI runners have internet, so the real Supabase
+        # lookup would answer key_not_found for the local test key.
+        api.license = LicenseManager(
+            _Path(directory) / "license", validator=lambda *_a, **_k: None
+        )
         result = api.activate_license("MCR-M1-TESTE-CHAVE-LOCAL")
         assert result.get("valid"), result
 

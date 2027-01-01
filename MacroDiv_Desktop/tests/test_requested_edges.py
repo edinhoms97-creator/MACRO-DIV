@@ -90,7 +90,9 @@ class RequestedEdgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             api = DesktopAPI(data_dir=directory, defer_startup=True)
             from macrodiv.licensing import LicenseManager
-            api.license = LicenseManager(Path(directory) / "license")
+            api.license = LicenseManager(
+                Path(directory) / "license", validator=lambda *_a, **_k: None
+            )
             self.assertTrue(api.activate_license("MCR-M1-TESTE-CHAVE-LOCAL").get("valid"))
             result = api.enqueue({
                 'group_urls': ['https://www.facebook.com/groups/123/'],

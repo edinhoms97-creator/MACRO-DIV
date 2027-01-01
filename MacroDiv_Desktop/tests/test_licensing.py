@@ -83,7 +83,9 @@ class LicensingTests(unittest.TestCase):
         from macrodiv.desktop import DesktopAPI
         with tempfile.TemporaryDirectory() as directory:
             api = DesktopAPI(data_dir=directory, defer_startup=True)
-            api.license = LicenseManager(Path(directory) / "MACRODIV")
+            api.license = LicenseManager(
+                Path(directory) / "MACRODIV", validator=lambda *_a, **_k: None
+            )
             boot = api.get_boot_state()
             self.assertFalse(boot["license"]["valid"])
             blocked = api.enqueue({"group_urls": ["https://www.facebook.com/groups/123/"], "message": "Oi"})
