@@ -266,12 +266,25 @@ class LicenseGateTests(unittest.TestCase):
             {'ok': True, 'valid': False, 'reason': 'license_file_missing'}, Path('.'))
         api.get_license_status = lambda: {'ok': True, 'valid': True, 'plan_code': 'M1'}
         gate._activate_main_content = lambda activator: (_ for _ in ()).throw(RuntimeError('boom'))
+        gate.main_window_factory = lambda: (_ for _ in ()).throw(RuntimeError('boom'))
         result = gate.open_main_after_activation()
         self.assertFalse(result['ok'])
         self.assertIn('boom', result['error'])
         self.assertTrue(api.license_only)
         self.assertFalse(created[0].destroyed)
         self.assertEqual(main_calls, [])
+
+    def test_activation_opens_a_new_window_when_the_activator_cannot_be_reused(self):
+        fake, api, gate, created, main_calls = self.run_gate(
+            {'ok': True, 'valid': False, 'reason': 'license_file_missing'}, Path('.'))
+        api.get_license_status = lambda: {'ok': True, 'valid': True, 'plan_code': 'M1'}
+        gate._activate_main_content = lambda activator: (_ for _ in ()).throw(RuntimeError('boom'))
+        result = gate.open_main_after_activation()
+        self.assertTrue(result['ok'], result)
+        # The app window is created BEFORE the activador is closed.
+        self.assertEqual(len(main_calls), 1)
+        self.assertTrue(created[0].destroyed)
+        self.assertIsNotNone(gate._main_window)
 
     def test_activation_without_valid_license_does_not_open_the_app(self):
         fake, api, gate, created, main_calls = self.run_gate(

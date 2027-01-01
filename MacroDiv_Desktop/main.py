@@ -182,20 +182,17 @@ class _LicenseActivator:
         """
         activate = getattr(self, "_activate_main_content", None)
         activator = self._activator
-        if activator is None or not callable(activate):
-            return self.main_window_factory()
-        try:
-            from webview.platforms import winforms as winforms
-            alive = len(winforms.BrowserView.instances) > 0
-        except Exception:
-            # Not running on the WinForms backend: no window map to preserve.
-            alive = True
-        if not alive:
-            return self.main_window_factory()
-        # The activador window itself becomes the app window: no window is
-        # closed, so the GUI loop keeps running.
-        activate(activator)
-        return activator
+        if activator is not None and callable(activate):
+            try:
+                # The activador window itself becomes the app window: no window
+                # is closed, so the GUI loop keeps running.
+                activate(activator)
+                return activator
+            except Exception:
+                pass
+        # Could not reuse the activador window: create the app window first
+        # (the activador is only closed afterwards, by the caller).
+        return self.main_window_factory()
 
     def quit(self) -> dict:
         activator = self._activator
