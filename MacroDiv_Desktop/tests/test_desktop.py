@@ -12,6 +12,17 @@ from macrodiv.queue import QueueManager
 from macrodiv.storage import AppPaths, LocalRepository
 
 
+class _Hook:
+    """Minimal pywebview event hook double (``+=`` registers a callback)."""
+
+    def __init__(self):
+        self.callback = None
+
+    def __iadd__(self, callback):
+        self.callback = callback
+        return self
+
+
 class DesktopEntrypointTests(unittest.TestCase):
     def test_default_profile_folder_is_created_on_windows_boot(self):
         profile = Mock()
@@ -46,6 +57,30 @@ class DesktopEntrypointTests(unittest.TestCase):
         self.assertNotIn('http://', captured['url'])
         self.assertFalse(captured['http_server'])
         self.assertIs(captured['js_api'], fake_api)
+
+    def test_main_window_opens_full_screen(self):
+        """The main app opens maximized (tela cheia) right after the boot gate."""
+        fake_webview = types.ModuleType('webview')
+        captured = {}
+        fake_api = types.SimpleNamespace(
+            close=lambda: None,
+            get_license_status=lambda: {'ok': True, 'valid': True, 'plan_code': 'M1'},
+            finish_startup=lambda: {'ok': True},
+        )
+
+        def create_window(title, **kwargs):
+            captured['title'] = title
+            captured.update(kwargs)
+            return types.SimpleNamespace(events=types.SimpleNamespace(loaded=_Hook()))
+
+        fake_webview.create_window = create_window
+        fake_webview.start = lambda **kwargs: None
+        with patch.dict(sys.modules, {'webview': fake_webview}), \
+             patch('macrodiv.desktop.DesktopAPI', return_value=fake_api), \
+             patch('atexit.register'):
+            main.main()
+        self.assertEqual(captured['title'], 'MACRODIV')
+        self.assertTrue(captured.get('maximized') is True, captured)
 
     def test_loaded_event_defers_recovery_until_ui_loads(self):
         class EventHook:

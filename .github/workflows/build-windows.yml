@@ -34,14 +34,28 @@ jobs:
         shell: bash
         run: |
           cd MacroDiv_Desktop
-          python -m unittest discover -s tests -v
-          node tests/runtime_dom.js
-          node tests/runtime_identity.js
-          node tests/runtime_readiness.js
-          node tests/runtime_smoke.js
-          node tests/runtime_rules.js
-          node tests/collector_filters.js
-          node tests/ui_smoke.js
+          LOG=/tmp/macrodiv-tests.log
+          : > "$LOG"
+          status=0
+          for cmd in \
+            "python -m unittest discover -s tests -v" \
+            "node tests/runtime_dom.js" \
+            "node tests/runtime_identity.js" \
+            "node tests/runtime_readiness.js" \
+            "node tests/runtime_smoke.js" \
+            "node tests/runtime_rules.js" \
+            "node tests/collector_filters.js" \
+            "node tests/ui_smoke.js"
+          do
+            echo "+ $cmd" | tee -a "$LOG"
+            if ! bash -c "$cmd" >> "$LOG" 2>&1; then
+              status=1
+              echo "::error title=Run tests failed ($cmd)::$(tail -c 2500 "$LOG" | tr '\n' ' ' | tr -d '\r')"
+              break
+            fi
+          done
+          tail -n 40 "$LOG"
+          exit "$status"
 
       - name: Build Windows executable
         shell: bash

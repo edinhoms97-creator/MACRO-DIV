@@ -171,6 +171,7 @@ def main() -> None:
             "MACRODIV",
             url=window_url("ui/index.html"),
             width=1440, height=960, min_size=(1050, 700),
+            maximized=True,
             js_api=api,
         )
 
