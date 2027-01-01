@@ -106,6 +106,13 @@ class _LicenseActivator:
             pass
         window = None
         try:
+            # The activador is the validation screen: once the license is
+            # valid the window that opens IS the unlocked app, so the
+            # license-only flag is cleared and the app never asks again.
+            try:
+                self.api.set_license_only_window(False)
+            except Exception:
+                pass
             window = self._main_window or self.main_window_factory()
             self._main_window = window
         except Exception as exc:

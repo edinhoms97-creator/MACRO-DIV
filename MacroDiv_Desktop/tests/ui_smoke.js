@@ -40,6 +40,8 @@ elements['pub-post-mode'].value = 'common';
 elements['conn-mode'].value = 'attach';
 elements['toggle-include-attachments'].checked = true;
 elements['pref-include-media'].checked = true;
+// index.html ships the license modal hidden; mirror that in the DOM fake.
+elements['support-popup'].hidden = true;
 
 const document = {
   getElementById: id => elements[id] || null,
@@ -120,9 +122,14 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   }
   if (typeof context.MacroDivUI.screens.logs.downloadLog !== 'undefined') throw Error('log download handler still exposed');
   if (typeof context.MacroDivUI.screens.logs.exportReport !== 'function') throw Error('queue report export was removed');
-  // License modal opens at startup only when the local license.dat is missing.
-  if (elements['support-popup'].hidden !== false) throw Error('license modal was not shown without a local license');
+  // The app window loads unlocked: the single validation screen is the
+  // standalone activador opened before the app starts (main.py gate).
+  if (elements['support-popup'].hidden !== true) throw Error('the app window must not ask for validation on load');
+  // The modal still renders the current license when opened explicitly.
+  context.MacroDivUI.screens.settings.showSupportPopup();
+  if (elements['support-popup'].hidden !== false) throw Error('license modal did not open when requested');
   if (!elements['license-status-text'].textContent.includes('Nenhuma licença')) throw Error('license status line missing');
+  elements['support-popup'].hidden = true;
   context.MacroDivUI.state.draftMedia = { photos: [{ id: 'preview-test', name: 'foto.png', kind: 'image' }], video: null };
   context.MacroDivUI.screens.publish.updatePreview();
   await new Promise(resolve => setImmediate(resolve));
@@ -149,8 +156,9 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   if (!/\d{4}-\d{2}-\d{2}/.test(elements['license-data-expires'].textContent)) throw Error('license expiry field missing');
   if (context.MacroDivUI.state.license.plan_code !== 'M1') throw Error('license state missing plan');
   if (!calls.licenseKeys.some(key => key.startsWith('was-'))) throw Error('WAS- key was not sent for validation');
-  // Reopen to test the "already licensed" flow: the modal is hidden by activateLicense.
+  // Activation closes the modal and the app stays unlocked (no second validation).
   if (elements['support-popup'].hidden !== true) throw Error('activation did not close the modal');
+  if (calls.openedMain !== 0) throw Error('activation inside the app must not reopen the window');
   if (!context.MacroDivUI.screens.marketplace || typeof context.MacroDivUI.screens.marketplace.start !== 'function') throw Error('Marketplace screen missing');
   context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/123/']);
   context.MacroDivUI.state.groupSelectionTouched = true;

@@ -227,6 +227,19 @@ class LicenseGateTests(unittest.TestCase):
         self.assertEqual(main_calls, [])
         self.assertFalse(created[0].destroyed)
 
+    def test_activation_clears_the_license_only_flag_before_opening_the_app(self):
+        """Validated in the activador -> the window that opens is the unlocked app."""
+        fake, api, gate, created, main_calls = self.run_gate(
+            {'ok': True, 'valid': False, 'reason': 'license_file_missing'}, Path('.'))
+        self.assertTrue(api.license_only)
+        api.get_license_status = lambda: {'ok': True, 'valid': True, 'plan_code': 'M1'}
+        result = gate.open_main_after_activation()
+        self.assertTrue(result['ok'], result)
+        # Flag cleared so the app window loads unlocked and never asks again.
+        self.assertFalse(api.license_only)
+        self.assertEqual(len(main_calls), 1)
+        self.assertTrue(created[0].destroyed)
+
     def test_cancel_closes_the_activator_and_never_shows_the_app(self):
         fake, api, gate, created, main_calls = self.run_gate(
             {'ok': True, 'valid': False, 'reason': 'license_expired'}, Path('.'))

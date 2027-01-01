@@ -100,17 +100,14 @@
       return;
     }
     await refresh(!loaded);
-    // A licenca local e lida PRIMEIRO: o modal de ativacao so abre quando o
-    // arquivo license.dat nao existe, esta invalido ou expirou.
+    // A validacao acontece UMA vez, no ativador aberto antes do app (main.py).
+    // Com licenca valida o app carrega desbloqueado e nao pede nova validacao.
     let license = state.license;
     if (!license || !license.valid) {
       try {
         license = unwrap(await invoke('get_license_status'));
         state.license = license;
       } catch (_) { license = state.license; }
-    }
-    if (!license || !license.valid) {
-      UI.screens.settings.showSupportPopup();
     }
     setInterval(() => refresh(false), 2500);
   }

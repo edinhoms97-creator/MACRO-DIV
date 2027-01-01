@@ -144,6 +144,11 @@ class RuntimeContractTests(unittest.TestCase):
         settings = (ROOT / 'ui' / 'screens' / 'settings.js').read_text(encoding='utf-8')
         self.assertIn('activateLicense', settings)
         self.assertIn("on('btn-activate-license', 'click', activateLicense)", settings)
+        app_js = (ROOT / 'ui' / 'app.js').read_text(encoding='utf-8')
+        # Single validation screen: the activador (main.py). The app window
+        # never re-opens the license modal on its own at boot.
+        self.assertNotIn('showSupportPopup();\n    }', app_js)
+        self.assertEqual(app_js.count('showSupportPopup('), 1)
         self.assertNotIn('link.mercadopago.com.br', settings)
         desktop = (ROOT / 'macrodiv' / 'desktop.py').read_text(encoding='utf-8')
         self.assertIn('def activate_license', desktop)
