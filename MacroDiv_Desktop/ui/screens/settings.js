@@ -6,7 +6,7 @@
   const refresh = (...args) => UI.refresh(...args);
   const on = (id, event, fn) => { const element = $(id); if (element) element.addEventListener(event, fn); };
   // Pagamento 100% fora do app: o botao apenas abre o WhatsApp de atendimento.
-  const WA_URL = 'https://wa.link/30o4eg';
+  const WA_URL = 'https://wa.link/oreg15';
 
   async function saveSettings() {
     try {

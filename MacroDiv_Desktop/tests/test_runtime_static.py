@@ -137,7 +137,7 @@ class RuntimeContractTests(unittest.TestCase):
         popup = html.split('id="support-popup"', 1)[1].split('<!-- Modal de Detalhes', 1)[0]
         self.assertIn('MCR-', popup)
         self.assertIn('assets/suporte-whatsapp.png', popup)
-        self.assertIn('wa.link/30o4eg', popup)
+        self.assertIn('wa.link/oreg15', popup)
         self.assertNotIn('chave PIX', popup)
         self.assertNotIn('PIX', popup)
         self.assertNotIn('btn-copy-pix-popup', popup)
