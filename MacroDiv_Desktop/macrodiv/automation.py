@@ -551,10 +551,32 @@ class Publisher:
         except (AttributeError, TypeError):
             # Without an explicit policy, do not risk reloading a reused draft.
             state["allow_reload"] = False
-        return self._execute_page(page, item, state, cancel_event)
+        state["close_tab_after_result"] = True
+        state["_current_service"] = service
+        try:
+            return self._execute_page(page, item, state, cancel_event)
+        finally:
+            # One tab per advertisement: after success or failure the last tab
+            # opened for this group is closed and confirmed before the next
+            # group is allowed to open its own tab.
+            self._close_group_tab(service, page, item, state)
 
     def _execute_page(self, page, item: dict[str, Any], state: dict[str, Any], cancel_event) -> dict[str, Any]:
         """Run the already selected page through the active-dialog barrier."""
+        if not state.get("close_tab_after_result"):
+            # Direct pages (publish_on_page / standalone sale flows) keep their
+            # own tab lifecycle; only the queue loop closes its tab here.
+            return self._execute_page_body(page, item, state, cancel_event)
+        try:
+            return self._execute_page_body(page, item, state, cancel_event)
+        finally:
+            # ``page`` also plays the role of the tab container in fake/adapted
+            # pages; the helper only needs an object with close()/is_closed().
+            self._close_group_tab(page, state.get("_current_page") or page, item, state)
+
+    def _execute_page_body(self, page, item: dict[str, Any], state: dict[str, Any], cancel_event) -> dict[str, Any]:
+        """Open the composer/classifieds surface and publish on the page."""
+        state["_current_page"] = page
         mode = normalize_mode(item.get("mode", "common"))
         destination = item.get("group_url") or ("https://www.facebook.com/marketplace/create/item/" if mode == "marketplace" else "")
         if mode == "marketplace":
@@ -674,6 +696,85 @@ class Publisher:
                 stable_token = None
             self._wait(page, 250)
         return None
+
+    def _close_group_tab(self, context: Any, page: Any, item: dict[str, Any], state: dict[str, Any]) -> bool:
+        """Close and confirm the last tab opened for this group.
+
+        Called from ``try/finally`` blocks so an exception can never leave an
+        orphan tab behind.  The closed state is polled and the control map in
+        ``BrowserService`` is cleared, so the next group starts from a clean
+        slate instead of reusing or accumulating tabs.
+        """
+        if isinstance(state, dict) and state.get("_tab_closed"):
+            # Already closed by the inner finally; never close twice.
+            return True
+        service = state.get("_current_service") if isinstance(state, dict) else None
+        if page is None:
+            page = state.get("_current_page") if isinstance(state, dict) else None
+        if page is None:
+            return False
+        if isinstance(state, dict):
+            state["_tab_closed"] = True
+        closed = False
+        try:
+            checker = getattr(page, "is_closed", None)
+            already = bool(checker()) if callable(checker) else False
+        except Exception:
+            already = False
+        if already:
+            closed = True
+        else:
+            try:
+                page.close()
+            except Exception as exc:
+                if self.log:
+                    try:
+                        self.log.record(
+                            item.get("submission_id"), "aba", reason="group_tab_close_failed",
+                            grupo_url=item.get("group_url") or item.get("url"),
+                            detail=str(exc)[:200],
+                        )
+                    except Exception:
+                        pass
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                try:
+                    checker = getattr(page, "is_closed", None)
+                    if callable(checker) and checker():
+                        closed = True
+                        break
+                except Exception:
+                    closed = True
+                    break
+                try:
+                    self._wait(page, 150)
+                except Exception:
+                    time.sleep(0.15)
+            if not closed:
+                try:
+                    checker = getattr(page, "is_closed", None)
+                    closed = bool(checker()) if callable(checker) else False
+                except Exception:
+                    closed = False
+        # Forget the closed page in the browser service control map.
+        try:
+            controlled = getattr(service, "_controlled", None)
+            if isinstance(controlled, dict):
+                for key, value in list(controlled.items()):
+                    if value is page:
+                        controlled.pop(key, None)
+        except Exception:
+            pass
+        if self.log:
+            try:
+                self.log.record(
+                    item.get("submission_id"), "aba",
+                    reason="group_tab_closed" if closed else "group_tab_close_unconfirmed",
+                    grupo_url=item.get("group_url") or item.get("url"),
+                )
+            except Exception:
+                pass
+        return closed
 
     def _record_discussion_log(self, item: dict[str, Any], reason: str, **extra: Any) -> None:
         """Record a discussion-tab event without raising or dropping the flow."""

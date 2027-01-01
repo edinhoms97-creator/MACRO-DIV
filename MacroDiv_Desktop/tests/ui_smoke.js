@@ -56,9 +56,18 @@ const fixture = {
   queue: { items: [], counts: { total: 0 } }, browser: { connected: false, operation: { message: 'ok' } },
   cookies: { count: 0 }, group_scan: { running: false, message: 'ok' },
 };
-const calls = { enqueued: [], started: 0, imported: 0 };
+const calls = { enqueued: [], started: 0, imported: 0, licenseKeys: [] };
 const api = {
-  get_boot_state: async () => ({ ok: true, settings: fixture.settings, draft: fixture.draft }),
+  get_boot_state: async () => ({ ok: true, settings: fixture.settings, draft: fixture.draft,
+    license: { valid: false, status: 'missing', reason: 'license_file_missing' } }),
+  get_license_status: async () => ({ ok: true, valid: false, status: 'missing', reason: 'license_file_missing' }),
+  activate_license: async key => {
+    calls.licenseKeys.push(key);
+    if (String(key || '').toUpperCase().startsWith('MCR-')) {
+      return { ok: true, valid: true, status: 'ativa', plan_code: 'M1', expires_at: '2027-01-01T00:00:00+00:00' };
+    }
+    return { ok: false, valid: false, error: 'Chave inválida.' };
+  },
   get_state: async () => ({ ok: true, ...fixture }),
   import_messages: async () => {
     calls.imported += 1;
@@ -108,7 +117,9 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   }
   if (typeof context.MacroDivUI.screens.logs.downloadLog !== 'undefined') throw Error('log download handler still exposed');
   if (typeof context.MacroDivUI.screens.logs.exportReport !== 'function') throw Error('queue report export was removed');
-  if (elements['support-popup'].hidden !== false) throw Error('initial support popup was not shown');
+  // License modal opens at startup only when the local license.dat is missing.
+  if (elements['support-popup'].hidden !== false) throw Error('license modal was not shown without a local license');
+  if (!elements['license-status-text'].textContent.includes('Nenhuma licença')) throw Error('license status line missing');
   context.MacroDivUI.state.draftMedia = { photos: [{ id: 'preview-test', name: 'foto.png', kind: 'image' }], video: null };
   context.MacroDivUI.screens.publish.updatePreview();
   await new Promise(resolve => setImmediate(resolve));
@@ -117,10 +128,21 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   context.MacroDivUI.screens.publish.removeMedia('photo', 0);
   if (context.MacroDivUI.state.draftMedia.photos.length !== 0) throw Error('attachment removal did not clear the draft photo');
   await context.MacroDivUI.screens.settings.openSupportFromPopup();
-  if (!elements['mp-popup-feedback'].textContent.includes('Mercado Pago')) throw Error('Mercado Pago popup action missing');
+  if (!elements['mp-popup-feedback'].textContent.includes('WhatsApp')) throw Error('WhatsApp support action missing');
+  // Payment is 100% outside the app: no PIX copy inside the client.
   await context.MacroDivUI.screens.settings.copyPixKey();
-  if (context.copiedText !== '11913028882') throw Error('PIX copy action was not preserved');
-  if (!elements['pix-copy-feedback'].textContent.includes('11913028882')) throw Error('PIX feedback missing');
+  if (context.copiedText !== undefined) throw Error('the app must not copy a PIX key anymore');
+  elements['license-key-input'].value = 'was-1111-2222';
+  let badLicense = await context.MacroDivUI.screens.settings.activateLicense();
+  if (!badLicense || badLicense.valid) throw Error('WAS- key must be rejected');
+  if (!elements['license-feedback'].textContent.includes('inválida')) throw Error('rejected key feedback missing');
+  elements['license-key-input'].value = 'mcr-m1-teste-local-0001';
+  let okLicense = await context.MacroDivUI.screens.settings.activateLicense();
+  if (!okLicense || !okLicense.valid) throw Error('MCR- key must activate');
+  if (context.MacroDivUI.state.license.plan_code !== 'M1') throw Error('license state missing plan');
+  if (!calls.licenseKeys.some(key => key.startsWith('was-'))) throw Error('WAS- key was not sent for validation');
+  // Reopen to test the "already licensed" flow: the modal is hidden by activateLicense.
+  if (elements['support-popup'].hidden !== true) throw Error('activation did not close the modal');
   if (!context.MacroDivUI.screens.marketplace || typeof context.MacroDivUI.screens.marketplace.start !== 'function') throw Error('Marketplace screen missing');
   context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/123/']);
   context.MacroDivUI.state.groupSelectionTouched = true;

@@ -845,22 +845,22 @@
               </div>
             </div>
 
-            <!-- Card: Apoie o projeto -->
+            <!-- Card: Suporte (pagamento é 100% fora do app) -->
             <div class="card" id="card-support-project">
               <div class="card-header">
-                <h2 class="card-title">Apoie o projeto</h2>
-                <p class="card-subtitle">Contribua para manter as atualizações e melhorias contínuas do sistema</p>
+                <h2 class="card-title">Suporte e ativação</h2>
+                <p class="card-subtitle">A compra e a renovação são feitas fora do aplicativo (WhatsApp). O app não processa pagamentos.</p>
               </div>
 
               <div class="pix-box">
-                <div class="qr-wrapper" aria-label="QR Code de apoio ao projeto">
-                  <img src="assets/mercadopago-sistemsmart.png" alt="QR Code para contribuir pelo Mercado Pago" class="pix-qr" data-mp-url="https://link.mercadopago.com.br/sistemsmart" />
+                <div class="qr-wrapper" aria-label="QR Code do WhatsApp de atendimento">
+                  <img src="assets/suporte-whatsapp.png" alt="QR Code do WhatsApp de atendimento" class="pix-qr" data-wa-url="https://wa.me/5511913028882" />
                 </div>
 
                 <div class="pix-details">
-                  <p class="helper-text">Use o QR Code ou o botão para abrir o link de apoio do projeto.</p>
+                  <p class="helper-text">Fale com o atendimento pelo WhatsApp para comprar ou renovar sua chave MCR-.</p>
                   <div class="pix-actions">
-                    <button type="button" id="btn-open-mp" class="btn btn--primary btn--sm">Abrir Mercado Pago</button>
+                    <button type="button" id="btn-open-mp" class="btn btn--primary btn--sm" data-wa-url="https://wa.me/5511913028882">Abrir WhatsApp</button>
                   </div>
                 </div>
               </div>
@@ -883,26 +883,27 @@
     </div>
   </div>
 
-  <!-- Pop-up inicial de apoio -->
+  <!-- Modal de ativação / bloqueio de licença (chaves MCR-, sem pagamento no app) -->
   <div id="support-popup" class="modal-backdrop support-popup-backdrop" hidden>
     <div class="modal support-popup" role="dialog" aria-modal="true" aria-labelledby="support-popup-title">
-      <div class="support-popup-content">
-        <h2 id="support-popup-title" class="support-popup-title">Apoie o MACRODIV</h2>
+      <div class="support-popup-content" style="background: #1e1f22; color: #f2f3f5; border: 1px solid #3a3b3f; border-radius: 10px;">
+        <h2 id="support-popup-title" class="support-popup-title" style="color: #ff8a1f;">Ativar licença MACRODIV</h2>
+        <p id="license-status-text" class="support-popup-message" style="background: #232428; color: #e8e9eb; border: 1px solid #3a3b3f; border-radius: 8px; padding: 8px 10px;">Verificando licença…</p>
         <div class="support-popup-qr-wrapper">
           <div class="support-popup-qr-item">
-            <img id="support-popup-qr" src="assets/mercadopago-sistemsmart.png" alt="QR Code para contribuir pelo Mercado Pago" class="support-popup-qr" data-mp-url="https://link.mercadopago.com.br/sistemsmart" />
-            <span class="support-popup-qr-label">Mercado Pago</span>
+            <img id="support-popup-qr" src="assets/suporte-whatsapp.png" alt="QR Code do WhatsApp de atendimento" class="support-popup-qr" data-wa-url="https://wa.me/5511913028882" />
+            <span class="support-popup-qr-label" style="color: #b9bbbe;">WhatsApp de atendimento</span>
           </div>
         </div>
-        <p id="support-popup-message" class="support-popup-message">Se este aplicativo te ajuda no dia a dia das divulgações, aponte a câmera para o QR Code do Mercado Pago ou use o botão abaixo para contribuir. Você também pode copiar a chave PIX. Os valores arrecadados ajudam nas melhorias e nas atualizações do aplicativo.</p>
-        <span class="support-popup-key">11913028882</span>
+        <p id="support-popup-message" class="support-popup-message" style="background: #232428; color: #e8e9eb; border: 1px solid #3a3b3f; border-radius: 8px; padding: 8px 10px;">A compra da chave é feita fora do app pelo WhatsApp. Digite sua chave MCR- (MCR-T7-, MCR-M1-, MCR-M3-, MCR-M6- ou MCR-M12-) para ativar.</p>
+        <input type="text" id="license-key-input" class="input" autocomplete="off" spellcheck="false" placeholder="MCR-M1-XXXX-XXXX-XXXX" aria-label="Chave de licença MCR-" style="width: 100%; background: #232428; color: #f2f3f5; border: 1px solid #3a3b3f; border-radius: 8px; padding: 9px 10px; margin: 6px 0;" />
         <div class="support-popup-actions">
-          <button type="button" id="btn-copy-pix-popup" class="btn support-popup-copy support-popup-copy--pix">Copiar chave PIX</button>
-          <button type="button" id="btn-open-mp-popup" class="btn support-popup-copy support-popup-copy--mp" data-mp-url="https://link.mercadopago.com.br/sistemsmart">Abrir Mercado Pago</button>
-          <button type="button" id="btn-support-continue" class="support-popup-continue">Continuar</button>
+          <button type="button" id="btn-activate-license" class="btn btn--primary support-popup-copy" style="background: #ff8a1f; color: #17181a; border: none; font-weight: 700;">Ativar chave</button>
+          <button type="button" id="btn-open-mp-popup" class="btn support-popup-copy support-popup-copy--mp" data-wa-url="https://wa.me/5511913028882" style="background: #2b2c30; color: #f2f3f5; border: 1px solid #3a3b3f;">WhatsApp de atendimento</button>
+          <button type="button" id="btn-support-continue" class="support-popup-continue" style="color: #b9bbbe;">Continuar</button>
         </div>
-        <span id="pix-copy-feedback" class="support-popup-feedback" role="status" aria-live="polite"></span>
-        <span id="mp-popup-feedback" class="support-popup-feedback" role="status" aria-live="polite"></span>
+        <span id="license-feedback" class="support-popup-feedback" role="status" aria-live="polite" style="color: #ffb066;"></span>
+        <span id="mp-popup-feedback" class="support-popup-feedback" role="status" aria-live="polite" style="color: #ffb066;"></span>
       </div>
     </div>
   </div>

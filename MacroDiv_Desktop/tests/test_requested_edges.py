@@ -89,6 +89,9 @@ class RequestedEdgeTests(unittest.TestCase):
     def test_legacy_variation_message_is_accepted_by_enqueue(self):
         with tempfile.TemporaryDirectory() as directory:
             api = DesktopAPI(data_dir=directory, defer_startup=True)
+            from macrodiv.licensing import LicenseManager
+            api.license = LicenseManager(Path(directory) / "license")
+            self.assertTrue(api.activate_license("MCR-M1-TESTE-CHAVE-LOCAL").get("valid"))
             result = api.enqueue({
                 'group_urls': ['https://www.facebook.com/groups/123/'],
                 'variations': [{'message': 'Mensagem legada'}],

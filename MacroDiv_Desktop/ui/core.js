@@ -12,6 +12,7 @@
     groupScan: null, filtersApplied: false, activeMessage: 0,
     marketplaceDraft: null, marketplaceOperation: null, marketplaceDirty: false, legacySaleDraft: false,
     rotationMode: 'sequential', contentType: 'texto', firstMessageText: '',
+    license: null,
   };
   const timers = { save: null, settingsSave: null, toast: null, city: null };
   const titles = {

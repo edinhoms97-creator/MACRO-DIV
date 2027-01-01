@@ -42,7 +42,7 @@ class RuntimeContractTests(unittest.TestCase):
         self.assertIn('<link rel="stylesheet" href="compat.css" />', html)
         self.assertEqual(
             {path.name for path in (ROOT / 'ui' / 'assets').iterdir() if path.is_file()},
-            {'Macro.jpg', 'app-icon.ico', 'icon-16.png', 'icon-32.png', 'icon-48.png', 'icon-128.png', 'pix-doacao.png', 'pix-11913028882.png', 'mercadopago-sistemsmart.png'},
+            {'Macro.jpg', 'app-icon.ico', 'icon-16.png', 'icon-32.png', 'icon-48.png', 'icon-128.png', 'pix-doacao.png', 'pix-11913028882.png', 'suporte-whatsapp.png'},
         )
         self.assertEqual(
             hashlib.sha256((ROOT / 'ui' / 'assets' / 'Macro.jpg').read_bytes()).hexdigest(),
@@ -99,29 +99,34 @@ class RuntimeContractTests(unittest.TestCase):
 
     def test_support_popup_and_preview_action_layout_are_present(self):
         html = (ROOT / 'ui' / 'index.html').read_text(encoding='utf-8')
-        message = 'Se este aplicativo te ajuda no dia a dia das divulgações, aponte a câmera para o QR Code do Mercado Pago ou use o botão abaixo para contribuir. Você também pode copiar a chave PIX. Os valores arrecadados ajudam nas melhorias e nas atualizações do aplicativo.'
-        self.assertIn(message, html)
-        self.assertTrue(message.startswith('Se '))
-        self.assertIn('. Você também', message)
-        self.assertIn('. Os valores', message)
+        # Payment is 100% outside the app: no QR/PIX/Mercado Pago inside.
+        for forbidden in ('mercadopago', 'pix-11913028882', 'btn-copy-pix', 'Copiar chave PIX', 'Mercado Pago'):
+            self.assertNotIn(forbidden, html)
         for element_id in (
-            'support-popup', 'support-popup-qr',
-            'btn-copy-pix-popup', 'pix-copy-feedback', 'btn-open-mp-popup',
-            'mp-popup-feedback', 'btn-support-continue',
+            'support-popup', 'support-popup-qr', 'license-key-input',
+            'btn-activate-license', 'license-feedback', 'license-status-text',
+            'mp-popup-feedback', 'btn-support-continue', 'btn-open-mp-popup',
         ):
             self.assertIn(f'id="{element_id}"', html)
         popup = html.split('id="support-popup"', 1)[1].split('<!-- Modal de Detalhes', 1)[0]
-        self.assertEqual(popup.count('<img '), 1)
-        self.assertNotIn('support-popup-pix-qr', popup)
-        self.assertNotIn('assets/pix-11913028882.png', popup)
-        self.assertIn('src="assets/mercadopago-sistemsmart.png"', popup)
-        self.assertIn('support-popup-copy--pix', popup)
-        self.assertIn('support-popup-copy--mp', popup)
-        self.assertIn('11913028882', popup)
-        self.assertIn('data-mp-url="https://link.mercadopago.com.br/sistemsmart"', popup)
+        self.assertIn('MCR-', popup)
+        self.assertIn('assets/suporte-whatsapp.png', popup)
+        self.assertIn('wa.me/5511913028882', popup)
+        self.assertNotIn('chave PIX', popup)
+        self.assertNotIn('PIX', popup)
+        self.assertNotIn('btn-copy-pix-popup', popup)
         settings = (ROOT / 'ui' / 'screens' / 'settings.js').read_text(encoding='utf-8')
-        self.assertIn('copyPixKey', settings)
-        self.assertIn("on('btn-copy-pix-popup', 'click', copyPixKey)", settings)
+        self.assertIn('activateLicense', settings)
+        self.assertIn("on('btn-activate-license', 'click', activateLicense)", settings)
+        self.assertNotIn('link.mercadopago.com.br', settings)
+        desktop = (ROOT / 'macrodiv' / 'desktop.py').read_text(encoding='utf-8')
+        self.assertIn('def activate_license', desktop)
+        self.assertIn('def get_license_status', desktop)
+        self.assertNotIn('LICENSE_ADMIN_TOKEN', desktop)
+        licensing = (ROOT / 'macrodiv' / 'licensing.py').read_text(encoding='utf-8')
+        self.assertIn('MCR-T7-', licensing)
+        self.assertIn('license.dat', licensing)
+        self.assertNotIn('LICENSE_ADMIN_TOKEN', licensing)
         footer = re.search(r'<div class="fb-preview-footer".*?</div>', html, re.S)
         self.assertIsNotNone(footer)
         for label in ('Curtir', 'Comentar', 'Compartilhar'):

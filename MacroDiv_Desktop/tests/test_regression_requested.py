@@ -20,6 +20,8 @@ class RequestedRegressionTests(unittest.TestCase):
         self.assertEqual(DEFAULT_PROFILE_DIR, r"C:\Users\PC Dell\Downloads\DIV")
         with tempfile.TemporaryDirectory() as directory:
             api = DesktopAPI(data_dir=directory, defer_startup=True)
+            self.assertEqual(str(api.license.path), str(Path(directory) / "license" / "license.dat"))
+            self.assertEqual(api.get_license_status()['reason'], 'license_file_missing')
             api.repository.set('settings.json', {**api.repository.get('settings.json'), 'profile_dir': ''})
             self.assertEqual(api.get_boot_state()['settings']['profile_dir'], DEFAULT_PROFILE_DIR)
             api.close()
@@ -69,6 +71,9 @@ class RequestedRegressionTests(unittest.TestCase):
     def test_pause_resume_stop_and_selective_clear(self):
         with tempfile.TemporaryDirectory() as directory:
             api = DesktopAPI(data_dir=directory, defer_startup=True)
+            from macrodiv.licensing import LicenseManager
+            api.license = LicenseManager(Path(directory) / "license")
+            self.assertTrue(api.activate_license("MCR-M1-TESTE-CHAVE-LOCAL").get("valid"))
             api.browser = None
             entry = {"group_url": "https://www.facebook.com/groups/1/", "message": "Teste"}
             self.assertTrue(api.enqueue({"entries": [entry], "delay_min": 5, "delay_max": 5})["ok"])

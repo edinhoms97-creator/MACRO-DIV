@@ -50,6 +50,14 @@ class UnsupportedGroupPage:
 
 
 class MarketplaceFlowTests(unittest.TestCase):
+    @staticmethod
+    def _activate_test_license(api, directory):
+        from pathlib import Path as _Path
+        from macrodiv.licensing import LicenseManager
+        api.license = LicenseManager(_Path(directory) / "license")
+        result = api.activate_license("MCR-M1-TESTE-CHAVE-LOCAL")
+        assert result.get("valid"), result
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -321,6 +329,7 @@ class MarketplaceFlowTests(unittest.TestCase):
     def test_common_queue_and_draft_reject_sale_modes(self):
         with tempfile.TemporaryDirectory() as directory:
             api = DesktopAPI(data_dir=directory, asset_dir=ROOT, defer_startup=True)
+            self._activate_test_license(api, directory)
             try:
                 before = api.repository.get("draft.json")
                 draft = api.save_draft({"mode": "marketplace", "message": "Não misto"})
@@ -343,6 +352,7 @@ class MarketplaceFlowTests(unittest.TestCase):
     def test_common_group_queue_ignores_residual_sale_draft(self):
         with tempfile.TemporaryDirectory() as directory:
             api = DesktopAPI(data_dir=directory, asset_dir=ROOT, defer_startup=True)
+            self._activate_test_license(api, directory)
             try:
                 draft = api.repository.get("draft.json")
                 draft.update({

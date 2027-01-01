@@ -15,6 +15,7 @@ from .automation import Publisher
 from .browser import BrowserService
 from .cookies import cookie_metadata, cookie_summary, normalize_cookies, playwright_cookies
 from .groups import GroupManager, filter_groups, normalize_group_criteria
+from .licensing import LicenseManager
 from .logs import LogManager
 from .marketplace_flows import MarketplaceFlowRunner, item_from_payload
 from .media import MediaManager
@@ -43,6 +44,8 @@ class DesktopAPI:
         self._asset_dir = Path(asset_dir) if asset_dir else Path(__file__).resolve().parent.parent
         self.repository = LocalRepository(self.paths)
         self.logs = LogManager(self.paths.logs_dir)
+        license_dir = None if data_dir is None else (Path(self.paths.data_dir) / "license")
+        self.license = LicenseManager(license_dir)
         self.media = MediaManager(self.paths)
         self.publisher = Publisher(self.logs, self.media)
         self.browser: BrowserService | None = None
@@ -61,7 +64,7 @@ class DesktopAPI:
         # pywebview recursively introspects public js_api attributes. Keep only
         # the explicit DesktopAPI methods exposed; never traverse Path or the
         # internal browser/queue/repository object graphs.
-        for manager in (self.paths, self.repository, self.logs, self.media, self.publisher, self.queue, self.groups):
+        for manager in (self.paths, self.repository, self.logs, self.media, self.publisher, self.queue, self.groups, self.license):
             manager._serializable = False
         self._browser_operation: dict[str, Any] = {"running": False, "message": "Não conectado", "error": None}
         self._operation_thread: threading.Thread | None = None
@@ -159,6 +162,7 @@ class DesktopAPI:
                 "ok": True, "settings": self._get_settings(),
                 "draft": copy_draft(self.repository.get("draft.json")),
                 "marketplace_draft": copy_draft(self.repository.get("marketplace.json")),
+                "license": self._license_status(),
             }
         except Exception as exc:
             return self._error(exc)
@@ -536,6 +540,7 @@ class DesktopAPI:
     def start_marketplace_flow(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Start a dedicated sale operation on the Playwright worker thread."""
         try:
+            self._require_license()
             prepared = self._prepare_marketplace_operation(payload)
             with self._marketplace_lock:
                 if self._marketplace_thread and self._marketplace_thread.is_alive():
@@ -1009,6 +1014,7 @@ class DesktopAPI:
                     default_urls=draft.get("selected_group_urls", []),
                     default_variations=draft.get("variations", []),
                 )
+            self._require_license()
             state = self.queue.enqueue(
                 entries, payload.get("delay_min", 45), payload.get("delay_max", 105),
                 replace=bool(payload.get("replace", False)),
@@ -1019,6 +1025,7 @@ class DesktopAPI:
 
     def start_queue(self) -> dict[str, Any]:
         try:
+            self._require_license()
             current = self.queue.get_state(recover=False)
             legacy_sale = [
                 item for item in current.get("items", [])
@@ -1433,6 +1440,67 @@ class DesktopAPI:
         try:
             self.logs.open_folder()
             return {"ok": True, "path": str(self.logs.directory)}
+        except Exception as exc:
+            return self._error(exc)
+
+    # ----- license (MCR-, local-first; no payment inside the app) ----------
+    def _license_status(self) -> dict[str, Any]:
+        try:
+            return self.license.status()
+        except Exception as exc:
+            return {"valid": False, "status": "invalida", "reason": "license_read_error",
+                    "error": str(exc), "produto": "macrodiv", "path": ""}
+
+    def _require_license(self) -> None:
+        info = self._license_status()
+        if not info.get("valid"):
+            raise RuntimeError(
+                "Ative uma licença MCR- válida antes de iniciar publicações "
+                f"({info.get('reason') or info.get('status') or 'licença inválida'})."
+            )
+
+    def get_license_status(self) -> dict[str, Any]:
+        try:
+            info = self._license_status()
+            info.setdefault("ok", True)
+            info["path"] = self.license.last_diagnostic_path()
+            return info
+        except Exception as exc:
+            return self._error(exc)
+
+    def activate_license(self, key: str) -> dict[str, Any]:
+        try:
+            result = self.license.activate(key)
+            try:
+                self.logs.record(
+                    "license", "ativacao", reason="license_" + str(result.get("status") or ""),
+                    produto=result.get("produto"), plan_code=result.get("plan_code"),
+                    path=self.license.last_diagnostic_path(),
+                    ok=bool(result.get("valid")),
+                )
+            except Exception:
+                pass
+            result["path"] = self.license.last_diagnostic_path()
+            return result
+        except Exception as exc:
+            return self._error(exc)
+
+    def refresh_license(self) -> dict[str, Any]:
+        try:
+            info = self.license.refresh()
+            info.setdefault("ok", True)
+            info["path"] = self.license.last_diagnostic_path()
+            return info
+        except Exception as exc:
+            return self._error(exc)
+
+    def clear_license(self) -> dict[str, Any]:
+        """Remove the local license file so another key can be tested."""
+        try:
+            removed = self.license.delete_local()
+            info = self._license_status()
+            info.update({"ok": True, "removed": removed, "path": self.license.last_diagnostic_path()})
+            return info
         except Exception as exc:
             return self._error(exc)
 

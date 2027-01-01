@@ -5,8 +5,8 @@
   const { state, $, invoke, unwrap, escapeHtml, formatDate, status, toast } = UI;
   const refresh = (...args) => UI.refresh(...args);
   const on = (id, event, fn) => { const element = $(id); if (element) element.addEventListener(event, fn); };
-  const MP_URL = 'https://link.mercadopago.com.br/sistemsmart';
-  const PIX_KEY = '11913028882';
+  // Pagamento 100% fora do app: o botao apenas abre o WhatsApp de atendimento.
+  const WA_URL = 'https://wa.me/5511913028882';
 
   async function saveSettings() {
     try {
@@ -98,15 +98,54 @@
 
   async function copyCdp() { await UI.copyText($('cdp-command-block').textContent); }
   async function openSupport() {
-    const link = document.createElement('a'); link.href = MP_URL; link.target = '_blank'; link.rel = 'noopener';
+    const link = document.createElement('a'); link.href = WA_URL; link.target = '_blank'; link.rel = 'noopener';
     document.body.append(link); link.click(); link.remove();
     const feedback = $('mp-popup-feedback');
-    if (feedback) feedback.textContent = 'Abrindo o link do Mercado Pago.';
+    if (feedback) feedback.textContent = 'Abrindo o WhatsApp de atendimento.';
   }
 
   function showSupportPopup() {
     const popup = $('support-popup');
     if (popup) popup.hidden = false;
+    renderLicenseStatus();
+  }
+
+  function renderLicenseStatus(info) {
+    const line = $('license-status-text');
+    if (!line) return;
+    const data = info || state.license || {};
+    if (data.valid) {
+      line.textContent = `Licença ${data.plan_code || ''} ativa até ${String(data.expires_at || '').slice(0, 10) || '-'}.`;
+    } else if (data.reason === 'license_file_missing' || !data.reason) {
+      line.textContent = 'Nenhuma licença encontrada neste computador.';
+    } else {
+      line.textContent = `Licença inválida (${data.reason || data.status || 'desconhecida'}).`;
+    }
+  }
+
+  async function activateLicense() {
+    const input = $('license-key-input');
+    const feedback = $('license-feedback');
+    const key = String(input?.value || '').trim();
+    if (!key) { if (feedback) feedback.textContent = 'Digite sua chave MCR-.'; return; }
+    if (feedback) feedback.textContent = 'Validando chave…';
+    try {
+      const result = await invoke('activate_license', key);
+      if (result && result.valid) {
+        state.license = result;
+        if (feedback) feedback.textContent = 'Licença ativada.';
+        renderLicenseStatus(result);
+        const popup = $('support-popup');
+        if (popup) popup.hidden = true;
+        toast('Licença ativada com sucesso.', 'success');
+        return result;
+      }
+      if (feedback) feedback.textContent = (result && (result.error || result.erro)) || 'Chave inválida.';
+      return result;
+    } catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      return null;
+    }
   }
 
   function closeSupportPopup() {
@@ -115,23 +154,10 @@
   }
 
   async function copyPixKey() {
-    const button = $('btn-copy-pix-popup'), feedback = $('pix-copy-feedback');
-    if (!button) return;
-    button.disabled = true;
-    button.textContent = 'Copiando…';
-    if (feedback) { feedback.textContent = ''; feedback.classList.remove('error'); }
-    try {
-      await UI.copyText(PIX_KEY);
-      button.textContent = 'PIX copiado ✓';
-      button.classList.add('is-copied');
-      if (feedback) feedback.textContent = `Chave PIX ${PIX_KEY} copiada.`;
-    } catch (_) {
-      button.textContent = 'Copiar chave PIX';
-      button.classList.remove('is-copied');
-      if (feedback) { feedback.textContent = 'Não foi possível copiar. Selecione a chave e copie manualmente.'; feedback.classList.add('error'); }
-    } finally {
-      button.disabled = false;
-    }
+    // O app nao exibe nem copia dados de pagamento: tudo e feito fora dele.
+    const feedback = $('license-feedback');
+    if (feedback) feedback.textContent = 'Pagamento e atendimento são feitos pelo WhatsApp, fora do aplicativo.';
+    return null;
   }
 
   function bind() {
@@ -139,7 +165,8 @@
     on('btn-save-cookies', 'click', () => saveCookiePayload(false)); on('btn-apply-cookies', 'click', () => saveCookiePayload(true));
     on('btn-refresh-cookies', 'click', refreshCookies); on('btn-save-prefs', 'click', saveSettings); on('btn-clear-temp', 'click', resetData);
     on('btn-copy-cdp', 'click', copyCdp); on('btn-open-mp', 'click', openSupport);
-    on('btn-copy-pix-popup', 'click', copyPixKey);
+    on('btn-activate-license', 'click', activateLicense);
+    on('license-key-input', 'keydown', event => { if (event.key === 'Enter') { event.preventDefault(); activateLicense(); } });
     on('btn-open-mp-popup', 'click', openSupport); on('btn-support-continue', 'click', closeSupportPopup);
     document.querySelectorAll('[data-pref-step]').forEach(button => button.addEventListener('click', () => {
       const input = document.getElementById(button.dataset.prefStep === 'min' ? 'range-min-interval' : 'range-max-interval'); if (!input) return;
@@ -152,5 +179,6 @@
     bind, saveSettings, resetData, readCookieFile, saveCookiePayload,
     refreshCookies, renderCookieSummary, cookieExpiration, copyCdp, openSupport,
     showSupportPopup, closeSupportPopup, copyPixKey, openSupportFromPopup: openSupport,
+    activateLicense, renderLicenseStatus,
   };
 })();
