@@ -89,9 +89,17 @@ const api = {
     calls.enqueued.push(payload);
     return { ok: true, queue: calls.enqueueQueue || fixture.queue };
   },
+  clear_queue: async () => {
+    calls.cleared = (calls.cleared || 0) + 1;
+    return { ok: true, queue: { items: [], counts: { total: 0 } } };
+  },
   discard_stale_queue: async keepUrls => {
     calls.discarded.push(keepUrls);
     return { ok: true, removed: 1, queue: fixture.queue };
+  },
+  save_draft: async payload => {
+    calls.savedDrafts = (calls.savedDrafts || []).concat([payload]);
+    return { ok: true, draft: { mode: payload.mode, message: payload.message, variations: payload.variations, listing: payload.listing, selected_group_urls: payload.selected_group_urls, updated_at: 'agora' } };
   },
   start_queue: async () => {
     calls.started += 1;
@@ -282,6 +290,22 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   if (calls.enqueued.length !== 2 || calls.started !== 1) throw Error('Adicionar à fila was blocked by the legacy sale flag');
   if (elements['toast'].textContent.includes('rascunho é de venda')) throw Error('Legacy sale toast blocked the common queue');
 
+  // Item 1: "Limpar fila" zeroes the selection, its counter and the queue.
+  context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/123/', 'https://www.facebook.com/groups/456/']);
+  context.MacroDivUI.state.draft = { mode: 'common', message: 'Mensagem', variations: [], selected_group_urls: ['https://www.facebook.com/groups/123/'], listing: {} };
+  context.MacroDivUI.state.queue = { items: [{ status: 'queued', group_url: 'https://www.facebook.com/groups/123/', mode: 'common' }], counts: { total: 1 } };
+  context.MacroDivUI.screens.publish.updateSelectedSummary();
+  if (!elements['selectedSummary'].textContent.startsWith('2 destino(s) selecionado(s)')) throw Error('Counter did not show the manual selection');
+  calls.discarded.length = 0;
+  await context.MacroDivUI.screens.publish.clearQueue();
+  if (context.MacroDivUI.state.selected.size !== 0) throw Error('Limpar fila kept the selected destinations');
+  if (elements['selectedSummary'].textContent !== 'Nenhum grupo selecionado') throw Error('Limpar fila kept the destination counter: ' + elements['selectedSummary'].textContent);
+  if (context.MacroDivUI.state.draft.selected_group_urls.length !== 0) throw Error('Limpar fila kept the saved destinations');
+  if (calls.discarded.length !== 1 || calls.discarded[0].length !== 0) throw Error('Limpar fila did not discard the pending rows');
+  if (elements['textarea-manual-links'].value !== '') throw Error('Limpar fila kept pasted links');
+  const clearedDrafts = (calls.savedDrafts || []).filter(payload => Array.isArray(payload.selected_group_urls) && payload.selected_group_urls.length === 0);
+  if (!clearedDrafts.length) throw Error('Limpar fila did not persist the empty destination list');
+
   // Edicao 1: "Meus grupos" expoe links copiaveis e copia os selecionados.
   if (!html.includes('id="btn-copy-selected-links"') || !html.includes('Copiar links selecionados')) throw Error('Copy selected links button is missing from the library');
   if (!html.includes('id="btn-copy-discovery-links"')) throw Error('Copy selected links button is missing from the search results');
@@ -296,9 +320,43 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   context.MacroDivUI.state.groups = [{ name: 'Grupo 1', url: 'https://www.facebook.com/groups/123/', type: 'discussion', members: 10, postableNow: true }];
   context.MacroDivUI.state.filtersApplied = false;
   context.MacroDivUI.screens.groups.render();
+  // Item 2: the "Ações" column is back to a plain "Abrir" link (no per-row
+  // "Copiar"); copying lives only in the toolbar button.
   const renderedGroupRow = elements['tbody-library'].children[0];
-  if (!renderedGroupRow || !renderedGroupRow.innerHTML.includes('https://www.facebook.com/groups/123/')) throw Error('Group link is not visible in the library row');
-  if (!renderedGroupRow.innerHTML.includes('data-copy-url="https://www.facebook.com/groups/123/"')) throw Error('Group row has no copy link action');
+  if (!renderedGroupRow || !renderedGroupRow.innerHTML.includes('>Abrir</a>')) throw Error('Group row lost the Abrir link');
+  if (renderedGroupRow.innerHTML.includes('data-copy-url')) throw Error('Group row still has the per-row Copiar action');
+  if (renderedGroupRow.innerHTML.includes('>Copiar<')) throw Error('Group row still renders a Copiar button');
+  // Item 3: "Limpar resultados salvos" is full width, like "Filtrar".
+  const compatCss = fs.readFileSync(path.join(root, 'compat.css'), 'utf8');
+  if (!compatCss.includes('#card-group-library #btn-clear-saved-results') || !compatCss.includes('flex: 1 1 100%')) throw Error('Limpar resultados salvos is not full width');
+  // Item 1: scanned library/search groups are never automatic destinations.
+  context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/123/']);
+  context.MacroDivUI.state.groups = [
+    { name: 'A', url: 'https://www.facebook.com/groups/111/', type: 'discussion' },
+    { name: 'B', url: 'https://www.facebook.com/groups/222/', type: 'discussion' },
+  ];
+  context.MacroDivUI.state.discovery = [{ name: 'C', url: 'https://www.facebook.com/groups/333/' }];
+  elements['dest-group-list'].value = 'all';
+  elements['textarea-manual-links'].value = 'https://www.facebook.com/groups/444/';
+  const onlyManual = context.MacroDivUI.screens.publish.selectedUrls();
+  if (JSON.stringify(onlyManual) !== JSON.stringify(['https://www.facebook.com/groups/123/', 'https://www.facebook.com/groups/444/'])) throw Error('Library groups leaked into the destinations: ' + JSON.stringify(onlyManual));
+  if (context.MacroDivUI.screens.publish.selectedUrls().includes('https://www.facebook.com/groups/111/')) throw Error('Scanned groups were auto-added to the queue');
+  elements['textarea-manual-links'].value = '';
+  elements['dest-group-list'].value = 'selected';
+  // Item 4: "Limpar tudo" wipes messages 1..6 and every attachment.
+  if (!html.includes('id="btn-clear-all-messages"') || !html.includes('>Limpar tudo<')) throw Error('Limpar tudo button is missing');
+  context.MacroDivUI.state.firstMessageText = 'Mensagem 1';
+  context.MacroDivUI.state.draftMedia = { photos: [{ id: 'p1', name: 'foto.png' }], video: { id: 'v1', name: 'video.mp4' } };
+  context.MacroDivUI.state.extraVariations = [
+    { id: 'v2', text: 'Mensagem 2', photos: [{ id: 'p2' }], video: null },
+    { id: 'v3', text: 'Mensagem 3', photos: [], video: null },
+  ];
+  elements['pub-message-text'].value = 'Mensagem 1';
+  context.MacroDivUI.screens.publish.clearAllMessages();
+  if (context.MacroDivUI.state.firstMessageText !== '' || elements['pub-message-text'].value !== '') throw Error('Limpar tudo kept the first message');
+  if (context.MacroDivUI.state.extraVariations.length !== 0) throw Error('Limpar tudo kept the extra messages');
+  if ((context.MacroDivUI.state.draftMedia.photos || []).length || context.MacroDivUI.state.draftMedia.video) throw Error('Limpar tudo kept the attachments');
+  if (elements['pub-file-input'].value !== '') throw Error('Limpar tudo kept the file input');
 
   // Edicao 2: a nova selecao substitui a fila anterior e nunca mistura modos.
   prepareCommonQueue();

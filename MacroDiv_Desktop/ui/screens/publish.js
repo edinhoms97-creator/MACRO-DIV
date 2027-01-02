@@ -135,6 +135,11 @@
     clearTimeout(timers.save);
     timers.save = setTimeout(persistDraft, 450);
   }
+  function cancelScheduledSave() {
+    clearTimeout(timers.save);
+    timers.save = null;
+    state.dirty = false;
+  }
   function validateManualUrls() {
     const lines = $('textarea-manual-links').value.split('\n').map(value => value.trim()).filter(Boolean);
     if (lines.some(value => !canonicalGroupUrl(value))) throw new Error('Há um link de grupo inválido. Use apenas URLs HTTPS diretas do Facebook.');
@@ -178,10 +183,10 @@
     };
   }
   function selectedUrls() {
+    // ONLY groups the user marked by hand or pasted as a link can ever be
+    // destinations. The scanned library/search results are never auto-added.
     const manual = $('textarea-manual-links').value.split('\n').map(value => value.trim()).filter(Boolean);
-    let urls = [...state.selected, ...manual];
-    const destinationMode = $('dest-group-list')?.value || 'selected';
-    if (destinationMode === 'all') urls.push(...state.groups.map(item => item.url), ...state.discovery.map(item => item.url));
+    const urls = [...state.selected, ...manual];
     return [...new Set(urls.map(canonicalGroupUrl).filter(Boolean))];
   }
   function updateSelectedSummary() {
@@ -214,6 +219,26 @@
     return true;
   }
 
+  async function persistClearedSelection() {
+    // Persist "no destinations" without re-validating the message text: the
+    // queue reset must never fail because of an unrelated draft warning.
+    try {
+      const current = state.draft || {};
+      const payload = {
+        mode: 'common',
+        message: current.message || state.firstMessageText || '',
+        variations: Array.isArray(current.variations) ? current.variations : variationsForSave(),
+        listing: current.listing || listingForSave(),
+        selected_group_urls: [],
+      };
+      const result = unwrap(await invoke('save_draft', payload));
+      state.draft = result.draft;
+      state.selected = new Set();
+      state.dirty = false;
+      return result;
+    } catch (_) { return null; }
+  }
+
   async function clearPendingQueueRows() {
     // No selection means no pending destination: rows from the previous
     // execution must not survive a selection reset.
@@ -228,6 +253,24 @@
     }
     if (index < 0) return toast('Use no máximo 6 mensagens no total.', 'error');
     showMessage(index); $('pub-message-text').focus?.();
+  }
+  function clearAllMessages() {
+    // Wipe every message slot (1 to 6) and all attachments of the publication.
+    cancelScheduledSave();
+    state.firstMessageText = '';
+    state.draftMedia = { photos: [], video: null };
+    state.extraVariations = [];
+    state.activeMessage = 0;
+    $('pub-message-text').value = '';
+    $('pub-file-input').value = '';
+    if ($('messageBundleStatus')) $('messageBundleStatus').textContent = '';
+    renderMediaPreview();
+    syncMessageTabs();
+    updatePreview();
+    state.dirty = true;
+    void persistDraft();
+    toast('Mensagens e anexos foram limpos.', 'success');
+    return true;
   }
   function renderVariations() { syncMessageTabs(); }
   function mediaLabel(media) {
@@ -524,9 +567,32 @@
   async function clearQueue() {
     try {
       const uncertain = (state.queue?.items || []).some(item => item.status === 'incerto' || item.status === 'running');
-      if (!window.confirm(uncertain ? 'Limpar toda a fila, incluindo resultados incertos? Eles podem representar um clique já acionado.' : 'Limpar a fila atual? Logs, cookies e configurações serão preservados.')) return;
+      if (!window.confirm(uncertain ? 'Limpar toda a fila, incluindo resultados incertos? Eles podem representar um clique já acionado.' : 'Limpar a fila e os destinos selecionados? Logs, cookies e configurações serão preservados.')) return;
       if (uncertain && !window.confirm('Confirme novamente: deseja apagar os resultados incertos da fila?')) return;
-      unwrap(await invoke('clear_queue', uncertain, uncertain)); toast('Fila limpa. Logs, cookies e configurações foram preservados.', 'success'); await refresh(true);
+      unwrap(await invoke('clear_queue', uncertain, uncertain));
+      // Queue cleared => selection and its counter are cleared too, so the
+      // next run can only use the groups the user marks/pastes next.
+      cancelScheduledSave();
+      state.selected = new Set();
+      $('textarea-manual-links').value = '';
+      if ($('dest-group-list')) $('dest-group-list').value = 'selected';
+      if (state.draft) {
+        state.draft.selected_group_urls = [];
+        state.draft.updated_at = new Date().toISOString();
+      }
+      state.groupSelectionTouched = false;
+      UI.screens.groups?.render?.();
+      updateSelectedSummary();
+      await clearPendingQueueRows();
+      // Persist the empty selection right now; otherwise get_state() would
+      // hand back the previous destinations and repopulate the counter.
+      await persistClearedSelection();
+      // Keep the live draft on screen (typed text is not replaced by the
+      // stored one) and save everything again with the empty destination list.
+      state.dirty = true;
+      scheduleSave();
+      toast('Fila e destinos selecionados limpos. Logs, cookies e configurações foram preservados.', 'success');
+      await refresh(true);
     } catch (error) { toast(error.message, 'error'); }
   }
   async function refreshQueueView() {
@@ -618,7 +684,8 @@
       dropzone.addEventListener('dragover', event => event.preventDefault());
       dropzone.addEventListener('drop', event => { event.preventDefault(); handleDraftMedia([...(event.dataTransfer?.files || [])]); });
     }
-    on('btn-add-message', 'click', addVariation); on('btn-json-templates', 'click', exportMessages); on('importMessages', 'change', importMessages);
+    on('btn-add-message', 'click', addVariation); on('btn-clear-all-messages', 'click', clearAllMessages);
+    on('btn-json-templates', 'click', exportMessages); on('importMessages', 'change', importMessages);
     on('btn-load-json-templates', 'click', () => $('importMessages').click());
     on('range-min-interval', 'input', intervalChanged); on('range-max-interval', 'input', intervalChanged);
     on('btn-start-queue', 'click', startSavedQueue); on('btn-add-queue', 'click', () => runQueue(false)); on('btn-stop-queue', 'click', stopQueue);
@@ -652,7 +719,7 @@
 
   UI.screens.publish = {
     bind, populateDraft, toggleConnectionFields, toggleMode, updateCdpCommand, scheduleSave, persistDraft,
-    scheduleSettingsSave, variationsForSave, listingForSave, selectedUrls, updateSelectedSummary, clearSelectedGroups,
+    scheduleSettingsSave, variationsForSave, listingForSave, selectedUrls, updateSelectedSummary, clearSelectedGroups, clearAllMessages,
     renderVariations, renderMediaPreview, removeMedia, removeCurrentMedia, updatePreview, queuePayload, runQueue,
     startSavedQueue, stopQueue, pauseQueue, resumeQueue, abortQueue, requeueFailed,
     clearFailed, clearCompleted, clearQueue, renderQueue, refreshQueueView, connectBrowser, disconnectBrowser, renderConnection, suggestCities,

@@ -87,10 +87,7 @@
       const members = group.members == null ? '—' : escapeHtml(typeof group.members === 'number' ? group.members.toLocaleString('pt-BR') : group.members);
       const available = group.postableNow == null ? '—' : group.postableNow ? 'Sim' : 'Não';
       const checkbox = `<input type="checkbox" data-group-url="${escapeHtml(url)}" ${checked} ${valid ? '' : 'disabled'} aria-label="Selecionar ${escapeHtml(group.name || displayUrl)}">`;
-      // O link fica visível e copiável (texto selecionável + "Copiar").
-      const link = valid
-        ? `<a class="group-link" href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(url)}</a><button type="button" class="btn btn--secondary btn--sm" data-copy-url="${escapeHtml(url)}">Copiar</button>`
-        : '<span class="text-secondary">Link inválido</span>';
+      const link = valid ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">Abrir</a>` : '<span class="text-secondary">Link inválido</span>';
       if (search) row.innerHTML = `<td>${checkbox}</td><td>${name}</td><td>${members}</td><td><span class="badge badge--${group.postableNow ? 'success' : 'neutral'}">${available}</span></td><td>${link}</td>`;
       else row.innerHTML = `<td>${checkbox}</td><td>${name}</td><td>${escapeHtml(typeLabel(group.type))}</td><td>${members}</td><td>${available}</td><td>${link}</td>`;
       tbody.append(row);
@@ -134,13 +131,6 @@
     const available = new Set(visibleDiscovery().map(item => canonicalGroupUrl(item.url)).filter(Boolean));
     return copyLinks(marked.filter(url => available.has(url)), 'resultados da busca');
   }
-  async function copyRowLink(event) {
-    const button = event.target.closest?.('[data-copy-url]');
-    if (!button) return;
-    event.preventDefault?.();
-    await copyLinks([button.dataset.copyUrl], '');
-  }
-
   function removeManualUrl(url) {
     const lines = $('textarea-manual-links').value.split('\n').map(value => value.trim()).filter(Boolean);
     $('textarea-manual-links').value = lines.filter(value => canonicalGroupUrl(value) !== url).join('\n');
@@ -226,7 +216,6 @@
     on('tbody-library', 'change', groupSelectionChanged); on('tbody-search-results', 'change', groupSelectionChanged);
     on('btn-copy-selected-links', 'click', copySelectedLinks);
     on('btn-copy-discovery-links', 'click', copyDiscoveryLinks);
-    on('tbody-library', 'click', copyRowLink); on('tbody-search-results', 'click', copyRowLink);
     on('btn-toggle-manual-links', 'click', toggleManualLinks);
     on('chk-lib-master', 'change', () => masterChanged('chk-lib-master', visibleGroups(), $('chk-lib-master').checked));
     on('chk-results-master', 'change', () => masterChanged('chk-results-master', visibleDiscovery(), $('chk-results-master').checked));
