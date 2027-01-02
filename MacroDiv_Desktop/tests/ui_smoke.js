@@ -58,7 +58,7 @@ const fixture = {
   queue: { items: [], counts: { total: 0 } }, browser: { connected: false, operation: { message: 'ok' } },
   cookies: { count: 0 }, group_scan: { running: false, message: 'ok' },
 };
-const calls = { enqueued: [], started: 0, imported: 0, licenseKeys: [], openedMain: 0, quit: 0 };
+const calls = { enqueued: [], started: 0, imported: 0, licenseKeys: [], openedMain: 0, quit: 0, discarded: [], enqueueQueue: null };
 const api = {
   get_boot_state: async () => ({ ok: true, settings: fixture.settings, draft: fixture.draft,
     license: { valid: false, status: 'missing', reason: 'license_file_missing' } }),
@@ -87,7 +87,11 @@ const api = {
   },
   enqueue: async payload => {
     calls.enqueued.push(payload);
-    return { ok: true, queue: fixture.queue };
+    return { ok: true, queue: calls.enqueueQueue || fixture.queue };
+  },
+  discard_stale_queue: async keepUrls => {
+    calls.discarded.push(keepUrls);
+    return { ok: true, removed: 1, queue: fixture.queue };
   },
   start_queue: async () => {
     calls.started += 1;
@@ -277,6 +281,53 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   await context.MacroDivUI.screens.publish.runQueue(false);
   if (calls.enqueued.length !== 2 || calls.started !== 1) throw Error('Adicionar à fila was blocked by the legacy sale flag');
   if (elements['toast'].textContent.includes('rascunho é de venda')) throw Error('Legacy sale toast blocked the common queue');
+
+  // Edicao 1: "Meus grupos" expoe links copiaveis e copia os selecionados.
+  if (!html.includes('id="btn-copy-selected-links"') || !html.includes('Copiar links selecionados')) throw Error('Copy selected links button is missing from the library');
+  if (!html.includes('id="btn-copy-discovery-links"')) throw Error('Copy selected links button is missing from the search results');
+  context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/123/', 'https://www.facebook.com/groups/456/']);
+  elements['toast'].textContent = '';
+  await context.MacroDivUI.screens.groups.copySelectedLinks();
+  if (context.copiedText !== 'https://www.facebook.com/groups/123/\nhttps://www.facebook.com/groups/456/') throw Error('Copied links did not contain one URL per line');
+  if (!elements['toast'].textContent.includes('2 links copiados')) throw Error('Copy confirmation was not shown');
+  context.MacroDivUI.state.selected = new Set();
+  await context.MacroDivUI.screens.groups.copySelectedLinks();
+  if (!elements['toast'].textContent.includes('Marque ao menos um grupo')) throw Error('Empty selection copy was not rejected');
+  context.MacroDivUI.state.groups = [{ name: 'Grupo 1', url: 'https://www.facebook.com/groups/123/', type: 'discussion', members: 10, postableNow: true }];
+  context.MacroDivUI.state.filtersApplied = false;
+  context.MacroDivUI.screens.groups.render();
+  const renderedGroupRow = elements['tbody-library'].children[0];
+  if (!renderedGroupRow || !renderedGroupRow.innerHTML.includes('https://www.facebook.com/groups/123/')) throw Error('Group link is not visible in the library row');
+  if (!renderedGroupRow.innerHTML.includes('data-copy-url="https://www.facebook.com/groups/123/"')) throw Error('Group row has no copy link action');
+
+  // Edicao 2: a nova selecao substitui a fila anterior e nunca mistura modos.
+  prepareCommonQueue();
+  context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/777/']);
+  context.MacroDivUI.state.queue = { items: [{ status: 'queued', group_url: 'https://www.facebook.com/groups/123/', mode: 'common' }], counts: { total: 1 } };
+  calls.discarded.length = 0; calls.enqueued.length = 0; calls.started = 0;
+  calls.enqueueQueue = { items: [{ status: 'queued', group_url: 'https://www.facebook.com/groups/777/', mode: 'common' }], counts: { total: 1 } };
+  await context.MacroDivUI.screens.publish.runQueue(false);
+  if (calls.discarded.length !== 1) throw Error('Stale queue rows were not discarded before appending');
+  if (JSON.stringify(calls.discarded[0]) !== JSON.stringify(['https://www.facebook.com/groups/777/'])) throw Error('Discard did not keep the current selection');
+  if (calls.enqueued.length !== 1 || calls.enqueued[0].group_urls[0] !== 'https://www.facebook.com/groups/777/') throw Error('Enqueue did not use only the current selection');
+  // A queue that still carries another selection blocks the start.
+  prepareCommonQueue();
+  calls.enqueued.length = 0; calls.started = 0;
+  // Selection on screen is group/123 (prepareCommonQueue); the queue still
+  // carries group/999 from the previous run and must block the start.
+  calls.enqueueQueue = { items: [{ status: 'queued', group_url: 'https://www.facebook.com/groups/999/', mode: 'common' }], counts: { total: 1 } };
+  await context.MacroDivUI.screens.publish.runQueue(true);
+  if (calls.started !== 0) throw Error('Start ran a queue whose rows are not from the current selection');
+  if (!elements['toast'].textContent.includes('seleção anterior')) throw Error('Foreign queue rows were not reported');
+  calls.enqueueQueue = null;
+  // Marketplace never inherits the group list of the previous modality.
+  context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/777/']);
+  context.MacroDivUI.state.groupSelectionTouched = false;
+  elements['marketplace-mode'].value = 'sale';
+  context.MacroDivUI.state.marketplaceDraft = { ...(context.MacroDivUI.state.marketplaceDraft || {}), mode: 'sale', group_urls: ['https://www.facebook.com/groups/123/'] };
+  const saleStart = context.MacroDivUI.screens.marketplace.start(true);
+  await saleStart.catch(() => {});
+  elements['marketplace-mode'].value = 'marketplace';
 
   // Inside the main app, Cancelar closes the license modal (no bypass: there
   // is no "Continuar" entry anymore).

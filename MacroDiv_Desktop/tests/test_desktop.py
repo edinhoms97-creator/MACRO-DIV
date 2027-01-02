@@ -531,6 +531,92 @@ class DesktopApiTests(unittest.TestCase):
             self.assertEqual(window.create_file_dialog.call_args[0][0], 30)
             api.close()
 
+    def test_enqueue_rejects_groups_outside_the_current_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=Path(__file__).resolve().parents[1], defer_startup=True)
+            from macrodiv.licensing import LicenseManager
+            api.license = LicenseManager(Path(directory) / 'license', validator=lambda *_a, **_k: None)
+            self.assertTrue(api.activate_license('MCR-M1-TESTE-CHAVE-LOCAL').get('valid'))
+            try:
+                api.save_draft({
+                    'mode': 'common', 'message': 'Mensagem',
+                    'variations': [{'id': 'draft', 'text': 'Mensagem'}],
+                    'selected_group_urls': ['https://www.facebook.com/groups/1/'],
+                })
+                accepted = api.enqueue({
+                    'mode': 'common', 'group_urls': ['https://www.facebook.com/groups/1/'],
+                    'variations': [{'text': 'Mensagem'}], 'replace': True,
+                })
+                self.assertTrue(accepted['ok'], accepted)
+                # Explicit entries from another selection are refused.
+                blocked = api.enqueue({
+                    'mode': 'common', 'group_urls': ['https://www.facebook.com/groups/2/'],
+                    'entries': [{'group_url': 'https://www.facebook.com/groups/1/', 'message': 'Mensagem'}],
+                })
+                self.assertFalse(blocked['ok'])
+                self.assertIn('seleção atual', blocked['error'])
+                # The persisted selection follows the queue it produced.
+                self.assertEqual(
+                    api.repository.get('draft.json')['selected_group_urls'],
+                    ['https://www.facebook.com/groups/1/'],
+                )
+                self.assertEqual(
+                    api.repository.get('queue.json')['items'][0]['group_url'],
+                    'https://www.facebook.com/groups/1/',
+                )
+            finally:
+                api.close()
+
+    def test_discard_stale_queue_clears_previous_selection_before_a_new_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopAPI(data_dir=directory, asset_dir=Path(__file__).resolve().parents[1], defer_startup=True)
+            from macrodiv.licensing import LicenseManager
+            api.license = LicenseManager(Path(directory) / 'license', validator=lambda *_a, **_k: None)
+            self.assertTrue(api.activate_license('MCR-M1-TESTE-CHAVE-LOCAL').get('valid'))
+            try:
+                api.save_draft({
+                    'mode': 'common', 'message': 'Mensagem',
+                    'variations': [{'id': 'draft', 'text': 'Mensagem'}],
+                    'selected_group_urls': ['https://www.facebook.com/groups/1/'],
+                })
+                first = api.enqueue({
+                    'mode': 'common', 'group_urls': ['https://www.facebook.com/groups/1/'],
+                    'variations': [{'text': 'Mensagem'}], 'replace': True, 'delay_min': 5, 'delay_max': 5,
+                })
+                self.assertTrue(first['ok'], first)
+                # New modality/selection: the old pending rows must not run.
+                new_selection = ['https://www.facebook.com/groups/2/']
+                api.save_draft({
+                    'mode': 'common', 'message': 'Mensagem',
+                    'variations': [{'id': 'draft', 'text': 'Mensagem'}],
+                    'selected_group_urls': new_selection,
+                })
+                discarded = api.discard_stale_queue(new_selection)
+                self.assertTrue(discarded['ok'], discarded)
+                self.assertEqual(discarded['removed'], 1)
+                self.assertEqual(api.repository.get('queue.json')['items'], [])
+                second = api.enqueue({
+                    'mode': 'common', 'group_urls': new_selection,
+                    'variations': [{'text': 'Mensagem'}], 'replace': False, 'delay_min': 5, 'delay_max': 5,
+                })
+                self.assertTrue(second['ok'], second)
+                urls = [item['group_url'] for item in api.repository.get('queue.json')['items']]
+                self.assertEqual(urls, ['https://www.facebook.com/groups/2/'])
+                # And start_queue refuses a queue whose rows left the selection.
+                api.save_draft({
+                    'mode': 'common', 'message': 'Mensagem',
+                    'variations': [{'id': 'draft', 'text': 'Mensagem'}],
+                    'selected_group_urls': ['https://www.facebook.com/groups/9/'],
+                })
+                api.browser = Mock()
+                api.browser.status.return_value = {'connected': True}
+                api._apply_saved_cookies = Mock()
+                blocked = api.start_queue()
+                self.assertFalse(blocked['ok'])
+                self.assertIn('seleção atual', blocked['error'])
+            finally:
+                api.close()
+
 
 if __name__ == '__main__':
     unittest.main()

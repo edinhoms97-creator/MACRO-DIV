@@ -261,6 +261,54 @@ class QueueManager:
                 self._pause_event.clear()
             return copy.deepcopy(state)
 
+    def drop_stale_queued(self, keep_urls: list[str]) -> dict[str, Any]:
+        """Remove sobras da execução anterior que não pertencem à seleção atual.
+
+        Only ``queued`` rows are removed, and only when their destination is
+        not part of the current selection.  Uncertain, running, failed and
+        confirmed rows are preserved (they are history, not pending work), and
+        ``history`` keeps every submission ID so nothing is ever re-executed.
+        """
+        self._ensure_recovered()
+        destinations = []
+        for value in keep_urls or []:
+            destination = group_url(value)
+            if destination and destination not in destinations:
+                destinations.append(destination)
+        keep = set(destinations)
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                raise RuntimeError("Aguarde a fila terminar antes de alterá-la.")
+            state = self.repository.get("queue.json")
+            if state.get("running"):
+                raise RuntimeError("Aguarde a fila terminar antes de alterá-la.")
+            if state.get("paused"):
+                raise RuntimeError("A fila está pausada; retome ou pare antes de trocar a seleção.")
+            items = list(state.get("items") or [])
+            kept, removed = [], 0
+            for item in items:
+                # Only the common publication queue is pruned here: Marketplace
+                # sale rows are a different modality and are never touched.
+                if item.get("status") == "queued" and normalize_mode(item.get("mode", "common")) == "common":
+                    destination = group_url(item.get("group_url") or item.get("url"))
+                    if destination and destination not in keep:
+                        removed += 1
+                        continue
+                kept.append(item)
+            if removed:
+                state.update({
+                    "items": kept, "running": False, "interrupted": False,
+                    "paused": False, "stop_requested": False, "next_at": None,
+                    "updated_at": utc_now(),
+                })
+                self.repository.set("queue.json", state)
+                self._stop_event.clear()
+                self._pause_event.clear()
+            result = copy.deepcopy(state)
+            result["removed"] = removed
+            result["selection_size"] = len(destinations)
+            return result
+
     def start(self) -> dict[str, Any]:
         self._ensure_recovered()
         with self._lock:

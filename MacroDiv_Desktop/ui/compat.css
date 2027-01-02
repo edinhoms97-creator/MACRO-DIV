@@ -638,3 +638,19 @@ body[data-license-page="1"] .support-popup-content.license-card {
   width: 100%;
   margin: 14px;
 }
+
+/* Meus grupos: visible, copyable group link + copy action inside the table. */
+.group-link {
+  display: inline-block;
+  max-width: 100%;
+  margin-right: 6px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+.group-link:hover { color: var(--text-primary); }
+.data-table td .btn[data-copy-url] {
+  vertical-align: middle;
+  white-space: nowrap;
+}

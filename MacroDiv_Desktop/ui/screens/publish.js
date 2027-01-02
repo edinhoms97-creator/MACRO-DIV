@@ -199,6 +199,7 @@
   function clearSelectedGroups() {
     // Clear the live selection and the persisted draft lists; message text,
     // variations, listing fields and the group library stay untouched.
+    void clearPendingQueueRows();
     state.selected = new Set();
     $('textarea-manual-links').value = '';
     if ($('dest-group-list')) $('dest-group-list').value = 'selected';
@@ -211,6 +212,12 @@
     updateSelectedSummary();
     scheduleSave();
     return true;
+  }
+
+  async function clearPendingQueueRows() {
+    // No selection means no pending destination: rows from the previous
+    // execution must not survive a selection reset.
+    try { unwrap(await invoke('discard_stale_queue', [])); } catch (_) { /* nothing pending */ }
   }
 
   function addVariation() {
@@ -433,13 +440,43 @@
       message: state.firstMessageText || '', include_media: $('toggle-include-attachments').checked, rotation: state.rotationMode || 'sequential',
     };
   }
+  function queuedCommonItems(queue) {
+    return ((queue && queue.items) || []).filter(item => item && item.status === 'queued');
+  }
+  function assertQueueMatchesSelection(queue, selection) {
+    // Pending rows must belong exclusively to the selection shown on screen.
+    const allowed = new Set(selection);
+    const queued = queuedCommonItems(queue).map(item => canonicalGroupUrl(item.group_url || item.url)).filter(Boolean);
+    const foreign = queued.filter(url => !allowed.has(url));
+    if (foreign.length) {
+      throw new Error('A fila contém destinos de uma seleção anterior. Limpe a fila em “Limpar fila” e inicie novamente.');
+    }
+    return queued;
+  }
   async function runQueue(replace) {
     try {
       syncActiveMessage(); validateManualUrls(); validateVariations();
       const hasMedia = variationsForSave().some(item => (item.photos || []).length || item.video);
       if (state.contentType === 'midia' && (!hasMedia || !$('toggle-include-attachments').checked)) throw new Error('Selecione e inclua ao menos uma foto ou um vídeo para o tipo Foto/Vídeo.');
-      const payload = { ...queuePayload(), delay_min: Number($('range-min-interval').value), delay_max: Number($('range-max-interval').value), replace };
-      unwrap(await invoke('enqueue', payload));
+      const payload = queuePayload();
+      const selection = payload.group_urls;
+      // Changing the selection/modality replaces the pending queue: nothing
+      // from the previous run survives, so the appending path starts clean.
+      if (!replace) {
+        try {
+          const current = state.queue?.items?.length ? state.queue : unwrap(await invoke('get_queue')).queue;
+          const stale = queuedCommonItems(current).some(item => {
+            const url = canonicalGroupUrl(item.group_url || item.url);
+            return url && !selection.includes(url);
+          });
+          if (stale) unwrap(await invoke('discard_stale_queue', selection));
+        } catch (_) { /* enqueue validates the selection in Python as well */ }
+      }
+      const enqueued = unwrap(await invoke('enqueue', {
+        ...payload, delay_min: Number($('range-min-interval').value), delay_max: Number($('range-max-interval').value), replace: !!replace,
+      }));
+      // Validate the queued set before firing the run.
+      assertQueueMatchesSelection(enqueued.queue, selection);
       if (replace) {
         unwrap(await invoke('start_queue'));
         if (state.settings?.background === true) await UI.windowControl('minimize');
@@ -457,6 +494,21 @@
       toast(canRequeue ? 'Use “Reenfileirar falhas” para criar uma nova tentativa manual; incertos não são reenviados.' : 'Não há envios pendentes. Resultados incertos não são reenviados automaticamente.', 'error'); return;
     }
     try {
+      const selection = selectedUrls();
+      // Drop pending rows from a previous modality/selection before starting.
+      const stale = queuedCommonItems(state.queue).some(item => {
+        const url = canonicalGroupUrl(item.group_url || item.url);
+        return url && !selection.includes(url);
+      });
+      if (stale) {
+        unwrap(await invoke('discard_stale_queue', selection));
+        const reloaded = unwrap(await invoke('get_queue'));
+        state.queue = reloaded.queue;
+        if (!queuedCommonItems(state.queue).length) {
+          throw new Error('Nenhum envio pendente pertence à seleção atual. Use “Iniciar fila” para montar a fila com os grupos selecionados.');
+        }
+      }
+      assertQueueMatchesSelection(state.queue, selection);
       unwrap(await invoke('start_queue'));
       if (state.settings?.background === true) await UI.windowControl('minimize');
       toast('Fila salva iniciada. Um envio será executado por vez.', 'success'); await refresh(true);

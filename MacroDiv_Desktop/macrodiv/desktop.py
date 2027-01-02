@@ -1013,11 +1013,47 @@ class DesktopAPI:
             return self._error(exc)
 
     # ----- queue ------------------------------------------------------
+    @staticmethod
+    def _common_queue_destinations(payload: dict[str, Any]) -> list[str]:
+        """Destinos (grupos) que pertencem à seleção atual exibida na tela."""
+        raw_urls = payload.get("group_urls")
+        if raw_urls is None:
+            return []
+        if not isinstance(raw_urls, list):
+            raise ValueError("Os destinos da fila devem ser uma lista.")
+        destinations: list[str] = []
+        for value in raw_urls:
+            destination = group_url(value)
+            if not destination:
+                raise ValueError("Há um link de grupo inválido na seleção atual.")
+            if destination not in destinations:
+                destinations.append(destination)
+        return destinations
+
+    @staticmethod
+    def _assert_queue_matches_selection(entries: list[dict[str, Any]], selection: list[str] | None) -> None:
+        """Nunca deixe a fila comum conter grupos fora da seleção atual."""
+        if selection is None:
+            return
+        allowed = set(selection)
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            if normalize_mode(item.get("mode", "common")) != "common":
+                continue
+            destination = group_url(item.get("group_url") or item.get("url"))
+            if destination and destination not in allowed:
+                raise ValueError(
+                    "A fila contém destinos que não estão na seleção atual exibida na tela. "
+                    "Marque os grupos novamente em Meus grupos e inicie a execução."
+                )
+
     def enqueue(self, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             mode = normalize_mode(payload.get("mode", "common"))
             if mode != "common":
                 raise ValueError("Use start_marketplace_flow para Marketplace (Item) ou Grupo de vendas (Item).")
+            selection = self._common_queue_destinations(payload) if "group_urls" in payload else None
             entries = payload.get("entries")
             if entries is not None:
                 if not isinstance(entries, list):
@@ -1027,6 +1063,7 @@ class DesktopAPI:
                         raise ValueError("Uma entrada da fila é inválida.")
                     if normalize_mode(entry.get("mode", "common")) != "common":
                         raise ValueError("Use start_marketplace_flow para Marketplace (Item) ou Grupo de vendas (Item).")
+                self._assert_queue_matches_selection(entries, selection)
             if entries is None:
                 draft = self.repository.get("draft.json")
                 entries = build_queue_entries(
@@ -1039,7 +1076,32 @@ class DesktopAPI:
                 entries, payload.get("delay_min", 45), payload.get("delay_max", 105),
                 replace=bool(payload.get("replace", False)),
             )
+            if selection is not None:
+                # The persisted selection is the one that produced this queue:
+                # start_queue validates pending rows against it.
+                draft = self.repository.get("draft.json")
+                if list(draft.get("selected_group_urls") or []) != selection:
+                    draft["selected_group_urls"] = list(selection)
+                    draft["updated_at"] = utc_now()
+                    self.repository.set("draft.json", draft)
             return {"ok": True, "queue": state}
+        except Exception as exc:
+            return self._error(exc)
+
+    def discard_stale_queue(self, keep_urls: Any = None) -> dict[str, Any]:
+        """Drop pending rows that belong to a previous modality/selection.
+
+        Only the common publication queue is touched; the Marketplace draft
+        and the running sale operation are never read or modified here.
+        """
+        try:
+            if keep_urls is None:
+                draft = self.repository.get("draft.json")
+                keep_urls = list(draft.get("selected_group_urls") or [])
+            if not isinstance(keep_urls, list):
+                raise ValueError("A seleção atual deve ser uma lista de links de grupo.")
+            state = self.queue.drop_stale_queued([str(item) for item in keep_urls])
+            return {"ok": True, "queue": state, "removed": state.get("removed", 0)}
         except Exception as exc:
             return self._error(exc)
 
@@ -1054,6 +1116,15 @@ class DesktopAPI:
             ]
             if legacy_sale:
                 raise RuntimeError("A fila contém vendas legadas. Use a aba Marketplace para revisar esses itens; a fila comum não será iniciada.")
+            # A fila comum só roda destinos da seleção atual: sobras de uma
+            # execução anterior (outra modalidade/seleção) bloqueiam o início.
+            draft = self.repository.get("draft.json")
+            queued_common = [
+                item for item in current.get("items", [])
+                if item.get("status") == "queued" and normalize_mode(item.get("mode", "common")) == "common"
+            ]
+            if queued_common:
+                self._assert_queue_matches_selection(queued_common, list(draft.get("selected_group_urls") or []))
             browser = self._ensure_browser()
             if not browser.status().get("connected"):
                 raise RuntimeError("Conecte ou inicie o Chromium antes de iniciar a fila.")

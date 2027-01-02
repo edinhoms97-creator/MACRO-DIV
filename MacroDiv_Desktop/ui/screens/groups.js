@@ -87,12 +87,60 @@
       const members = group.members == null ? '—' : escapeHtml(typeof group.members === 'number' ? group.members.toLocaleString('pt-BR') : group.members);
       const available = group.postableNow == null ? '—' : group.postableNow ? 'Sim' : 'Não';
       const checkbox = `<input type="checkbox" data-group-url="${escapeHtml(url)}" ${checked} ${valid ? '' : 'disabled'} aria-label="Selecionar ${escapeHtml(group.name || displayUrl)}">`;
-      const link = valid ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">Abrir</a>` : '<span class="text-secondary">Link inválido</span>';
+      // O link fica visível e copiável (texto selecionável + "Copiar").
+      const link = valid
+        ? `<a class="group-link" href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(url)}</a><button type="button" class="btn btn--secondary btn--sm" data-copy-url="${escapeHtml(url)}">Copiar</button>`
+        : '<span class="text-secondary">Link inválido</span>';
       if (search) row.innerHTML = `<td>${checkbox}</td><td>${name}</td><td>${members}</td><td><span class="badge badge--${group.postableNow ? 'success' : 'neutral'}">${available}</span></td><td>${link}</td>`;
       else row.innerHTML = `<td>${checkbox}</td><td>${name}</td><td>${escapeHtml(typeLabel(group.type))}</td><td>${members}</td><td>${available}</td><td>${link}</td>`;
       tbody.append(row);
     });
   }
+  function selectedGroupLinks() {
+    // Only canonical, valid group URLs currently marked in Meus grupos.
+    return [...state.selected].map(canonicalGroupUrl).filter(Boolean);
+  }
+  async function copyLinks(urls, label) {
+    const links = [...new Set((urls || []).map(canonicalGroupUrl).filter(Boolean))];
+    if (!links.length) { toast('Marque ao menos um grupo para copiar os links.', 'error'); return 0; }
+    const text = links.join('\n');
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch (_) { copied = false; }
+    if (!copied) {
+      try {
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', 'readonly');
+        document.body.append(area);
+        area.select();
+        copied = document.execCommand('copy');
+        area.remove();
+      } catch (_) { copied = false; }
+    }
+    const message = `${links.length} link${links.length === 1 ? '' : 's'} copiado${links.length === 1 ? '' : 's'}`;
+    if (copied) toast(label ? `${message} (${label}).` : `${message}.`, 'success');
+    else toast('Não foi possível copiar automaticamente. Selecione o link na tabela e use Ctrl+C.', 'error');
+    return copied ? links.length : 0;
+  }
+  function copySelectedLinks() { return copyLinks(selectedGroupLinks(), ''); }
+  function copyDiscoveryLinks() {
+    // Discovery rows share the same selection set; copy only the marked ones.
+    const marked = selectedGroupLinks();
+    const available = new Set(visibleDiscovery().map(item => canonicalGroupUrl(item.url)).filter(Boolean));
+    return copyLinks(marked.filter(url => available.has(url)), 'resultados da busca');
+  }
+  async function copyRowLink(event) {
+    const button = event.target.closest?.('[data-copy-url]');
+    if (!button) return;
+    event.preventDefault?.();
+    await copyLinks([button.dataset.copyUrl], '');
+  }
+
   function removeManualUrl(url) {
     const lines = $('textarea-manual-links').value.split('\n').map(value => value.trim()).filter(Boolean);
     $('textarea-manual-links').value = lines.filter(value => canonicalGroupUrl(value) !== url).join('\n');
@@ -138,8 +186,18 @@
   }
   async function useSelectedGroups() {
     $('dest-group-list').value = 'selected';
+    // The new selection is now the only authority: mark it as touched so the
+    // Marketplace tab also reads the groups on screen, never a cached list.
+    state.groupSelectionTouched = true;
     const saved = await persistDraft(); if (!saved) return;
-    UI.switchView('publish'); toast(`${(saved.draft.selected_group_urls || []).length} destino(s) pronto(s) para a fila.`, 'success');
+    const selection = (saved.draft.selected_group_urls || []).map(canonicalGroupUrl).filter(Boolean);
+    try {
+      // Drop pending rows from the previous modality/selection so the queue
+      // never mixes old groups with the new selection.
+      const result = unwrap(await invoke('discard_stale_queue', selection));
+      if (result.queue) state.queue = result.queue;
+    } catch (_) { /* the enqueue/start paths validate the selection as well */ }
+    UI.switchView('publish'); toast(`${selection.length} destino(s) pronto(s) para a fila.`, 'success');
   }
   async function saveManualUrls() {
     const lines = $('textarea-manual-links').value.split('\n').map(value => value.trim()).filter(Boolean);
@@ -166,6 +224,9 @@
     on('btn-select-discovery', 'click', () => selectMany(visibleDiscovery())); on('btn-select-all-discovery', 'click', () => selectMany(state.discovery)); on('btn-clear-discovery', 'click', clearDiscoverySelection);
     on('btn-use-selected', 'click', useSelectedGroups); on('btn-clear-saved-results', 'click', clearGroupResults); on('btn-add-manual-links', 'click', saveManualUrls);
     on('tbody-library', 'change', groupSelectionChanged); on('tbody-search-results', 'change', groupSelectionChanged);
+    on('btn-copy-selected-links', 'click', copySelectedLinks);
+    on('btn-copy-discovery-links', 'click', copyDiscoveryLinks);
+    on('tbody-library', 'click', copyRowLink); on('tbody-search-results', 'click', copyRowLink);
     on('btn-toggle-manual-links', 'click', toggleManualLinks);
     on('chk-lib-master', 'change', () => masterChanged('chk-lib-master', visibleGroups(), $('chk-lib-master').checked));
     on('chk-results-master', 'change', () => masterChanged('chk-results-master', visibleDiscovery(), $('chk-results-master').checked));
@@ -175,5 +236,6 @@
     bind, render: renderGroups, renderScan: renderGroupScan, refreshFilters,
     groupCriteria, visibleGroups, visibleDiscovery, applyGroupFilters, inspectTypes,
     collectGroups, stopGroupCollection, renderGroupRows,
+    copySelectedLinks, copyDiscoveryLinks, selectedGroupLinks,
   };
 })();

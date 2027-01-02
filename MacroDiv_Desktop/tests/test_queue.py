@@ -180,6 +180,49 @@ class QueueTests(unittest.TestCase):
         self.assertIn('uncertain', {item['id'] for item in remaining['items']})
         self.assertEqual(remaining['history'], state['history'])
 
+    def test_drop_stale_queued_removes_only_previous_selection_rows(self):
+        manager = self.manager(FakePublisher())
+        entries = [
+            {'group_url': f'https://www.facebook.com/groups/{index}/', 'message': 'm', 'mode': 'common'}
+            for index in (1, 2, 3)
+        ]
+        manager.enqueue(entries, 5, 5)
+        state = manager.get_state()
+        state['items'].append({
+            'id': 'old-success', 'submission_id': 'old-success', 'status': 'sucesso',
+            'group_url': 'https://www.facebook.com/groups/9/', 'mode': 'common',
+        })
+        state['items'].append({
+            'id': 'old-uncertain', 'submission_id': 'old-uncertain', 'status': 'incerto',
+            'group_url': 'https://www.facebook.com/groups/8/', 'mode': 'common',
+        })
+        state['items'].append({
+            'id': 'sale-row', 'submission_id': 'sale-row', 'status': 'queued',
+            'group_url': 'https://www.facebook.com/groups/7/', 'mode': 'sale',
+        })
+        self.repository.set('queue.json', state)
+        result = manager.drop_stale_queued(['https://www.facebook.com/groups/1/'])
+        self.assertEqual(result['removed'], 2)
+        remaining = {item['id'] for item in self.repository.get('queue.json')['items']}
+        urls = {item['group_url'] for item in self.repository.get('queue.json')['items']}
+        self.assertNotIn('https://www.facebook.com/groups/2/', urls)
+        self.assertNotIn('https://www.facebook.com/groups/3/', urls)
+        self.assertIn('https://www.facebook.com/groups/1/', urls)
+        # History rows and sale modality rows are never discarded here.
+        self.assertIn('old-success', remaining)
+        self.assertIn('old-uncertain', remaining)
+        self.assertIn('sale-row', remaining)
+        self.assertIn('https://www.facebook.com/groups/7/', urls)
+
+    def test_drop_stale_queued_is_blocked_while_the_queue_runs(self):
+        manager = self.manager(FakePublisher())
+        manager.enqueue(self.entries(1), 5, 5)
+        state = self.repository.get('queue.json')
+        state['running'] = True
+        self.repository.set('queue.json', state)
+        with self.assertRaisesRegex(RuntimeError, 'Aguarde a fila terminar'):
+            manager.drop_stale_queued(['https://www.facebook.com/groups/1/'])
+
 
 if __name__ == '__main__':
     unittest.main()

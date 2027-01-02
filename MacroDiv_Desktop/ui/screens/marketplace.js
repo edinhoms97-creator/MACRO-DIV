@@ -301,6 +301,15 @@
     clearResidualStatus();
     try {
       const data = payload(); validate(data);
+      if (data.mode === 'sale') {
+        // Only the groups selected on screen are valid destinations: never
+        // reuse the list of the previous modality/run.
+        const current = [...new Set([...(state.selected || [])].map(UI.canonicalGroupUrl).filter(Boolean))];
+        const foreign = (data.group_urls || []).filter(url => !current.includes(url));
+        if (foreign.length) {
+          throw new Error('A seleção de grupos mudou. Abra Meus grupos, marque os grupos atuais e clique em “Usar selecionados na publicação”.');
+        }
+      }
       const method = continueBatch ? 'continue_marketplace_flow' : 'start_marketplace_flow';
       const result = unwrap(await invoke(method, data));
       state.marketplaceOperation = result.operation;
@@ -412,7 +421,12 @@
   }
 
   function bind() {
-    on('marketplace-mode', 'change', () => { toggleMode(); scheduleSave(); });
+    on('marketplace-mode', 'change', () => {
+      // The cached sale selection belongs to the previous modality.
+      state.marketplaceDraft = { ...(state.marketplaceDraft || {}), mode: $('marketplace-mode')?.value === 'sale' ? 'sale' : 'marketplace', group_urls: [] };
+      state.groupSelectionTouched = false;
+      toggleMode(); scheduleSave();
+    });
     on('marketplace-quantity', 'input', scheduleSave); on('marketplace-rotation', 'change', scheduleSave);
     on('marketplace-interval-min', 'input', scheduleSave); on('marketplace-interval-max', 'input', scheduleSave);
     on('marketplace-export-json', 'click', exportJson);
