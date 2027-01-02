@@ -154,6 +154,7 @@
     const mode = $('marketplace-mode')?.value || 'marketplace';
     const sale = mode === 'sale';
     $('marketplace-group-card')?.classList.toggle('hidden', !sale);
+    $('card-sale-queue')?.classList.toggle('hidden', !sale);
     $('marketplace-quantity-field')?.classList.toggle('hidden', sale);
     $('marketplace-rotation-field')?.classList.toggle('hidden', sale);
     if ($('marketplace-slots-title')) $('marketplace-slots-title').textContent = sale ? 'Item para venda nos grupos' : 'Anúncios e slots';
@@ -347,7 +348,128 @@
     }
     if ($('marketplace-connection-status')) $('marketplace-connection-status').textContent = state.browser?.connected ? 'Chromium conectado. Revise os itens antes de iniciar.' : 'Conecte o Chromium em Publicações antes de iniciar.';
   }
-  function refresh() { renderGroupSummary(); renderOperation(); }
+  // ----- Fila atual do Grupo de vendas (Item) -------------------------------
+  // Own queue (sale_queue.json): counts, filters, clear/requeue/clear-done
+  // mirror the Publicações card and never touch the common queue.
+  const SALE_QUEUE_FILTERS = { all: 'all', pending: 'queued', sent: 'sucesso', fail: 'falha' };
+  function saleQueue() {
+    return state.saleQueue || { items: [], counts: {}, visible_items: [], filters: 'all' };
+  }
+  function saleQueueLabel(status) {
+    if (typeof UI.statusLabel === 'function') return UI.statusLabel(status);
+    return String(status || '—');
+  }
+  function saleQueueReason(item) {
+    const result = item.result && typeof item.result === 'object' ? item.result : {};
+    return item.motivo || result.motivo || result.reason || result.error || item.reason || item.error || 'Aguardando execução.';
+  }
+  function renderSaleQueue() {
+    const queue = saleQueue();
+    const counts = queue.counts || {};
+    const set = (id, value) => { const element = $(id); if (element) element.textContent = value; };
+    set('sale-queue-total', counts.total || 0);
+    set('sale-queue-success', counts.sucesso || 0);
+    set('sale-queue-fail', counts.falha || 0);
+    set('sale-queue-uncertain', counts.incerto || 0);
+    const running = !!(queue.running || queue.working);
+    if ($('saleQueueState')) $('saleQueueState').textContent = running ? 'Em execução' : 'Pronto';
+    if ($('saleQueueRunLabel')) {
+      $('saleQueueRunLabel').textContent = queue.run_id
+        ? `Execução ${String(queue.run_id).slice(0, 8)}`
+        : 'Nenhuma execução';
+    }
+    const hasFailed = (queue.items || []).some(item => item.status === 'falha');
+    if ($('btn-sale-requeue')) $('btn-sale-requeue').disabled = running || !hasFailed;
+    if ($('btn-sale-clear-queue')) $('btn-sale-clear-queue').disabled = running;
+    if ($('btn-sale-clear-done')) $('btn-sale-clear-done').disabled = running || !counts.sucesso;
+    const filter = queue.filters || 'all';
+
+    const container = $('tbody-sale-queue');
+    if (!container) return;
+    const all = queue.items || [];
+    const rows = Array.isArray(queue.visible_items)
+      ? queue.visible_items
+      : all.filter(item => filter === 'all' || item.status === filter);
+    container.replaceChildren();
+    if (!rows.length) {
+      container.innerHTML = '<tr><td colspan="3" class="empty">Os envios de grupo aparecerão aqui.</td></tr>';
+      return;
+    }
+    rows.slice().reverse().forEach(item => {
+      const row = document.createElement('tr');
+      const url = escapeHtml(item.group_url || item.url || '—');
+      const label = escapeHtml(saleQueueLabel(item.status));
+      const reason = escapeHtml(saleQueueReason(item));
+      const tone = item.status === 'sucesso' ? 'success' : item.status === 'falha' ? 'danger' : 'warning';
+      row.innerHTML = `<td class="mono-cell">${url}</td><td><span class="badge badge--${tone}">${label}</span></td><td class="text-secondary">${reason}</td>`;
+      container.append(row);
+    });
+  }
+  async function refreshSaleQueue(filters) {
+    try {
+      const result = unwrap(await invoke('get_sale_queue', filters || { status: saleQueue().filters || 'all' }));
+      state.saleQueue = result.queue;
+    } catch (_) {
+      // Never let a missing sale queue RPC break the Marketplace screen.
+      state.saleQueue = state.saleQueue || { items: [], counts: {}, visible_items: [], filters: 'all' };
+    }
+  }
+  async function updateSaleQueueFilter(filter) {
+    const status = SALE_QUEUE_FILTERS[filter] || 'all';
+    try {
+      await refreshSaleQueue({ status });
+      renderSaleQueue();
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function clearSaleQueue() {
+    try {
+      const items = saleQueue().items || [];
+      const uncertain = items.some(item => item.status === 'incerto' || item.status === 'running');
+      const message = uncertain
+        ? 'Limpar toda a fila de vendas, incluindo resultados incertos? Eles podem representar um clique já acionado.'
+        : 'Limpar a fila de vendas e os destinos pendentes? Itens, contadores e histórico desta modalidade serão zerados.';
+      if (!window.confirm(message)) return;
+      if (uncertain && !window.confirm('Confirme novamente: deseja apagar os resultados incertos da fila de vendas?')) return;
+      unwrap(await invoke('clear_sale_queue', uncertain, uncertain));
+      // Zero the sale destinations of this modality: the queue, the pending
+      // selection and the saved draft all start clean (common posts untouched).
+      if (state.marketplaceDraft) {
+        state.marketplaceDraft = { ...state.marketplaceDraft, group_urls: [] };
+      }
+      if ($('marketplace-mode')?.value === 'sale') {
+        state.selected = new Set();
+        state.groupSelectionTouched = true;
+        UI.screens.groups?.render?.();
+      }
+      const saved = unwrap(await invoke('save_marketplace_draft', { ...payload(), group_urls: [] }));
+      state.marketplaceDraft = { ...saved.draft, group_urls: [] };
+      state.marketplaceDirty = false;
+      await refreshSaleQueue();
+      renderGroupSummary(); renderSaleQueue();
+      toast('Fila de vendas limpa. Logs, cookies e configurações foram preservados.', 'success');
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function requeueSaleFailed() {
+    try {
+      const result = unwrap(await invoke('requeue_failed_sale_queue', true));
+      state.saleQueue = result.queue;
+      renderSaleQueue();
+      toast(`${result.queue.requeued || 0} falha(s) sem clique reenfileirada(s). Itens incertos foram preservados.`, 'success');
+    } catch (error) { toast(error.message, 'error'); }
+  }
+  async function clearSaleCompleted() {
+    try {
+      const result = unwrap(await invoke('clear_completed_sale_queue'));
+      state.saleQueue = result.queue;
+      renderSaleQueue();
+      toast(`${result.queue.cleared || 0} sucesso(s) confirmado(s) removido(s); falhas e incertos foram preservados.`, 'success');
+    } catch (error) { toast(error.message, 'error'); }
+  }
+
+  function refresh() {
+    renderGroupSummary(); renderOperation(); renderSaleQueue();
+    void refreshSaleQueue();
+  }
 
   const JSON_TARGET_LABELS = { marketplace: 'Marketplace (Item)', sale: 'Grupo de vendas (Item)' };
   function jsonTarget() { return $('marketplace-json-target')?.value || 'all'; }
@@ -434,6 +556,15 @@
     on('importMarketplaceMessages', 'change', importJson);
     on('marketplace-add-slot', 'click', addSlot); on('marketplace-remove-slot', 'click', removeLastSlot);
     on('marketplace-start', 'click', () => start(false)); on('marketplace-continue', 'click', () => start(true)); on('marketplace-stop', 'click', stop);
+    on('btn-sale-requeue', 'click', requeueSaleFailed);
+    on('btn-sale-clear-queue', 'click', clearSaleQueue);
+    on('btn-sale-clear-done', 'click', clearSaleCompleted);
+    on('sale-queue-filter-tabs', 'click', event => {
+      const button = event.target?.closest?.('[data-sqfilter]');
+      if (!button) return;
+      document.querySelectorAll?.('#sale-queue-filter-tabs [data-sqfilter]')?.forEach?.(other => other.classList?.toggle?.('is-active', other === button));
+      void updateSaleQueueFilter(button.dataset.sqfilter);
+    });
     const container = $('marketplace-slots');
     if (container) {
       container.addEventListener('input', handleField); container.addEventListener('change', handleField);
@@ -446,5 +577,7 @@
     payload, validate, saveDraft, start, stop, addSlot, removeLastSlot, removePhoto, clearSlotPhotos,
     selectedGroupUrls, handleSlotFiles, exportJson, importJson,
     CONDITIONS, clearResidualStatus,
+    renderSaleQueue, refreshSaleQueue, updateSaleQueueFilter,
+    clearSaleQueue, requeueSaleFailed, clearSaleCompleted,
   };
 })();

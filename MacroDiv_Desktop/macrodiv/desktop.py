@@ -169,6 +169,218 @@ class DesktopAPI:
         except Exception as exc:
             return self._error(exc)
 
+    _SALE_QUEUE_STORE = "sale_queue.json"
+
+    @staticmethod
+    def _sale_queue_reason(item: dict[str, Any]) -> str:
+        result = item.get("result") if isinstance(item.get("result"), dict) else {}
+        for value in (item.get("motivo"), result.get("motivo"), result.get("reason"), item.get("reason"),
+                      result.get("error"), item.get("error")):
+            if value:
+                return str(value)
+        return ""
+
+    def _sale_queue_state(
+        self, filters: dict[str, Any] | None = None, *,
+        operation: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Snapshot of the isolated group-sale (Item) queue."""
+        state = copy.deepcopy(self.repository.get(self._SALE_QUEUE_STORE) or {})
+        items = list(state.get("items") or [])
+        for item in items:
+            item.setdefault("group_url", item.get("url"))
+            if not item.get("motivo"):
+                item["motivo"] = self._sale_queue_reason(item)
+
+        def counts(rows: list[dict[str, Any]]) -> dict[str, int]:
+            return {
+                "total": len(rows),
+                "sucesso": sum(row.get("status") == "sucesso" for row in rows),
+                "falha": sum(row.get("status") == "falha" for row in rows),
+                "incerto": sum(row.get("status") == "incerto" for row in rows),
+                "queued": sum(row.get("status") == "queued" for row in rows),
+                "running": sum(row.get("status") == "running" for row in rows),
+            }
+
+        with self._marketplace_lock:
+            current = copy.deepcopy(operation or self._marketplace_operation or {})
+        status_filter = str((filters or {}).get("status", "all") or "all").strip().lower()
+        aliases = {
+            "": "all", "todos": "all", "all": "all",
+            "pendente": "queued", "pending": "queued", "queued": "queued", "na fila": "queued",
+            "enviado": "sucesso", "sent": "sucesso", "sucesso": "sucesso", "success": "sucesso",
+            "falha": "falha", "failure": "falha", "failed": "falha",
+            "incerto": "incerto", "uncertain": "incerto", "running": "running", "executando": "running",
+        }
+        status_filter = aliases.get(status_filter, "all")
+        visible = [row for row in items if status_filter in {"all", ""} or row.get("status") == status_filter]
+        state["items"] = items
+        state["counts"] = counts(items)
+        state["visible_counts"] = counts(visible)
+        state["filters"] = status_filter
+        state["visible_items"] = visible
+        state["running"] = bool(current.get("running"))
+        state["working"] = bool(current.get("running"))
+        state["mode"] = current.get("mode") or state.get("mode")
+        state["operation_id"] = current.get("operation_id")
+        state["run_id"] = current.get("operation_id") or state.get("run_id")
+        state["message"] = current.get("message")
+        state["paused"] = False
+        state["interrupted"] = False
+        state["stop_requested"] = False
+        return state
+
+    def _sale_queue_save(self, items: list[dict[str, Any]], operation: dict[str, Any] | None = None) -> None:
+        state = copy.deepcopy(self.repository.get(self._SALE_QUEUE_STORE) or {})
+        state["items"] = items[-500:]
+        with self._marketplace_lock:
+            current = copy.deepcopy(operation or self._marketplace_operation or {})
+        state["run_id"] = current.get("operation_id") or state.get("run_id")
+        state["mode"] = current.get("mode") or state.get("mode") or "sale"
+        state["updated_at"] = utc_now()
+        self.repository.set(self._SALE_QUEUE_STORE, state)
+
+    def _sale_queue_operation_snapshot(self) -> dict[str, Any]:
+        with self._marketplace_lock:
+            return copy.deepcopy(self._marketplace_operation or {})
+
+    def _sale_queue_sync_from_operation(self, operation: dict[str, Any] | None = None) -> None:
+        """Mirror the finished operation results into the isolated sale queue.
+
+        Rows are only rewritten when the operation identity (or its result
+        list) actually changed, so a user pressing "Limpar fila" right after a
+        run is never undone by a later refresh.
+        """
+        with self._marketplace_lock:
+            current = copy.deepcopy(operation or self._marketplace_operation or {})
+        mode = str(current.get("mode") or "")
+        if mode not in {"sale", "marketplace"}:
+            return
+        operation_id = current.get("operation_id")
+        results = [row for row in (current.get("results") or []) if isinstance(row, dict)]
+        if not operation_id or (current.get("running") and not results):
+            return
+        store = copy.deepcopy(self.repository.get(self._SALE_QUEUE_STORE) or {})
+        signature = f"{operation_id}:{len(results)}"
+        if store.get("synced_signature") == signature:
+            return
+        items = []
+        for index, row in enumerate(results, start=1):
+            url = row.get("url") or row.get("group_url") or ""
+            items.append({
+                "submission_id": row.get("submission_id") or operation_id,
+                "attempt": row.get("item", index),
+                "mode": mode,
+                "group_url": url,
+                "url": url,
+                "status": row.get("status") or "falha",
+                "reason": row.get("reason"),
+                "error": row.get("error"),
+                "motivo": self._sale_queue_reason(row),
+                "click_attempted": row.get("click_attempted"),
+                "result": row,
+            })
+        state = {
+            **store,
+            "items": items,
+            "history": list(dict.fromkeys(list(store.get("history") or []) + [
+                str(row.get("submission_id")) for row in items if row.get("submission_id")
+            ])),
+            "run_id": operation_id,
+            "mode": mode,
+            "synced_signature": signature,
+            "updated_at": utc_now(),
+        }
+        self.repository.set(self._SALE_QUEUE_STORE, state)
+
+    def get_sale_queue(self, filters: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            operation = self._sale_queue_operation_snapshot()
+            self._sale_queue_sync_from_operation(operation)
+            return {"ok": True, "queue": self._sale_queue_state(filters, operation=operation)}
+        except Exception as exc:
+            return self._error(exc)
+
+    def clear_sale_queue(self, include_uncertain: bool = False, confirm_uncertain: bool = False) -> dict[str, Any]:
+        """Zero the group-sale queue (items, history, counters) on request."""
+        try:
+            with self._marketplace_lock:
+                if self._marketplace_thread and self._marketplace_thread.is_alive():
+                    raise RuntimeError("Aguarde o fluxo de venda terminar antes de limpá-la.")
+                state = copy.deepcopy(self.repository.get(self._SALE_QUEUE_STORE) or {})
+                state.update({
+                    "items": [], "history": [], "run_id": None, "synced_signature": None,
+                    "mode": None, "updated_at": utc_now(),
+                })
+                self.repository.set(self._SALE_QUEUE_STORE, state)
+                operation = copy.deepcopy(self._marketplace_operation or {})
+                if not operation.get("running"):
+                    operation["results"] = []
+                    operation["operation_id"] = None
+                    operation["mode"] = None
+                    operation["message"] = "Fila de vendas limpa."
+                    self._marketplace_operation = operation
+                self._marketplace_done_items = set()
+            return {"ok": True, "queue": self._sale_queue_state(operation=operation)}
+        except Exception as exc:
+            return self._error(exc)
+
+    def clear_completed_sale_queue(self) -> dict[str, Any]:
+        try:
+            state = copy.deepcopy(self.repository.get(self._SALE_QUEUE_STORE) or {})
+            items = list(state.get("items") or [])
+            kept = [row for row in items if row.get("status") != "sucesso"]
+            with self._marketplace_lock:
+                operation = copy.deepcopy(self._marketplace_operation or {})
+                if not operation.get("running"):
+                    operation["results"] = [
+                        row for row in (operation.get("results") or [])
+                        if str(row.get("status") or "") != "sucesso"
+                    ]
+                    if not operation["results"]:
+                        operation["operation_id"] = None
+                    self._marketplace_operation = operation
+            operation_id = operation.get("operation_id")
+            state.update({
+                "items": kept,
+                "run_id": operation_id,
+                "synced_signature": f"{operation_id}:{len(operation.get('results') or [])}" if operation_id else None,
+                "updated_at": utc_now(),
+            })
+            self.repository.set(self._SALE_QUEUE_STORE, state)
+            queue = self._sale_queue_state(operation=operation)
+            queue["cleared"] = len(items) - len(kept)
+            return {"ok": True, "queue": queue}
+        except Exception as exc:
+            return self._error(exc)
+
+    def requeue_failed_sale_queue(self, confirm: bool = False) -> dict[str, Any]:
+        """Re-arm rows known NOT to have clicked, so the next run retries them."""
+        try:
+            state = copy.deepcopy(self.repository.get(self._SALE_QUEUE_STORE) or {})
+            items = list(state.get("items") or [])
+            requeued = 0
+            protected = 0
+            for row in items:
+                if row.get("status") != "falha":
+                    continue
+                if row.get("click_attempted") is False:
+                    row["status"] = "queued"
+                    row["reason"] = None
+                    row["error"] = None
+                    row["motivo"] = ""
+                    row["requeued_at"] = utc_now()
+                    requeued += 1
+                else:
+                    protected += 1
+            state.update({"items": items, "updated_at": utc_now()})
+            self.repository.set(self._SALE_QUEUE_STORE, state)
+            queue = self._sale_queue_state()
+            queue.update({"requeued": requeued, "protected": protected})
+            return {"ok": True, "queue": queue}
+        except Exception as exc:
+            return self._error(exc)
+
     def _queue_snapshot(self, filters: dict[str, Any] | None = None) -> dict[str, Any]:
         # Keep the historical call shape for normal API consumers. Only the
         # deferred boot path needs to suppress implicit process recovery.
@@ -283,6 +495,7 @@ class DesktopAPI:
             "ok": True, "draft": draft, "settings": self._get_settings(),
             "groups": groups, "discovery": discovery,
             "queue": self._queue_snapshot(),
+            "sale_queue": self._sale_queue_state(),
             "group_scan": self.groups.get_state(), "browser": self.browser_status(),
             "cookies": cookie_summary(cookies), "log_paths": {
                 "jsonl": str(self.logs.jsonl_path), "txt": str(self.logs.txt_path), "folder": str(self.logs.directory),
@@ -627,6 +840,10 @@ class DesktopAPI:
             })
             self._marketplace_operation["results"] = results[-100:]
             self._marketplace_operation["last_event"] = record.get("reason")
+            try:
+                self._sale_queue_sync_from_operation()
+            except Exception:
+                pass
             item = record.get("item")
             if isinstance(item, int) and item not in self._marketplace_done_items:
                 self._marketplace_done_items.add(item)

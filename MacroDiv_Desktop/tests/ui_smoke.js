@@ -56,6 +56,7 @@ const fixture = {
   marketplace_operation: { running: false, results: [], message: 'Pronto' },
   groups: [], discovery: [],
   queue: { items: [], counts: { total: 0 } }, browser: { connected: false, operation: { message: 'ok' } },
+  sale_queue: { items: [], counts: { total: 0 }, visible_items: [], filters: 'all' },
   cookies: { count: 0 }, group_scan: { running: false, message: 'ok' },
 };
 const calls = { enqueued: [], started: 0, imported: 0, licenseKeys: [], openedMain: 0, quit: 0, discarded: [], enqueueQueue: null };
@@ -109,6 +110,31 @@ const api = {
     ok: true,
     queue: { ...fixture.queue, items: fixture.queue.items.filter(item => filters.status === 'all' || item.status === filters.status) },
   }),
+  get_sale_queue: async filters => ({
+    ok: true,
+    queue: { ...(fixture.sale_queue || { items: [], counts: { total: 0 }, visible_items: [], filters: 'all' }), filters: (filters && filters.status) || 'all' },
+  }),
+  clear_sale_queue: async () => {
+    calls.saleQueueCleared = (calls.saleQueueCleared || 0) + 1;
+    return { ok: true, queue: { items: [], counts: { total: 0 }, visible_items: [], filters: 'all' } };
+  },
+  clear_completed_sale_queue: async () => ({
+    ok: true, queue: { items: [], counts: { total: 0 }, visible_items: [], filters: 'all', cleared: 0 },
+  }),
+  requeue_failed_sale_queue: async () => ({
+    ok: true, queue: { items: [], counts: { total: 0 }, visible_items: [], filters: 'all', requeued: 0 },
+  }),
+  save_marketplace_draft: async payload => {
+    calls.savedMarketplaceDrafts = (calls.savedMarketplaceDrafts || []).concat([payload]);
+    return {
+      ok: true,
+      draft: {
+        mode: payload.mode, quantity: payload.quantity, rotation: payload.rotation,
+        interval_min: payload.interval_min, interval_max: payload.interval_max,
+        items: payload.items || [], group_urls: payload.group_urls || [], updated_at: 'agora',
+      },
+    };
+  },
   filter_groups: async items => ({ ok: true, items }),
   get_log_entries: async () => ({ ok: true, items: [], txt: '', jsonl: '' }),
   get_preview_media: async reference => ({ ok: true, preview: { kind: 'image', name: reference.name, src: 'data:image/png;base64,AA==' } }),
@@ -386,6 +412,54 @@ for (const file of ['core.js', 'screens/publish.js', 'screens/groups.js', 'scree
   const saleStart = context.MacroDivUI.screens.marketplace.start(true);
   await saleStart.catch(() => {});
   elements['marketplace-mode'].value = 'marketplace';
+
+  // Fila atual do Grupo de vendas (Item): card only in the sale modality,
+  // own counters/filters/table/buttons, isolated from the common queue.
+  elements['marketplace-mode'].value = 'sale';
+  context.MacroDivUI.screens.marketplace.toggleMode();
+  if (elements['card-sale-queue'].classList.values.has('hidden')) throw Error('Sale queue card is hidden in Grupo de vendas (Item)');
+  elements['marketplace-mode'].value = 'marketplace';
+  context.MacroDivUI.screens.marketplace.toggleMode();
+  if (!elements['card-sale-queue'].classList.values.has('hidden')) throw Error('Sale queue card leaked into Marketplace (Item)');
+  context.MacroDivUI.state.queue = { items: [{ status: 'queued', group_url: 'https://www.facebook.com/groups/123/', mode: 'common' }], counts: { total: 1 } };
+  context.MacroDivUI.state.saleQueue = {
+    run_id: 'abc12345', running: false, filters: 'all',
+    counts: { total: 2, sucesso: 1, falha: 1, incerto: 0 },
+    items: [
+      { status: 'sucesso', group_url: 'https://www.facebook.com/groups/123/', motivo: 'posted_group_sale_item' },
+      { status: 'falha', group_url: 'https://www.facebook.com/groups/456/', motivo: 'composer_open_timeout_error' },
+    ],
+    visible_items: [
+      { status: 'sucesso', group_url: 'https://www.facebook.com/groups/123/', motivo: 'posted_group_sale_item' },
+      { status: 'falha', group_url: 'https://www.facebook.com/groups/456/', motivo: 'composer_open_timeout_error' },
+    ],
+  };
+  context.MacroDivUI.screens.marketplace.renderSaleQueue();
+  if (elements['sale-queue-total'].textContent !== 2 && elements['sale-queue-total'].textContent !== '2') throw Error('Sale queue total counter is wrong');
+  if (String(elements['sale-queue-success'].textContent) !== '1' || String(elements['sale-queue-fail'].textContent) !== '1') throw Error('Sale queue status counters are wrong');
+  if (String(elements['sale-queue-uncertain'].textContent) !== '0') throw Error('Sale queue uncertain counter is wrong');
+  if (elements['saleQueueState'].textContent !== 'Pronto') throw Error('Sale queue state label is wrong');
+  if (!elements['saleQueueRunLabel'].textContent.includes('abc12345')) throw Error('Sale queue run label is wrong');
+  const saleRows = elements['tbody-sale-queue'].children;
+  if (saleRows.length !== 2) throw Error('Sale queue table did not render both rows: ' + saleRows.length);
+  if (!saleRows[0].innerHTML.includes('composer_open_timeout_error') || !saleRows[0].innerHTML.includes('https://www.facebook.com/groups/456/')) throw Error('Sale queue table row is missing URL/reason');
+  if (!saleRows[0].innerHTML.includes('badge--danger')) throw Error('Sale queue table row lost the failure badge');
+  if (context.MacroDivUI.state.queue.items.length !== 1) throw Error('Sale queue render touched the common queue');
+  await context.MacroDivUI.screens.marketplace.updateSaleQueueFilter('fail');
+  if (context.MacroDivUI.state.saleQueue.filters !== 'falha') throw Error('Sale queue filter was not mapped to falha');
+  calls.saleQueueCleared = 0; calls.savedMarketplaceDrafts = [];
+  context.MacroDivUI.state.selected = new Set(['https://www.facebook.com/groups/456/']);
+  context.MacroDivUI.state.marketplaceDraft = { mode: 'sale', quantity: 1, rotation: 'sequential', interval_min: 45, interval_max: 105, items: [], group_urls: ['https://www.facebook.com/groups/456/'] };
+  elements['marketplace-mode'].value = 'sale';
+  await context.MacroDivUI.screens.marketplace.clearSaleQueue();
+  if (calls.saleQueueCleared !== 1) throw Error('Limpar fila da venda did not call clear_sale_queue');
+  if ((context.MacroDivUI.state.marketplaceDraft.group_urls || []).length !== 0) throw Error('Limpar fila da venda kept the pending sale destinations');
+  if (context.MacroDivUI.state.selected.size !== 0) throw Error('Limpar fila da venda kept the selected groups');
+  const saleDrafts = (calls.savedMarketplaceDrafts || []).filter(item => item.mode === 'sale' && Array.isArray(item.group_urls) && item.group_urls.length === 0);
+  if (!saleDrafts.length) throw Error('Limpar fila da venda did not persist the empty sale destinations');
+  if (context.MacroDivUI.state.queue.items.length !== 1) throw Error('Limpar fila da venda touched the common queue');
+  elements['marketplace-mode'].value = 'marketplace';
+  context.MacroDivUI.screens.marketplace.toggleMode();
 
   // Inside the main app, Cancelar closes the license modal (no bypass: there
   // is no "Continuar" entry anymore).

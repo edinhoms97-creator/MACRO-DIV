@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.parse import urlsplit
 
 from .logs import LogManager
+from .readiness import is_page_timeout, wait_for_page_ready
 from .urls import (
     FACEBOOK_HOSTS,
     MARKETPLACE_URL,
@@ -3815,6 +3816,67 @@ class MarketplaceFlowRunner:
                 continue
         return results
 
+    def _close_group_tab(self, context: Any, page: Any, item: dict[str, Any], state: dict[str, Any]) -> bool:
+        """Close and confirm the tab of the group that just finished.
+
+        Same contract as the Discussion-groups flow: called from the
+        ``try/finally`` of each group, polls the closed state and forgets the
+        page in the controlled-tab map so the next group starts clean.
+        """
+        if isinstance(state, dict) and state.get("_tab_closed"):
+            return True
+        if page is None:
+            page = state.get("_current_page") if isinstance(state, dict) else None
+        if page is None:
+            return False
+        if isinstance(state, dict):
+            state["_tab_closed"] = True
+        try:
+            checker = getattr(page, "is_closed", None)
+            already = bool(checker()) if callable(checker) else False
+        except Exception:
+            already = False
+        closed = already
+        if not closed:
+            try:
+                page.close()
+            except Exception as exc:
+                try:
+                    self._log(self._base_record(
+                        item.get("submission_id"), "aba", 0, "group_sale_item",
+                        str(getattr(page, "url", "") or ""), item.get("group_url") or item.get("url"),
+                    ) | {"reason": "group_tab_close_failed", "detail": str(exc)[:200]})
+                except Exception:
+                    pass
+            for _ in range(20):
+                try:
+                    checker = getattr(page, "is_closed", None)
+                    if not callable(checker) or checker():
+                        closed = True
+                        break
+                except Exception:
+                    closed = True
+                    break
+                self._sleep_for(0.15)
+        # Forget the closed page in the controlled-tab map (when available).
+        for owner in (context, getattr(context, "_service", None), getattr(page, "context", None)):
+            try:
+                controlled = getattr(owner, "_controlled", None)
+                if isinstance(controlled, dict):
+                    for key, value in list(controlled.items()):
+                        if value is page:
+                            controlled.pop(key, None)
+            except Exception:
+                pass
+        try:
+            self._log(self._base_record(
+                item.get("submission_id"), "aba", 0, "group_sale_item",
+                str(getattr(page, "url", "") or ""), item.get("group_url") or item.get("url"),
+            ) | {"reason": "group_tab_closed" if closed else "group_tab_close_unconfirmed"})
+        except Exception:
+            pass
+        return closed
+
     def _close_confirmed_tab(self, context: Any, page: Any) -> bool:
         """Close the tab of an already confirmed advertisement (1 per item)."""
         if page is None:
@@ -3980,6 +4042,34 @@ class MarketplaceFlowRunner:
         except Exception:
             return
 
+    def _wait_group_surface(self, page: Any, deadline: float | None = None, mode: str = "sale") -> bool:
+        """Wait for the stable DOM of the group before opening the sale form.
+
+        Uses the shared readiness barrier (bounded reload) and degrades to the
+        group marker check on pages/fakes that cannot run ``wait_for_function``.
+        """
+        if deadline is None:
+            deadline = self._flow_deadline(None)
+        if page is None:
+            return False
+        try:
+            if callable(getattr(page, "wait_for_function", None)):
+                wait_for_page_ready(
+                    page, mode,
+                    timeout_ms=self._remaining_timeout_ms(deadline, 45000),
+                    reload_attempts=1,
+                    reload_budget=[0],
+                    allow_reload=True,
+                )
+                return True
+        except Exception as exc:
+            if not is_page_timeout(exc):
+                return self._group_ready(page)
+            return self._wait_and_reload_if_needed(
+                page, lambda: self._group_ready(page), deadline, 8.0, 6.0, 1,
+            )
+        return self._group_ready(page)
+
     def _group_ready(self, page: Any) -> bool:
         text = self._page_text(page)
         normalized = normalize_text(text)
@@ -4123,6 +4213,10 @@ class MarketplaceFlowRunner:
                 def group_ready() -> bool:
                     return self._is_direct_group_page(getattr(page, "url", ""), destination) and self._group_ready(page)
 
+                # Same barrier as Discussion groups: stable DOM before any
+                # composer/chooser look-up, with a bounded reload.
+                self._wait_group_surface(page, deadline, mode="group")
+
                 load_ok = False
                 for _load_round in range(2):
                     if self._aborted():
@@ -4166,38 +4260,50 @@ class MarketplaceFlowRunner:
                         if opener is None:
                             self._sleep_for(0.5)
                     if opener is None:
+                        # Facebook renders the classifieds surface late on some
+                        # groups: wait once more for the stable DOM and retry.
+                        self._wait_group_surface(page, deadline)
+                        opener = self._first_visible(page, opener_selectors)
+                        if opener is None:
+                            self._scroll_group_page(page)
+                            opener = self._first_visible(page, opener_selectors)
+                    if opener is None:
                         self._group_sale_unsupported(results, submission_id, index, destination, page,
                                                      "Este grupo não expôs Vender algo, Compra e venda ou Criar novo classificado.")
                         continue
-                    # Retry the opener like the Marketplace "Avançar": scroll,
-                    # reattach the tab and click again before giving up.
+                    # Retry the opener like the Discussion-groups flow: wait for
+                    # a stable DOM (bounded reload), scroll, reattach the tab and
+                    # click again with backoff before giving up.
                     opened = False
                     opener_error = "Não foi possível abrir o formulário de venda."
-                    for _open_round in range(3):
+                    for _open_round in range(4):
                         if self._aborted():
                             break
                         page = self._resume_form_page(page, context, destination)
+                        self._wait_group_surface(page, deadline)
+                        opener = self._first_visible(page, opener_selectors)
                         if opener is None or not self._visible(opener):
                             self._scroll_group_page(page)
                             opener = self._first_visible(page, opener_selectors)
                         if opener is None:
                             opener_error = "O botão de venda do grupo não está visível."
-                            self._sleep_for(1.0)
+                            self._sleep_for(1.0 + 0.5 * _open_round)
                             continue
+                        self._pin_front(page)
                         if not self._click(opener, 8000):
                             opener_error = "O clique em Vender algo/Criar novo classificado não foi concluído."
-                            self._sleep_for(1.0)
+                            self._sleep_for(1.0 + 0.5 * _open_round)
                             continue
                         # Wait for the classifieds chooser OR the form itself.
                         opened = self._wait_until(
                             lambda: self._group_sale_chooser_ready(page)
                             or self._visible_dialog(page) is not None,
-                            4.0,
+                            5.0,
                         )
                         if opened:
                             break
                         opener_error = "O chooser de classificados não apareceu após abrir o formulário."
-                        self._sleep_for(1.2)
+                        self._sleep_for(1.5 + 0.5 * _open_round)
                     if not opened:
                         self._log(self._base_record(submission_id, "etapa", index, "group_sale_item", str(getattr(page, "url", destination) or destination), destination) | {
                             "error": opener_error, "reason": "composer_open_retries_exhausted",
@@ -4553,6 +4659,17 @@ class MarketplaceFlowRunner:
                              status="falha", reason="group_sale_item_error", error=str(exc) or type(exc).__name__,
                              click_attempted=False, click_known=True)
                 continue
+            finally:
+                # The tab of this group is closed in the finally block: an
+                # exception or a stop request can never leave an orphan tab
+                # for the next group to trip over.
+                try:
+                    if page is not None:
+                        self._close_group_tab(
+                            context, page, {"group_url": destination, "submission_id": submission_id}, {},
+                        )
+                except Exception:
+                    pass
         return results
 
 

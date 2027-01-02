@@ -462,6 +462,47 @@
               <p id="marketplace-group-help" class="helper-text">Antes de preencher, o app verifica Compra e venda, Vender algo ou Criar novo classificado. Se o grupo não aceitar, o motivo group_sale_unsupported será registrado e o próximo grupo será processado.</p>
             </div>
 
+            <div class="card hidden" id="card-sale-queue">
+              <div class="card-header card-header--between">
+                <div class="card-header-left">
+                  <h2 class="card-title">Fila atual</h2>
+                  <p id="saleQueueRunLabel" class="helper-text">Nenhuma execução</p>
+                  <span id="saleQueueState" class="badge badge--neutral">Pronto</span>
+                  <div class="badge-group">
+                    <span class="badge badge--neutral">Total: <strong id="sale-queue-total">0</strong></span>
+                    <span class="badge badge--success">Sucesso: <strong id="sale-queue-success">0</strong></span>
+                    <span class="badge badge--danger">Falha: <strong id="sale-queue-fail">0</strong></span>
+                    <span class="badge badge--warning">Incerto: <strong id="sale-queue-uncertain">0</strong></span>
+                  </div>
+                </div>
+                <div class="segmented segmented--sm" id="sale-queue-filter-tabs">
+                  <button type="button" class="seg-btn is-active" data-sqfilter="all">Todos</button>
+                  <button type="button" class="seg-btn" data-sqfilter="pending">Pendente</button>
+                  <button type="button" class="seg-btn" data-sqfilter="sent">Enviado</button>
+                  <button type="button" class="seg-btn" data-sqfilter="fail">Falha</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table" id="table-sale-queue">
+                  <thead>
+                    <tr>
+                      <th>URL</th>
+                      <th style="width: 130px;">Status</th>
+                      <th>Motivo</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tbody-sale-queue">
+                    <tr><td colspan="3" class="empty">Os envios de grupo aparecerão aqui.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="card-footer-actions">
+                <button type="button" id="btn-sale-requeue" class="btn btn--secondary btn--sm">Reenfileirar falhas</button>
+                <button type="button" id="btn-sale-clear-queue" class="btn btn--secondary btn--sm">Limpar fila</button>
+                <button type="button" id="btn-sale-clear-done" class="btn btn--secondary btn--sm">Limpar concluídos</button>
+              </div>
+            </div>
+
             <div class="card" id="marketplace-run-card">
               <div class="card-header card-header--between">
                 <div>

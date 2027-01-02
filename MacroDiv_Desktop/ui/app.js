@@ -19,6 +19,7 @@
       state.groupScan = result.group_scan || state.groupScan;
       if (result.marketplace_draft) state.marketplaceDraft = result.marketplace_draft;
       if (result.marketplace_operation) state.marketplaceOperation = result.marketplace_operation;
+      if (result.sale_queue) state.saleQueue = result.sale_queue;
       if (!state.draft || (initial && !state.dirty)) {
         state.draft = result.draft || state.draft;
         UI.screens.publish.populateDraft();
@@ -27,6 +28,7 @@
       UI.screens.publish.renderConnection(); UI.screens.publish.renderQueue(); UI.screens.groups.renderScan();
       UI.screens.marketplace?.renderGroupSummary?.();
       UI.screens.marketplace?.renderOperation?.();
+      UI.screens.marketplace?.renderSaleQueue?.();
       UI.screens.logs.renderReport();
       if (state.currentView === 'groups') UI.screens.groups.render();
       if (state.currentView === 'cookies') await UI.screens.settings.refreshCookies();

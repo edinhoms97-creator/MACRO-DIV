@@ -114,6 +114,14 @@ class LocalRepository:
             "items": [], "history": [], "delay_min": 45, "delay_max": 105,
             "created_at": None, "updated_at": None, "next_at": None,
         },
+        # Group-sale (Item) queue: isolated from the common publication queue
+        # so clearing/queuing one modality never touches the other.
+        "sale_queue.json": {
+            "run_id": None, "running": False, "interrupted": False,
+            "paused": False, "stop_requested": False,
+            "items": [], "history": [], "created_at": None,
+            "updated_at": None, "next_at": None,
+        },
     }
 
     def __init__(self, paths: AppPaths):

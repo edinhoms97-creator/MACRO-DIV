@@ -1700,6 +1700,74 @@ class MarketplaceFlowTests(unittest.TestCase):
         self.assertEqual(page.mouse.events[0], ("click", 5, 5))
         self.assertIn(("click", 260, 536), page.mouse.events)
 
+    def test_group_sale_closes_each_group_tab_before_the_next_group(self):
+        class CloseableGroupPage(UnsupportedGroupPage):
+            def __init__(self):
+                super().__init__()
+                self.closed = False
+
+            def is_closed(self):
+                return self.closed
+
+            def close(self):
+                self.closed = True
+
+        closed_during_flow = []
+
+        class TrackingContext:
+            def __init__(self):
+                self.pages = []
+
+        page = CloseableGroupPage()
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        original_close = page.close
+
+        def close_and_observe():
+            closed_during_flow.append(len(page.calls))
+            original_close()
+
+        page.close = close_and_observe
+        runner._wait_and_reload_if_needed = lambda *args, **kwargs: True
+        urls = ["https://www.facebook.com/groups/111/", "https://www.facebook.com/groups/222/"]
+        results = runner.publicar_grupo_venda_item(
+            page, urls, [self.item(photos=list(GROUP_SALE_PHOTO_SEQUENCE))], context=TrackingContext(),
+        )
+        self.assertEqual([result["reason"] for result in results], ["group_sale_unsupported"] * 2)
+        # The tab of group 1 is closed right after its result, before group 2
+        # starts navigating/opening its own composer.
+        self.assertEqual(closed_during_flow, [1])
+        log = (Path(self.temporary.name) / "envios.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"reason": "group_tab_closed"', log)
+
+    def test_group_sale_waits_for_the_stable_dom_before_the_chooser(self):
+        class WaitPage(UnsupportedGroupPage):
+            def wait_for_function(self, *_args, **_kwargs):
+                return True
+
+        page = WaitPage()
+        runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
+        runner._wait_and_reload_if_needed = lambda *args, **kwargs: True
+        modes = []
+
+        def fake_ready(target, mode="group", **kwargs):
+            modes.append(mode)
+            return target
+
+        with patch("macrodiv.marketplace_flows.wait_for_page_ready", fake_ready):
+            runner.publicar_grupo_venda_item(
+                page, ["https://www.facebook.com/groups/111/"],
+                [self.item(photos=list(GROUP_SALE_PHOTO_SEQUENCE))],
+            )
+        # Page barrier ("group") runs before the opener look-up, and the sale
+        # barrier ("sale") runs in every opener retry round.
+        self.assertEqual(modes[0], "group")
+        self.assertTrue(all(mode == "sale" for mode in modes[1:]))
+        self.assertGreaterEqual(len(modes), 2)
+        # Fakes without wait_for_function cannot run the barrier: no crash.
+        fake = UnsupportedGroupPage()
+        self.assertFalse(callable(getattr(fake, "wait_for_function", None)))
+        self.assertTrue(callable(runner._wait_group_surface))
+
     def test_category_uses_the_persisted_strategy_first(self):
         runner = MarketplaceFlowRunner(log_dir=self.temporary.name, sleep=lambda _seconds: None)
         self.assertEqual(runner.CATEGORY_STRATEGIES[0], "real_container_scroll")
